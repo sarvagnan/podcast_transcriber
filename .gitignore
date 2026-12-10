@@ -1,0 +1,14 @@
+.venv/
+runs/
+__pycache__/
+*.wav
+*.mp3
+diarize_c/diarize
+diarize_c/diarize_metal
+diarize_c/diarize_portable
+diarize_c/*.o
+diarize_c/shaders.h
+vendor/cohere-asr.c/build/
+vendor/cohere-asr.c/cohere_asr
+vendor/cohere-asr.c/cohere_asr_*
+vendor/cohere-asr.c/libcohere_asr*.a
