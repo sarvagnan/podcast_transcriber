@@ -6,7 +6,7 @@ A local-first podcast transcription, speaker diarization, show-notes correction,
 
 Given a podcast audio file and its RSS feed (URL or local XML), `pipeline/run.py` runs six resumable stages into `runs/<episode>/`:
 
-1. **Transcribe (`pipeline/transcribe.py`)** — Word-level transcription with 10 ms timestamps. Defaults on Apple Silicon to a native C/Metal build of **Cohere Transcribe 2.0 (2B)** with load-time `Q8_0` quantization (`vendor/cohere-asr.c/`), with pluggable backends for `cohere-transformers`, `parakeet-mlx`, `moondream`, and `whisper`.
+1. **Transcribe (`pipeline/transcribe.py`)** — Word-level transcription with 10 ms timestamps. Defaults on Apple Silicon to a native C/Metal build of **Cohere Transcribe 2.0 (2B)** with load-time `Q8_0` quantization and batched chunk decoding (`--chunk-batch 4` default in `vendor/cohere-asr.c/`), with pluggable backends for `cohere-transformers`, `parakeet-mlx`, `moondream`, and `whisper`.
 2. **Diarize (`pipeline/diarize.py`)** — 8-speaker overlapping-speech diarization at 10 ms resolution using **NVIDIA Nemotron-3-Diarization** via a native C/Metal engine (`diarize_c/diarize_metal`, reading Hugging Face `.safetensors` directly), with CPU/Accelerate and `transformers` fallbacks. Runs in parallel with transcription.
 3. **Combine (`pipeline/combine.py`)** — Aligns ASR words to 10 ms speaker probability frames and applies sentence-level majority smoothing to eliminate 1–2 word speaker flickers.
 4. **Correct (`pipeline/correct.py`)** — Two-stage structured LLM pass grounded in podcast info and episode show notes (`pipeline/rss.py`):
@@ -91,6 +91,25 @@ uv run python pipeline/run.py episode.mp3 --rss feed.xml \
   --chapter-adapter codex --chapter-model gpt-6.2-sol
 ```
 
+### Multi-Episode Batch Processing (`pipeline/batch.py`)
+
+For processing multiple episodes, `pipeline/batch.py` overlaps three independent hardware lanes:
+- **Metal GPU ASR lane:** persistent `cohere_asr_metal --batch` worker(s) (default `1` for 2B, `2` for Nano) that load the model once and transcribe episodes back-to-back with chunk batching (`B=4`) and automatic crash recovery.
+- **CPU prep & diarization lane:** `ffmpeg` WAV conversion, RSS context fetching, and CPU/Accelerate diarization (`diarize_c/diarize`) running off-GPU so it finishes inside the ASR window with zero Metal contention.
+- **Post / LLM lane:** concurrent `combine.py` → `correct.py` → `chapterize.py` → `build_viewer.py` on finished episodes while the GPU transcribes the next episode.
+
+```bash
+# Process multiple audio files
+uv run python pipeline/batch.py ep1.mp3 ep2.mp3 ep3.mp3 --out-root runs/batch
+
+# Scan a directory of audio files (local GPU/CPU stages only)
+uv run python pipeline/batch.py --dir ~/Downloads/podcasts --out-root runs/batch \
+  --transcribe --diarize --combine --summary-out runs/batch/summary.json
+
+# Process a JSON manifest ([{"audio", "slug"?, "out_dir"?, "rss"?, "episode"?, "context"?, "language"?}])
+uv run python pipeline/batch.py --manifest jobs.json --out-root runs/batch
+```
+
 ### Output Layout (`runs/<episode>/`)
 
 | File | Description |
@@ -111,10 +130,11 @@ uv run python pipeline/run.py episode.mp3 --rss feed.xml \
 
 ## Measured Performance (Apple M2, 24 GiB RAM)
 
-- **Native pipeline (26-episode benchmark, 26.1h total audio, 306k words):**
-  - **Cohere 2B `Q8_0` (`cohere_asr_metal`):** ~11.9× RT sustained (~15–16× RT cold), 2.64 GB peak RAM, 0/1,065 word diffs vs. FP16.
-  - **Nemotron-3 (`diarize_metal`):** ~190–240× RT standalone (~31s for a 2h episode), 269 MB peak RAM (~2.9 GB combined with Cohere 2B Q8).
-  - **Cohere Nano `Q4_0` (`cohere_asr_metal`):** ~39.4× RT sustained (~3.3× faster than 2B Q8), 2.17% aggregate word disagreement vs. 2B Q8.
+- **Native pipeline (Cohere Metal with batched chunk decoding `B=4` + `64×32` GEMM):**
+  - **Cohere 2B `Q8_0` (`cohere_asr_metal`):** **21–23× RT** cold (~193s for a 1h 08m episode, ~15–19× RT thermally sustained), `630–674 tok/s` decode, 0/12,606 word & 0.000s timestamp diff vs. `B=1` baseline.
+  - **Cohere Nano `Q4_0` (`cohere_asr_metal`):** **76–80× RT** cold (51.3s for a 1h 08m episode; ~56× RT thermally sustained with `2` workers), `1,150–1,297 tok/s` decode, 1.23 GB peak RAM, 2.17% aggregate word disagreement vs. 2B `Q8_0` across 26 episodes.
+  - **Nemotron-3 (`diarize_metal` / `diarize` CPU):** ~140–240× RT on Metal (269 MB peak RAM); ~40–74× RT on CPU/Accelerate (finishes completely hidden inside 2B ASR during `pipeline/batch.py` runs).
+  - **3-episode pipelined batch (`pipeline/batch.py`, 21.7 min total, 2B `Q8_0` + CPU diarize + combine):** 66.7s total wall time (**19.5× effective end-to-end RT** including cold model load, zero reloads).
 - **Browser WebGPU prototype (`web/`, tested live on a 1h 08m episode):**
   - **Cohere Nano Q4 + `align.onnx` (WebGPU):** ~43× RT (94s for 1h 08m, 3.58% diff WER vs. native 2B Q8).
   - **Nemotron-3 FP32 (WebGPU `step.onnx`):** ~82× RT (50s for 1h 08m; WASM INT8 fallback runs ~10–14× RT).
@@ -141,7 +161,7 @@ python3 web/serve.py --port 8765
 ```text
 diarize_c/              Native C/Metal & Accelerate engine for Nemotron-3-Diarization
 pipeline/               Python CLI orchestration, ASR/diarize wrappers, LLM adapters, viewer
-vendor/cohere-asr.c/    Vendored cohere-asr.c with load-time Q8_0 / Q4_0 Metal quantization
+vendor/cohere-asr.c/    Vendored cohere-asr.c with Q8_0 / Q4_0 Metal quantization & batched chunk decoding
 web/                    Client-side WebGPU browser prototype (ONNX Runtime Web + WebLLM)
 ```
 
