@@ -1,0 +1,155 @@
+# podcast-transcripts
+
+A local-first podcast transcription, speaker diarization, show-notes correction, and automatic chapterization pipeline optimized for Apple Silicon (Metal), plus a 100% client-side WebGPU browser prototype.
+
+## Pipeline Overview
+
+Given a podcast audio file and its RSS feed (URL or local XML), `pipeline/run.py` runs six resumable stages into `runs/<episode>/`:
+
+1. **Transcribe (`pipeline/transcribe.py`)** — Word-level transcription with 10 ms timestamps. Defaults on Apple Silicon to a native C/Metal build of **Cohere Transcribe 2.0 (2B)** with load-time `Q8_0` quantization (`vendor/cohere-asr.c/`), with pluggable backends for `cohere-transformers`, `parakeet-mlx`, `moondream`, and `whisper`.
+2. **Diarize (`pipeline/diarize.py`)** — 8-speaker overlapping-speech diarization at 10 ms resolution using **NVIDIA Nemotron-3-Diarization** via a native C/Metal engine (`diarize_c/diarize_metal`, reading Hugging Face `.safetensors` directly), with CPU/Accelerate and `transformers` fallbacks. Runs in parallel with transcription.
+3. **Combine (`pipeline/combine.py`)** — Aligns ASR words to 10 ms speaker probability frames and applies sentence-level majority smoothing to eliminate 1–2 word speaker flickers.
+4. **Correct (`pipeline/correct.py`)** — Two-stage structured LLM pass grounded in podcast info and episode show notes (`pipeline/rss.py`):
+   - **Stage 1 (Speaker ID):** maps `Speaker 0, 1, …` to real host/guest names (or music/clip labels).
+   - **Stage 2 (Proofreading):** runs concurrent ~2,000-word chunks returning verbatim find/replace JSON edits rather than rewriting text, preserving word timestamps and logging every applied/rejected edit.
+5. **Chapterize (`pipeline/chapterize.py`)** — Generates Podcasting 2.0 chapters (`chapters.json`), FFmpeg metadata (`chapters.ffmeta`), and Markdown (`chapters.md`), snapping each chapter boundary to exact word-level timestamps.
+6. **Interactive Viewer (`pipeline/build_viewer.py`)** — Builds a single self-contained HTML viewer (`viewer.html`) comparing raw transcript, diarization timeline, combined turns, inline diff-highlighted corrections, and clickable chapters.
+
+## Requirements
+
+- macOS on Apple Silicon (recommended for Metal backends; CPU/`transformers` backends work cross-platform)
+- Python 3.12+ and [`uv`](https://docs.astral.sh/uv/)
+- `ffmpeg` and `ffprobe` on `PATH`
+- Xcode Command Line Tools (`cc`, `make`) — native Metal binaries in `diarize_c/` and `vendor/cohere-asr.c/` compile automatically on first run
+- An LLM backend for `correct` and `chapters` (supported adapters in `pipeline/adapters.py`: `codex`, `claude`, `opencode`, `pi`, `ollama`, `openai`, `anthropic`)
+
+## Setup
+
+```bash
+uv sync
+```
+
+Model weights (`CohereLabs/cohere-transcribe-2.0` and `nvidia/Nemotron-3-Diarization`) are downloaded automatically from Hugging Face into `~/.cache/huggingface/` on first run.
+
+## Usage
+
+### Full Pipeline
+
+```bash
+# Using an RSS feed URL
+uv run python pipeline/run.py episode.mp3 \
+  --rss https://example.com/feed.xml \
+  --episode 42
+
+# Using a local RSS XML file (selects latest episode when --episode is omitted)
+uv run python pipeline/run.py episode.mp3 --rss path/to/feed.xml
+```
+
+### Stage Selection & Resuming
+
+Already-completed stage outputs in `--out-dir` (default `runs/<audio_stem>/`) are automatically skipped unless `--force` is passed.
+
+```bash
+# Local GPU stages only (no LLM calls)
+uv run python pipeline/run.py episode.mp3 --transcribe --diarize --combine
+
+# Skip specific stages
+uv run python pipeline/run.py episode.mp3 --rss feed.xml --no-chapters --no-viewer
+
+# Explicit comma-separated stages
+uv run python pipeline/run.py episode.mp3 --stages transcribe,diarize,combine
+
+# Re-run correction + chapters on an existing directory and emit final Markdown
+uv run python pipeline/run.py --out-dir runs/episode --rss feed.xml \
+  --correct --chapters --force --stdout > episode.md
+
+# Or copy the final transcript to a specific file and mux chapters into an MP3 copy
+uv run python pipeline/run.py episode.mp3 --rss feed.xml \
+  --transcript-out episode.md --embed-chapters
+```
+
+### Choosing Backends & Models
+
+```bash
+# Faster / lower-RAM transcription (Cohere Nano Q4 or Cohere 2B Q4)
+uv run python pipeline/run.py episode.mp3 \
+  --transcribe-model CohereLabs/cohere-transcribe-2.0-nano \
+  --transcribe-quant q4
+
+# Alternative ASR backends: cohere-metal | cohere-transformers | parakeet-mlx | moondream | whisper
+uv run python pipeline/run.py episode.mp3 --transcribe-backend parakeet-mlx
+
+# Diarization backends: metal | cpu | transformers
+uv run python pipeline/run.py episode.mp3 --diarize-backend cpu
+
+# LLM adapter & model overrides (defaults: --adapter codex --model gpt-6.1-terra --effort medium)
+uv run python pipeline/run.py episode.mp3 --rss feed.xml \
+  --adapter claude --model sonnet --effort medium
+
+# Separate model for chapterization
+uv run python pipeline/run.py episode.mp3 --rss feed.xml \
+  --chapter-adapter codex --chapter-model gpt-6.2-sol
+```
+
+### Output Layout (`runs/<episode>/`)
+
+| File | Description |
+|---|---|
+| `audio_16k.wav` | 16 kHz mono PCM WAV shared by transcription and diarization |
+| `context.json` | Extracted show metadata and episode show notes from RSS |
+| `transcript.json` | Canonical ASR words with start/end timestamps |
+| `diarization.json` + `diarization_probs.npy` | Speaker segments and 10 ms frame probabilities (8 speakers) |
+| `combined.json` / `combined.md` | Diarized speaker turns before LLM naming/correction |
+| `corrected.json` / `corrected.md` / `corrected_edits.json` | Named, proofread transcript + full edit audit log |
+| `chapters.json` / `chapters.md` / `chapters.ffmeta` | Podcasting 2.0 chapters, Markdown summary, and FFmpeg chapter file |
+| `viewer.html` | Self-contained 5-stage HTML viewer |
+
+### Standalone Utilities
+
+- `pipeline/compare_transcripts.py` — word-level disagreement (WER) comparison between two `transcript.json` outputs (`uv run --with jiwer python pipeline/compare_transcripts.py a.json b.json`).
+- `pipeline/eval_chapters.py` — evaluates generated `chapters.json` against ground-truth JSON or embedded MP3 chapters via `ffprobe`.
+
+## Measured Performance (Apple M2, 24 GiB RAM)
+
+- **Native pipeline (26-episode benchmark, 26.1h total audio, 306k words):**
+  - **Cohere 2B `Q8_0` (`cohere_asr_metal`):** ~11.9× RT sustained (~15–16× RT cold), 2.64 GB peak RAM, 0/1,065 word diffs vs. FP16.
+  - **Nemotron-3 (`diarize_metal`):** ~190–240× RT standalone (~31s for a 2h episode), 269 MB peak RAM (~2.9 GB combined with Cohere 2B Q8).
+  - **Cohere Nano `Q4_0` (`cohere_asr_metal`):** ~39.4× RT sustained (~3.3× faster than 2B Q8), 2.17% aggregate word disagreement vs. 2B Q8.
+- **Browser WebGPU prototype (`web/`, tested live on a 1h 08m episode):**
+  - **Cohere Nano Q4 + `align.onnx` (WebGPU):** ~43× RT (94s for 1h 08m, 3.58% diff WER vs. native 2B Q8).
+  - **Nemotron-3 FP32 (WebGPU `step.onnx`):** ~82× RT (50s for 1h 08m; WASM INT8 fallback runs ~10–14× RT).
+  - **Speaker ID (WebLLM `Qwen3-1.7B-q4f16_1-MLC` in a Web Worker):** ~19–20 tok/s, ~1.5–2s warm cache load, strict JSON Schema via xgrammar.
+  - **End-to-end 1h 08m episode in one tab:** ~3m 05s (~22× RT), peak JS heap 554 MB (dropping to 370 MB after worker termination).
+
+## Client-Side Browser Prototype (`web/`)
+
+`web/` runs **Audio Decode → Cohere Nano Q4 WebGPU (+ 10 ms alignment) → Nemotron-3 Diarization (WebGPU FP32 or WASM INT8) → Combine → Speaker ID (WebLLM WebGPU in a dedicated Web Worker)** entirely inside a browser tab with inline speaker editing, 5-second voice preview clips, and Markdown export.
+
+### Running Locally
+
+1. Ensure the ONNX models are cached in `~/.cache/huggingface/hub/` (downloaded automatically if you pull `rjwittams/cohere-transcribe-2-nano-onnx-q4` and `NealCaren/Nemotron-3-Diarization-ONNX`).
+2. Start the COOP/COEP local dev server:
+
+```bash
+python3 web/serve.py --port 8765
+```
+
+3. Open `http://localhost:8765/` in Chrome/Edge (with WebGPU enabled), choose any local audio file and RSS XML (or pick from local episodes under `runs/podcasts/` via `/api/samples`), and click **Run Browser Pipeline**.
+
+## Repository Layout
+
+```text
+diarize_c/              Native C/Metal & Accelerate engine for Nemotron-3-Diarization
+pipeline/               Python CLI orchestration, ASR/diarize wrappers, LLM adapters, viewer
+vendor/cohere-asr.c/    Vendored cohere-asr.c with load-time Q8_0 / Q4_0 Metal quantization
+web/                    Client-side WebGPU browser prototype (ONNX Runtime Web + WebLLM)
+```
+
+## Credits & Upstream Projects
+
+- [CohereLabs/cohere-transcribe-2.0](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) & `cohere-transcribe-2.0-nano`
+- [nvidia/Nemotron-3-Diarization](https://huggingface.co/nvidia/Nemotron-3-Diarization) (OpenMDW-1.1)
+- [antirez/cohere-asr.c](https://github.com/antirez/cohere-asr.c) (vendored in `vendor/cohere-asr.c/`)
+- [rjwittams/earshot](https://github.com/rjwittams/earshot) & `rjwittams/cohere-transcribe-2-nano-onnx-q4` (Apache-2.0, browser ASR & alignment modules in `web/asr/`)
+- [NealCaren/Nemotron-3-Diarization-ONNX](https://huggingface.co/NealCaren/Nemotron-3-Diarization-ONNX) (browser ONNX diarization graphs)
+- [@mlc-ai/web-llm](https://github.com/mlc-ai/web-llm) & [@huggingface/transformers](https://github.com/huggingface/transformers.js)
