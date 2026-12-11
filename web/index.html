@@ -1,0 +1,129 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Browser Podcast Transcribe + Diarize + Speaker ID (WebGPU)</title>
+<style>
+  :root {
+    --bg: #fafafa; --card: #ffffff; --border: #e4e4e7; --text: #18181b; --muted: #71717a;
+    --accent: #18181b; --bar-bg: #e4e4e7; --bar-fill: #2563eb;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); font-size: 14px; line-height: 1.5; }
+  .wrap { max-width: 980px; margin: 0 auto; padding: 20px; display: flex; flex-direction: column; gap: 16px; }
+  header { display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 8px; }
+  h1 { margin: 0; font-size: 18px; font-weight: 650; }
+  .pill { font-size: 12px; font-family: ui-monospace, monospace; background: #eff6ff; color: #1d4ed8; padding: 3px 9px; border-radius: 999px; border: 1px solid #bfdbfe; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 16px; display: flex; flex-direction: column; gap: 12px; }
+  .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+  label.btn, button { appearance: none; border: 1px solid var(--border); background: #fff; color: var(--text); border-radius: 7px; padding: 7px 12px; font-size: 13px; font-weight: 500; cursor: pointer; }
+  button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+  button:disabled { opacity: 0.5; cursor: not-allowed; }
+  select, input[type="text"] { border: 1px solid var(--border); border-radius: 7px; padding: 6px 10px; font-size: 13px; background: #fff; color: var(--text); }
+  .muted { color: var(--muted); font-size: 12px; }
+  .stages { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 10px; }
+  .stage { border: 1px solid var(--border); border-radius: 8px; padding: 10px; display: flex; flex-direction: column; gap: 6px; }
+  .stage-title { font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
+  .bar { height: 6px; background: var(--bar-bg); border-radius: 999px; overflow: hidden; }
+  .bar > div { height: 100%; width: 0%; background: var(--bar-fill); transition: width 0.15s; }
+  .stage-status { font-size: 12px; font-family: ui-monospace, monospace; min-height: 18px; }
+  .speaker-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 6px 0; border-bottom: 1px solid #f4f4f5; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; flex: none; }
+  .sp-id { font-family: ui-monospace, monospace; font-size: 12px; color: var(--muted); width: 24px; }
+  .sp-input { width: 200px; font-weight: 600; }
+  .sp-role { font-size: 11px; background: #f4f4f5; padding: 2px 6px; border-radius: 4px; color: var(--muted); }
+  .sp-time { font-family: ui-monospace, monospace; font-size: 12px; color: var(--muted); width: 54px; text-align: right; }
+  .sp-ev { font-size: 12px; color: var(--muted); flex: 1; min-width: 180px; }
+  .btn-mini { padding: 3px 8px; font-size: 12px; }
+  #transcript-list { max-height: 460px; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; padding-right: 6px; }
+  .turn { border-bottom: 1px solid #f4f4f5; padding-bottom: 8px; }
+  .turn-head { display: flex; gap: 8px; align-items: baseline; margin-bottom: 2px; }
+  .ts { font-family: ui-monospace, monospace; font-size: 11px; color: var(--muted); }
+  .spk { font-weight: 650; font-size: 13px; }
+  .turn-text { font-size: 13.5px; }
+  #log-box { margin: 0; background: #18181b; color: #e4e4e7; padding: 10px 12px; border-radius: 8px; font-family: ui-monospace, monospace; font-size: 11.5px; max-height: 180px; overflow-y: auto; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>Client-Side Podcast Pipeline (WebGPU + ONNX)</h1>
+    <span class="pill" id="env-badge">Detecting WebGPU...</span>
+  </header>
+
+  <section class="card">
+    <div class="row">
+      <span id="sample-controls" class="row" hidden>
+        <select id="sample-select"></select>
+        <button type="button" id="load-sample-btn">Load Sample</button>
+        <span class="muted">or</span>
+      </span>
+      <label class="btn">Choose Audio <input id="audio-file" type="file" accept="audio/*" hidden /></label>
+      <label class="btn">Choose RSS XML <input id="rss-file" type="file" accept=".xml,.rss,text/xml" hidden /></label>
+    </div>
+    <div class="row">
+      <span class="muted">Audio: <strong id="audio-label">none</strong></span>
+      <span class="muted">· RSS: <strong id="rss-label">none</strong></span>
+    </div>
+    <div class="row">
+      <select id="diar-backend">
+        <option value="webgpu">Diarize: Nemotron-3 FP32 (WebGPU, 396 MB)</option>
+        <option value="wasm">Diarize: Nemotron-3 INT8 (WASM, 103 MB)</option>
+      </select>
+      <label style="display:flex;align-items:center;gap:6px;">
+        <input type="checkbox" id="enable-llm" checked />
+        Speaker ID:
+      </label>
+      <select id="llm-model">
+        <option value="webllm:Qwen3-1.7B-q4f16_1-MLC">WebLLM: Qwen3-1.7B-q4f16_1 (sharded WebGPU)</option>
+        <option value="onnx-community/LFM3-1.7B-ONNX">ONNX: LFM3-1.7B-ONNX (q4f16 external, WebGPU)</option>
+        <option value="onnx-community/Qwen3-0.6B-ONNX">ONNX: Qwen3-0.6B-ONNX (q4f16, 570 MB, WebGPU)</option>
+      </select>
+      <button type="button" class="primary" id="run-btn">Run Browser Pipeline</button>
+    </div>
+  </section>
+
+  <section class="stages">
+    <div class="stage">
+      <div class="stage-title">1. Audio Decode</div>
+      <div class="bar"><div id="prog-decode"></div></div>
+      <div class="stage-status" id="status-decode">Idle</div>
+    </div>
+    <div class="stage">
+      <div class="stage-title">2. Cohere Nano Q4 (WebGPU)</div>
+      <div class="bar"><div id="prog-asr"></div></div>
+      <div class="stage-status" id="status-asr">Idle</div>
+    </div>
+    <div class="stage">
+      <div class="stage-title">3. Nemotron-3 Diarize</div>
+      <div class="bar"><div id="prog-diar"></div></div>
+      <div class="stage-status" id="status-diar">Idle</div>
+    </div>
+    <div class="stage">
+      <div class="stage-title">4. Speaker ID LLM (WebGPU)</div>
+      <div class="bar"><div id="prog-llm"></div></div>
+      <div class="stage-status" id="status-llm">Idle</div>
+    </div>
+  </section>
+
+  <section class="card" id="results-card" hidden>
+    <div class="row" style="justify-content:space-between;">
+      <strong>Identified Speakers (click ▶ 5s to verify voice, edit inline)</strong>
+      <div class="row">
+        <input type="text" id="search-box" placeholder="Search transcript..." />
+        <button type="button" id="export-md-btn">Download .md</button>
+      </div>
+    </div>
+    <div id="speakers-list"></div>
+    <div id="transcript-list"></div>
+  </section>
+
+  <section class="card">
+    <div class="stage-title">Live Log</div>
+    <pre id="log-box"></pre>
+  </section>
+</div>
+<script type="module" src="./app.js"></script>
+</body>
+</html>
