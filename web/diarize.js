@@ -3,6 +3,9 @@
 import * as ort from "./asr/ort.js";
 import { logMel, SAMPLE_RATE } from "./asr/features.js";
 import { exclusive } from "./asr/ortlock.js";
+import { fetchCached } from "./asr/modelstore.js";
+
+const NEMOTRON_CACHE_VERSION = "nemotron-3-diar-v1";
 
 const SUBSAMPLING = 8;
 const D_MODEL = 512;
@@ -193,22 +196,47 @@ export class Diarizer {
         const hasGpu = backend !== "wasm" && "gpu" in navigator && !!(await navigator.gpu.requestAdapter().catch(() => null));
         d.backend = hasGpu ? "webgpu" : "wasm";
         const stepFile = d.backend === "webgpu" ? "step.onnx" : "step_int8.onnx";
-        onProgress?.(`Fetching Nemotron-3 (${stepFile})...`, 0);
+        onProgress?.(`Loading Nemotron-3 (${stepFile})...`, 0.02);
 
-        const [melBuf, silBuf, embedBuf, stepBuf] = await Promise.all([
-            fetch(`${dir}mel_filters.bin`).then((r) => r.arrayBuffer()),
-            fetch(`${dir}silence_embeds.bin`).then((r) => r.arrayBuffer()),
-            fetch(`${dir}embed.onnx`).then((r) => r.arrayBuffer()),
-            fetch(`${dir}${stepFile}`).then((r) => r.arrayBuffer()),
-        ]);
+        const files = ["mel_filters.bin", "silence_embeds.bin", "embed.onnx", stepFile];
+        const loadedBytes = new Map();
+        const totalBytes = new Map();
+        const sources = new Set();
+        const report = () => {
+            let got = 0, tot = 0;
+            for (const f of files) {
+                got += loadedBytes.get(f) || 0;
+                tot += totalBytes.get(f) || 0;
+            }
+            if (tot > 0) {
+                const frac = Math.min(1, got / tot);
+                onProgress?.(
+                    `Loading Nemotron-3 (${stepFile}): ${(got / 1e6).toFixed(0)}/${(tot / 1e6).toFixed(0)} MB`,
+                    0.02 + 0.78 * frac,
+                );
+            }
+        };
 
-        d.melFilters = new Float32Array(melBuf);
-        d.silenceEmbeds = new Float32Array(silBuf);
+        const fetchOne = async (f) => {
+            const res = await fetchCached(`${dir}${f}`, `${NEMOTRON_CACHE_VERSION}-${f}`, (got, tot) => {
+                loadedBytes.set(f, got);
+                if (tot > 0) totalBytes.set(f, tot);
+                report();
+            });
+            sources.add(res.source);
+            return res.buf;
+        };
+
+        const [melU8, silU8, embedU8, stepU8] = await Promise.all(files.map(fetchOne));
+
+        d.melFilters = new Float32Array(melU8.buffer, melU8.byteOffset, Math.floor(melU8.byteLength / 4));
+        d.silenceEmbeds = new Float32Array(silU8.buffer, silU8.byteOffset, Math.floor(silU8.byteLength / 4));
         d.stepFile = stepFile;
+        d.source = [...sources].join("+");
         d.loadMs = performance.now() - t0;
 
         const t1 = performance.now();
-        onProgress?.(`Initializing Nemotron-3 (${d.backend})...`, 0.3);
+        onProgress?.(`Initializing Nemotron-3 (${d.backend})...`, 0.85);
         const wasmOpts = {
             executionProviders: ["wasm"],
             graphOptimizationLevel: "all",
@@ -219,8 +247,8 @@ export class Diarizer {
             graphOptimizationLevel: "all",
             logSeverityLevel: 3,
         };
-        d.embedSess = await exclusive(() => ort.InferenceSession.create(new Uint8Array(embedBuf), wasmOpts));
-        d.stepSess = await exclusive(() => ort.InferenceSession.create(new Uint8Array(stepBuf), stepOpts));
+        d.embedSess = await exclusive(() => ort.InferenceSession.create(embedU8, wasmOpts));
+        d.stepSess = await exclusive(() => ort.InferenceSession.create(stepU8, stepOpts));
         d.initMs = performance.now() - t1;
         return d;
     }

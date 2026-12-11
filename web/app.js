@@ -16,7 +16,69 @@ import {
 
 const COLORS = ["#2563eb", "#059669", "#d97706", "#9333ea", "#dc2626", "#0891b2", "#4f46e5", "#be185d"];
 
+const DEFAULT_HF_ASR_DIR = "https://huggingface.co/rjwittams/cohere-transcribe-2-nano-onnx-q4/resolve/main/";
+const DEFAULT_HF_DIAR_DIR = "https://huggingface.co/NealCaren/Nemotron-3-Diarization-ONNX/resolve/main/";
+
 const $ = (id) => document.getElementById(id);
+
+function ensureSlash(url) {
+    return url.endsWith("/") ? url : `${url}/`;
+}
+
+async function urlExists(url) {
+    try {
+        const r = await fetch(url, { method: "HEAD", cache: "no-store" });
+        return r.ok;
+    } catch {
+        return false;
+    }
+}
+
+async function resolveModelDirs() {
+    const params = new URLSearchParams(location.search);
+    const cfg = window.MODEL_CONFIG || {};
+    const modelsBase = params.get("modelsBase") || cfg.modelsBase || "";
+    let asrDir = params.get("asrBase") || cfg.asrBase || (modelsBase ? `${ensureSlash(modelsBase)}cohere-nano/` : "");
+    let diarDir = params.get("diarBase") || cfg.diarBase || (modelsBase ? `${ensureSlash(modelsBase)}nemotron-diar/` : "");
+
+    const isLocal = location.hostname === "localhost" || location.hostname === "127.0.0.1";
+    if (!asrDir) {
+        asrDir = isLocal && (await urlExists("/models/cohere-nano/manifest.json"))
+            ? "/models/cohere-nano/"
+            : DEFAULT_HF_ASR_DIR;
+    }
+    if (!diarDir) {
+        diarDir = isLocal && (await urlExists("/models/nemotron-diar/mel_filters.bin"))
+            ? "/models/nemotron-diar/"
+            : DEFAULT_HF_DIAR_DIR;
+    }
+    return { asrDir: ensureSlash(asrDir), diarDir: ensureSlash(diarDir) };
+}
+
+async function fetchRssFromUrl(rawUrl, episodeQuery = "") {
+    const url = rawUrl.trim();
+    if (!url) throw new Error("Enter an RSS feed URL first.");
+    const proxyUrl = `/api/rss?url=${encodeURIComponent(url)}`;
+    let resp = await fetch(proxyUrl).catch(() => null);
+    if (!resp || resp.status === 404) {
+        // Fallback for static hosts without Cloudflare Pages Functions (works on CORS-enabled feeds)
+        resp = await fetch(url);
+    }
+    if (!resp.ok) {
+        let detail = `HTTP ${resp.status}`;
+        try {
+            const j = await resp.json();
+            if (j?.error) detail = j.error;
+        } catch {}
+        throw new Error(detail);
+    }
+    const xml = await resp.text();
+    const ctx = parseRssXml(xml, episodeQuery);
+    state.context = ctx;
+    $("rss-label").textContent = `${ctx.show.title} — ${ctx.episode.title}`;
+    log(`Fetched RSS: ${ctx.show.title} — ${ctx.episode.title}`);
+    return ctx;
+}
 
 const state = {
     audioFile: null,
@@ -389,11 +451,13 @@ async function runPipeline() {
         log(`Decoded ${fmtTime(dec.duration)} (${dec.pcm.length.toLocaleString()} samples) in ${(dec.ms / 1000).toFixed(2)}s`);
 
         // 1. Transcription (Cohere Nano Q4 + align.onnx on WebGPU)
+        const { asrDir, diarDir } = await resolveModelDirs();
+        log(`Model sources: ASR=${asrDir} | Diarize=${diarDir}`);
         setStage("asr", 0.05, "Loading Cohere Nano Q4 (WebGPU)...");
         const tAsrLoad0 = performance.now();
         const transcriber = await Transcriber.load({
             base: "./",
-            dir: "/models/cohere-nano/",
+            dir: asrDir,
             onProgress: (loaded, total) => {
                 if (total > 0) setStage("asr", 0.05 + 0.15 * (loaded / total), `Loading Nano Q4: ${(loaded / 1e6).toFixed(0)}/${(total / 1e6).toFixed(0)} MB`);
             },
@@ -436,12 +500,12 @@ async function runPipeline() {
         setStage("diar", 0.05, `Loading Nemotron-3 Diarization (${diarBackend})...`);
         const tDiarLoad0 = performance.now();
         const diarizer = await Diarizer.load({
-            dir: "/models/nemotron-diar/",
+            dir: diarDir,
             backend: diarBackend,
             onProgress: (msg, frac) => setStage("diar", 0.2 * frac, msg),
         });
         const diarLoadMs = performance.now() - tDiarLoad0;
-        log(`Diarizer loaded: backend=${diarizer.backend}, file=${diarizer.stepFile} (fetch ${(diarizer.loadMs / 1000).toFixed(1)}s, init ${(diarizer.initMs / 1000).toFixed(1)}s)`);
+        log(`Diarizer loaded: backend=${diarizer.backend}, file=${diarizer.stepFile}, source=${diarizer.source || "network"} (fetch ${(diarizer.loadMs / 1000).toFixed(1)}s, init ${(diarizer.initMs / 1000).toFixed(1)}s)`);
 
         const tDiarRun0 = performance.now();
         const diarRes = await diarizer.diarize(dec.pcm, {
@@ -663,9 +727,22 @@ $("rss-file").addEventListener("change", async (e) => {
     const f = e.target.files?.[0];
     if (!f) return;
     const xml = await f.text();
-    state.context = parseRssXml(xml);
+    const epQuery = $("rss-episode")?.value || "";
+    state.context = parseRssXml(xml, epQuery);
     $("rss-label").textContent = `${state.context.show.title} — ${state.context.episode.title}`;
     log(`Loaded RSS file: ${state.context.show.title} — ${state.context.episode.title}`);
+});
+
+$("fetch-rss-btn")?.addEventListener("click", async () => {
+    const btn = $("fetch-rss-btn");
+    btn.disabled = true;
+    try {
+        await fetchRssFromUrl($("rss-url")?.value || "", $("rss-episode")?.value || "");
+    } catch (e) {
+        log(`RSS fetch error: ${e.message}`);
+    } finally {
+        btn.disabled = false;
+    }
 });
 
 $("load-sample-btn").addEventListener("click", async () => {

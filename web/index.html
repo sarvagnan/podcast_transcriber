@@ -70,6 +70,11 @@
       <label class="btn">Choose RSS XML <input id="rss-file" type="file" accept=".xml,.rss,text/xml" hidden /></label>
     </div>
     <div class="row">
+      <input type="text" id="rss-url" placeholder="Or paste RSS feed URL (https://...)" style="flex:1;min-width:240px;" />
+      <input type="text" id="rss-episode" placeholder="Episode # or title (latest if blank)" style="width:210px;" />
+      <button type="button" id="fetch-rss-btn">Fetch RSS</button>
+    </div>
+    <div class="row">
       <span class="muted">Audio: <strong id="audio-label">none</strong></span>
       <span class="muted">· RSS: <strong id="rss-label">none</strong></span>
     </div>

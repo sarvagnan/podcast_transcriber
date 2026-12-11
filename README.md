@@ -160,22 +160,32 @@ uv run python pipeline/batch.py --manifest jobs.json --out-root runs/batch
 
 ### Running Locally
 
-1. Ensure the ONNX models are cached in `~/.cache/huggingface/hub/` (downloaded automatically if you pull `rjwittams/cohere-transcribe-2-nano-onnx-q4` and `NealCaren/Nemotron-3-Diarization-ONNX`).
-2. Start the COOP/COEP local dev server:
+1. Start the COOP/COEP local dev server:
 
 ```bash
 python3 web/serve.py --port 8765
 ```
 
-3. Open `http://localhost:8765/` in Chrome/Edge (with WebGPU enabled), choose any local audio file and RSS XML (or pick from local episodes under `runs/podcasts/` via `/api/samples`), and click **Run Browser Pipeline**.
+2. Open `http://localhost:8765/` in Chrome/Edge (with WebGPU enabled), choose any local audio file and RSS XML (or paste an RSS URL, or pick from local episodes under `runs/podcasts/` via `/api/samples`), and click **Run Browser Pipeline**. On `localhost`, models load from `~/.cache/huggingface/hub/` if present and automatically fall back to Hugging Face CDN (cached in OPFS on first run).
+
+### Deploying to Cloudflare Pages
+
+`web/` is under 1 MB total and deploys directly to Cloudflare Pages via `wrangler.toml`, `web/_headers` (COOP/COEP `credentialless` for `SharedArrayBuffer` + threaded WASM), and `functions/api/rss.js` (CORS-safe RSS URL proxy at `/api/rss?url=...`).
+
+```bash
+npx wrangler pages deploy
+```
+
+Or connect the Git repo in the Cloudflare Pages dashboard with **Build command** empty and **Build output directory** set to `web`. All ONNX weights (Cohere Nano Q4, Nemotron-3, BGE-small, and WebLLM) load directly from Hugging Face / CDN and cache in browser storage (OPFS / Cache API). To serve the ONNX weights from your own Cloudflare R2 bucket instead, pass `?modelsBase=https://your-r2-domain/` (or `?asrBase=...&diarBase=...`, or set `window.MODEL_CONFIG`).
 
 ## Repository Layout
 
 ```text
 diarize_c/              Native C/Metal & Accelerate engine for Nemotron-3-Diarization
+functions/              Cloudflare Pages Functions (CORS-safe /api/rss proxy)
 pipeline/               Python CLI orchestration, ASR/diarize wrappers, LLM adapters, viewer
 vendor/cohere-asr.c/    Vendored cohere-asr.c with Q8_0 / Q4_0 Metal quantization & batched chunk decoding
-web/                    Client-side WebGPU browser prototype (ONNX Runtime Web + WebLLM)
+web/                    Client-side WebGPU browser prototype (ONNX Runtime Web + WebLLM + _headers)
 ```
 
 ## Credits & Upstream Projects
