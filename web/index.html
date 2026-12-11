@@ -42,6 +42,10 @@
   .ts { font-family: ui-monospace, monospace; font-size: 11px; color: var(--muted); }
   .spk { font-weight: 650; font-size: 13px; }
   .turn-text { font-size: 13.5px; }
+  .chapter-row { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; padding: 6px 0; border-bottom: 1px solid #f4f4f5; }
+  .ch-ts { font-family: ui-monospace, monospace; font-size: 12px; color: #2563eb; cursor: pointer; background: none; border: none; padding: 0; font-weight: 600; }
+  .ch-title { width: 260px; font-weight: 600; }
+  .ch-sum { font-size: 12px; color: var(--muted); flex: 1; min-width: 200px; }
   #log-box { margin: 0; background: #18181b; color: #e4e4e7; padding: 10px 12px; border-radius: 8px; font-family: ui-monospace, monospace; font-size: 11.5px; max-height: 180px; overflow-y: auto; white-space: pre-wrap; }
 </style>
 </head>
@@ -73,7 +77,11 @@
       </select>
       <label style="display:flex;align-items:center;gap:6px;">
         <input type="checkbox" id="enable-llm" checked />
-        Speaker ID:
+        Speaker ID
+      </label>
+      <label style="display:flex;align-items:center;gap:6px;">
+        <input type="checkbox" id="enable-chapters" checked />
+        Chapters (BGE DP)
       </label>
       <select id="llm-model">
         <option value="webllm:Qwen3-1.7B-q4f16_1-MLC">WebLLM: Qwen3-1.7B-q4f16_1 (sharded WebGPU)</option>
@@ -105,6 +113,19 @@
       <div class="bar"><div id="prog-llm"></div></div>
       <div class="stage-status" id="status-llm">Idle</div>
     </div>
+    <div class="stage">
+      <div class="stage-title">5. Chapters (BGE DP + LLM)</div>
+      <div class="bar"><div id="prog-chapters"></div></div>
+      <div class="stage-status" id="status-chapters">Idle</div>
+    </div>
+  </section>
+
+  <section class="card" id="chapters-card" hidden>
+    <div class="row" style="justify-content:space-between;">
+      <strong>Chapters (Adaptive BGE-small DP — click timestamp to jump, edit inline)</strong>
+      <button type="button" id="export-chapters-btn">Download chapters.json</button>
+    </div>
+    <div id="chapters-list"></div>
   </section>
 
   <section class="card" id="results-card" hidden>

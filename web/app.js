@@ -3,7 +3,8 @@ import { SAMPLE_RATE } from "./asr/features.js";
 import { Diarizer } from "./diarize.js";
 import { combineTranscript } from "./combine.js";
 import { fmtTime, parseRssXml } from "./rss.js";
-import { identifySpeakersInBrowser } from "./speaker_id.js";
+import { runLlmTasksInBrowser } from "./speaker_id.js";
+import { buildChapterTitlePrompts, segmentChaptersInBrowser } from "./chapters.js";
 
 const COLORS = ["#2563eb", "#059669", "#d97706", "#9333ea", "#dc2626", "#0891b2", "#4f46e5", "#be185d"];
 
@@ -19,6 +20,7 @@ const state = {
     combined: null,
     speakerMap: new Map(), // id -> { name, role, evidence }
     llmResult: null,
+    chapters: [],
     playCtx: null,
     playSrc: null,
 };
@@ -86,22 +88,15 @@ async function decodeTo16kMono(arrayBuffer) {
     };
 }
 
-function playSpeakerClip(speakerId) {
-    if (!state.audioBuffer16k || !state.combined) return;
+function playClipAt(startSec, maxDur = 5.0) {
+    if (!state.audioBuffer16k) return;
     if (state.playSrc) {
         try { state.playSrc.stop(); } catch {}
         state.playSrc = null;
     }
-    // Find longest turn for this speaker to give a clear 5-second preview
-    const spTurns = state.combined.turns.filter((t) => t.speaker === speakerId);
-    if (!spTurns.length) return;
-    const best = [...spTurns].sort((a, b) => (b.end - b.start) - (a.end - a.start))[0];
-    const startSec = best.start;
-    const durSec = Math.min(5.0, Math.max(1.5, best.end - best.start));
-    const i0 = Math.floor(startSec * SAMPLE_RATE);
-    const i1 = Math.min(state.audioBuffer16k.length, Math.floor((startSec + durSec) * SAMPLE_RATE));
+    const i0 = Math.max(0, Math.floor(startSec * SAMPLE_RATE));
+    const i1 = Math.min(state.audioBuffer16k.length, Math.floor((startSec + maxDur) * SAMPLE_RATE));
     if (i1 <= i0) return;
-
     if (!state.playCtx) state.playCtx = new AudioContext({ sampleRate: SAMPLE_RATE });
     const buf = state.playCtx.createBuffer(1, i1 - i0, SAMPLE_RATE);
     buf.copyToChannel(state.audioBuffer16k.subarray(i0, i1), 0);
@@ -110,6 +105,81 @@ function playSpeakerClip(speakerId) {
     src.connect(state.playCtx.destination);
     src.start();
     state.playSrc = src;
+}
+
+function playSpeakerClip(speakerId) {
+    if (!state.audioBuffer16k || !state.combined) return;
+    // Find longest turn for this speaker to give a clear 5-second preview
+    const spTurns = state.combined.turns.filter((t) => t.speaker === speakerId);
+    if (!spTurns.length) return;
+    const best = [...spTurns].sort((a, b) => (b.end - b.start) - (a.end - a.start))[0];
+    const durSec = Math.min(5.0, Math.max(1.5, best.end - best.start));
+    playClipAt(best.start, durSec);
+}
+
+function renderChapters() {
+    const card = $("chapters-card");
+    const list = $("chapters-list");
+    if (!state.chapters || !state.chapters.length) {
+        card.hidden = true;
+        list.innerHTML = "";
+        return;
+    }
+    list.innerHTML = "";
+    for (let i = 0; i < state.chapters.length; i++) {
+        const ch = state.chapters[i];
+        const row = document.createElement("div");
+        row.className = "chapter-row";
+        row.innerHTML = `
+            <button type="button" class="ch-ts" data-jump="${ch.startTime}">${fmtTime(ch.startTime)}</button>
+            <input type="text" class="ch-title" data-ch="${i}" value="${(ch.title || "").replace(/"/g, "&quot;")}" />
+            <button type="button" class="btn-mini" data-ch-play="${ch.startTime}">▶ 5s</button>
+            <span class="ch-sum">${(ch.summary || "").replace(/</g, "&lt;")}</span>
+        `;
+        list.appendChild(row);
+    }
+    list.querySelectorAll(".ch-title").forEach((inp) => {
+        inp.addEventListener("input", (e) => {
+            const idx = Number(e.target.dataset.ch);
+            if (state.chapters[idx]) state.chapters[idx].title = e.target.value;
+        });
+    });
+    list.querySelectorAll("[data-ch-play]").forEach((btn) => {
+        btn.addEventListener("click", () => playClipAt(Number(btn.dataset.chPlay), 5.0));
+    });
+    list.querySelectorAll("[data-jump]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+            const t = Number(btn.dataset.jump);
+            const turns = $("transcript-list").querySelectorAll(".turn");
+            for (const el of turns) {
+                if (Number(el.dataset.start) >= t - 1.0) {
+                    el.scrollIntoView({ behavior: "smooth", block: "start" });
+                    break;
+                }
+            }
+        });
+    });
+    card.hidden = false;
+}
+
+function exportChaptersJson() {
+    if (!state.chapters?.length) return;
+    const payload = {
+        version: "1.2.0",
+        method: "local-dp (browser WebGPU/WASM)",
+        duration: Math.round(state.audioSeconds * 100) / 100,
+        chapters: state.chapters.map((c) => ({
+            startTime: c.startTime,
+            endTime: c.endTime,
+            title: c.title,
+            summary: c.summary || "",
+        })),
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = "chapters.json";
+    a.click();
 }
 
 function renderSpeakersAndTranscript() {
@@ -162,7 +232,7 @@ function renderTranscriptOnly() {
         if (q && !t.text.toLowerCase().includes(q) && !name.toLowerCase().includes(q)) continue;
         const color = COLORS[t.speaker % COLORS.length];
         html.push(
-            `<div class="turn">
+            `<div class="turn" data-start="${t.start}">
                 <div class="turn-head">
                     <span class="ts">${fmtTime(t.start)}</span>
                     <span class="spk" style="color:${color}">${name}</span>
@@ -178,6 +248,13 @@ function exportMarkdown() {
     if (!state.combined) return;
     const lines = [];
     if (state.context?.episode?.title) lines.push(`# ${state.context.episode.title}\n`);
+    if (state.chapters?.length) {
+        lines.push("## Chapters\n");
+        for (const ch of state.chapters) {
+            lines.push(`- **${fmtTime(ch.startTime)}** — **${ch.title}**${ch.summary ? `: ${ch.summary}` : ""}`);
+        }
+        lines.push("\n## Transcript\n");
+    }
     for (const t of state.combined.turns) {
         const name = state.speakerMap.get(t.speaker)?.name || `Speaker ${t.speaker}`;
         lines.push(`**[${fmtTime(t.start)}] ${name}:** ${t.text}\n`);
@@ -322,39 +399,110 @@ async function runPipeline() {
         log(`Combined into ${combined.turns.length} turns in ${combMs.toFixed(0)} ms (${combined.smoothed} smoothed)`);
         renderSpeakersAndTranscript();
 
-        // 4. Optional Speaker ID LLM in browser (WebGPU)
-        if ($("enable-llm").checked) {
+        // 4a. Optional Adaptive BGE-small DP Chapter Segmentation (dedicated 33 MB WASM worker)
+        const wantSpeakerId = $("enable-llm").checked;
+        const wantChapters = $("enable-chapters")?.checked ?? false;
+        let dpRes = null;
+        state.chapters = [];
+        renderChapters();
+
+        if (wantChapters) {
+            setStage("chapters", 0.05, "Loading BGE-small embedder...");
+            dpRes = await segmentChaptersInBrowser({
+                turns: combined.turns,
+                totalDuration: dec.duration,
+                speakerMap: state.speakerMap,
+                onProgress: (msg, frac) => setStage("chapters", 0.5 * frac, msg),
+                onLog: log,
+            });
+            state.chapters = dpRes.chapters;
+            renderChapters();
+            log(
+                `BGE-small DP found ${dpRes.chapters.length} chapters ` +
+                `(lam=${dpRes.chosenLam}, var=${dpRes.varEp}, ${dpRes.beatCount} beats, ` +
+                `embed ${(dpRes.embedRunMs / 1000).toFixed(1)}s, DP ${dpRes.dpMs.toFixed(0)}ms)`,
+            );
+            if (!wantSpeakerId) {
+                setStage("chapters", 0.55, `${dpRes.chapters.length} boundaries found — titling...`);
+            } else {
+                setStage("chapters", 0.5, `${dpRes.chapters.length} boundaries found (waiting for LLM)...`);
+            }
+        } else {
+            setStage("chapters", 1, "Skipped");
+        }
+
+        // 4b. Single-load WebGPU LLM Worker for Speaker ID + per-chapter titling
+        if (wantSpeakerId || wantChapters) {
             const modelId = $("llm-model").value;
-            setStage("llm", 0.05, `Loading ${modelId}...`);
-            const llmRes = await identifySpeakersInBrowser({
+            const chapterPrompts = wantChapters && dpRes
+                ? buildChapterTitlePrompts(dpRes.chapters, dec.duration, state.context)
+                : [];
+            if (wantSpeakerId) setStage("llm", 0.05, `Loading ${modelId}...`);
+            else setStage("llm", 1, "Skipped");
+
+            const llmRes = await runLlmTasksInBrowser({
                 turns: combined.turns,
                 context: state.context || { show: {}, episode: {} },
+                doSpeakerId: wantSpeakerId,
+                chapterPrompts,
                 modelId,
-                onProgress: (msg, frac) => setStage("llm", frac, msg),
+                onProgress: (msg, frac) => {
+                    if (wantSpeakerId) setStage("llm", frac, msg);
+                    else if (wantChapters) setStage("chapters", 0.5 + 0.15 * frac, msg);
+                },
+                onChapterProgress: (msg, frac) => setStage("chapters", frac, msg),
                 onLog: log,
             });
             state.llmResult = llmRes;
-            for (const s of llmRes.speakers) {
-                state.speakerMap.set(Number(s.id), {
-                    name: s.name || `Speaker ${s.id}`,
-                    role: s.role || "unknown",
-                    evidence: s.evidence || "",
-                });
+
+            if (wantSpeakerId) {
+                for (const s of llmRes.speakers) {
+                    state.speakerMap.set(Number(s.id), {
+                        name: s.name || `Speaker ${s.id}`,
+                        role: s.role || "unknown",
+                        evidence: s.evidence || "",
+                    });
+                }
+                setStage("llm", 1, `Named ${llmRes.speakers.length} speakers in ${(llmRes.genMs / 1000).toFixed(1)}s (load ${(llmRes.loadMs / 1000).toFixed(1)}s)`);
+                bench.stages.speakerId = {
+                    modelId: llmRes.modelId,
+                    device: llmRes.device,
+                    loadMs: Math.round(llmRes.loadMs),
+                    genMs: Math.round(llmRes.genMs),
+                    inputTokens: llmRes.inputTokens,
+                    outputTokens: llmRes.outputTokens,
+                    decodeTokPerSec: llmRes.decodeTokPerSec,
+                    speakers: llmRes.speakers,
+                };
+                log(`Speaker ID complete: ${llmRes.speakers.map((s) => `S${s.id}=${s.name} (${s.role})`).join(", ")}`);
+                renderSpeakersAndTranscript();
             }
-            setStage("llm", 1, `Named ${llmRes.speakers.length} speakers in ${(llmRes.genMs / 1000).toFixed(1)}s (load ${(llmRes.loadMs / 1000).toFixed(1)}s)`);
-            bench.stages.speakerId = {
-                modelId: llmRes.modelId,
-                device: llmRes.device,
-                loadMs: Math.round(llmRes.loadMs),
-                genMs: Math.round(llmRes.genMs),
-                inputTokens: llmRes.inputTokens,
-                outputTokens: llmRes.outputTokens,
-                decodeTokPerSec: llmRes.decodeTokPerSec,
-                speakers: llmRes.speakers,
-            };
+
+            if (wantChapters && dpRes) {
+                for (let i = 0; i < state.chapters.length; i++) {
+                    const titled = llmRes.chapterTitles?.[i];
+                    if (titled) {
+                        state.chapters[i].title = titled.title || state.chapters[i].title;
+                        state.chapters[i].summary = titled.summary || "";
+                    }
+                }
+                const chTotalMs = dpRes.embedLoadMs + dpRes.embedRunMs + dpRes.dpMs + (llmRes.chapterGenMs || 0);
+                setStage("chapters", 1, `${state.chapters.length} chapters in ${(chTotalMs / 1000).toFixed(1)}s (lam=${dpRes.chosenLam})`);
+                bench.stages.chapters = {
+                    count: state.chapters.length,
+                    chosenLam: dpRes.chosenLam,
+                    varEp: dpRes.varEp,
+                    beatCount: dpRes.beatCount,
+                    embedLoadMs: Math.round(dpRes.embedLoadMs),
+                    embedRunMs: Math.round(dpRes.embedRunMs),
+                    dpMs: Math.round(dpRes.dpMs),
+                    titleGenMs: Math.round(llmRes.chapterGenMs || 0),
+                    titleTokens: llmRes.chapterTokens || 0,
+                    chapters: state.chapters.map((c) => ({ startTime: c.startTime, title: c.title, summary: c.summary })),
+                };
+                renderChapters();
+            }
             bench.memory.afterLlm = memSnapshot();
-            log(`Speaker ID complete: ${llmRes.speakers.map((s) => `S${s.id}=${s.name} (${s.role})`).join(", ")}`);
-            renderSpeakersAndTranscript();
         } else {
             setStage("llm", 1, "Skipped");
         }
@@ -405,10 +553,12 @@ $("load-sample-btn").addEventListener("click", async () => {
 $("run-btn").addEventListener("click", runPipeline);
 $("search-box").addEventListener("input", renderTranscriptOnly);
 $("export-md-btn").addEventListener("click", exportMarkdown);
+$("export-chapters-btn").addEventListener("click", exportChaptersJson);
 
 // Expose helper for automated browser testing
-window.__runSample = async (slug, { enableLlm = true, modelId = "webllm:Qwen3-1.7B-q4f16_1-MLC", diarBackend = "webgpu" } = {}) => {
+window.__runSample = async (slug, { enableLlm = true, enableChapters = true, modelId = "webllm:Qwen3-1.7B-q4f16_1-MLC", diarBackend = "webgpu" } = {}) => {
     $("enable-llm").checked = enableLlm;
+    if ($("enable-chapters")) $("enable-chapters").checked = enableChapters;
     $("llm-model").value = modelId;
     if ($("diar-backend")) $("diar-backend").value = diarBackend;
     await loadSample(slug);

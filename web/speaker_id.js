@@ -3,17 +3,22 @@
 
 import { buildSpeakerPrompt, formatContextBlock } from "./rss.js";
 
-export function identifySpeakersInBrowser({
+export function runLlmTasksInBrowser({
     turns,
     context,
+    doSpeakerId = true,
+    chapterPrompts = [],
     modelId = "webllm:Qwen3-1.7B-q4f16_1-MLC",
     dtype = "q4f16",
     onProgress,
+    onChapterProgress,
     onLog,
 }) {
     const contextBlock = formatContextBlock(context);
-    const userPrompt = buildSpeakerPrompt(contextBlock, turns);
-    const speakerIds = [...new Set(turns.map((t) => Number(t.speaker)))].sort((a, b) => a - b);
+    const userPrompt = doSpeakerId ? buildSpeakerPrompt(contextBlock, turns) : "";
+    const speakerIds = doSpeakerId
+        ? [...new Set(turns.map((t) => Number(t.speaker)))].sort((a, b) => a - b)
+        : [];
 
     return new Promise((resolve, reject) => {
         const worker = new Worker(new URL("./llm_worker.js", import.meta.url), { type: "module" });
@@ -23,6 +28,7 @@ export function identifySpeakersInBrowser({
         worker.onmessage = (ev) => {
             const msg = ev.data;
             if (msg.type === "progress") onProgress?.(msg.msg, msg.frac);
+            else if (msg.type === "chapter_progress") onChapterProgress?.(msg.msg, msg.frac);
             else if (msg.type === "log") onLog?.(msg.msg);
             else if (msg.type === "done") {
                 cleanup();
@@ -36,6 +42,10 @@ export function identifySpeakersInBrowser({
             cleanup();
             reject(new Error(err.message || "LLM worker error"));
         };
-        worker.postMessage({ userPrompt, speakerIds, modelId, dtype });
+        worker.postMessage({ userPrompt, speakerIds, chapterPrompts, modelId, dtype });
     });
+}
+
+export function identifySpeakersInBrowser(opts) {
+    return runLlmTasksInBrowser({ ...opts, doSpeakerId: true, chapterPrompts: [] });
 }

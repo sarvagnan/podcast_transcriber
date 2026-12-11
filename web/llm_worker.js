@@ -108,10 +108,29 @@ Rules:
 - If a speaker cannot be identified with high confidence, keep "Speaker N" with role "unknown".
 - Return ONLY JSON matching the provided schema.`;
 
-async function runWebLLM(mlcModel, userPrompt, speakerIds) {
+const CHAPTER_TITLE_SYSTEM_PROMPT = `Write a concise podcast chapter title and 1-sentence summary for ONLY the specific topic discussed in the Transcript Excerpt.
+
+Rules:
+- "title": 3-7 words naming the SPECIFIC subject discussed in the Transcript Excerpt (like a human podcast producer).
+- NEVER reuse the podcast's overall episode title or tagline, and never copy filler greetings ("Hello and welcome").
+- "summary": one concise, concrete sentence describing what is discussed in this excerpt.
+- If an Optional Spelling Reference appears after the excerpt, use it ONLY to spell names/products that actually appear in the excerpt.
+- Return ONLY JSON matching the provided schema.`;
+
+const CHAPTER_TITLE_SCHEMA = JSON.stringify({
+    type: "object",
+    additionalProperties: false,
+    required: ["title", "summary"],
+    properties: {
+        title: { type: "string" },
+        summary: { type: "string" },
+    },
+});
+
+async function runWebLLM(mlcModel, userPrompt, speakerIds, chapterPrompts = []) {
     const tLoad0 = performance.now();
     self.postMessage({ type: "progress", msg: `Loading WebLLM ${mlcModel}...`, frac: 0.05 });
-    self.postMessage({ type: "log", msg: `Speaker ID worker (WebLLM): ${mlcModel}` });
+    self.postMessage({ type: "log", msg: `LLM worker (WebLLM): ${mlcModel}` });
 
     const { CreateMLCEngine } = await import(WEBLLM_CDN);
     const engine = await CreateMLCEngine(mlcModel, {
@@ -120,44 +139,95 @@ async function runWebLLM(mlcModel, userPrompt, speakerIds) {
             self.postMessage({
                 type: "progress",
                 msg: p.text || `Loading ${mlcModel}...`,
-                frac: 0.05 + 0.60 * frac,
+                frac: 0.05 + 0.50 * frac,
             });
         },
     });
     const loadMs = performance.now() - tLoad0;
 
     try {
-        const tGen0 = performance.now();
-        self.postMessage({ type: "progress", msg: `Generating speaker map (${mlcModel})...`, frac: 0.72 });
-
         const isQwen3 = /qwen3/i.test(mlcModel);
-        const content = isQwen3 ? `${userPrompt}\n\n/no_think` : userPrompt;
-        const schemaStr = JSON.stringify(buildSpeakerSchema(speakerIds));
+        let speakers = [];
+        let rawOutput = "";
+        let genMs = 0;
+        let inTok = 0;
+        let outTok = 0;
+        let tps = 0;
 
-        const resp = await engine.chat.completions.create({
-            messages: [
-                { role: "system", content: WEBLLM_SYSTEM_PROMPT },
-                { role: "user", content },
-            ],
-            temperature: 0.1,
-            max_tokens: 768,
-            response_format: { type: "json_object", schema: schemaStr },
-            ...(isQwen3 ? { extra_body: { enable_thinking: false } } : {}),
-        });
+        if (userPrompt && speakerIds.length) {
+            const tGen0 = performance.now();
+            self.postMessage({ type: "progress", msg: `Generating speaker map (${mlcModel})...`, frac: 0.60 });
 
-        const genMs = performance.now() - tGen0;
-        const decoded = resp.choices?.[0]?.message?.content || "";
-        const usage = resp.usage || {};
-        const inTok = usage.prompt_tokens || 0;
-        const outTok = usage.completion_tokens || 0;
-        const tps = usage.extra?.decode_tokens_per_s || (outTok / Math.max(0.01, genMs / 1000));
-        self.postMessage({
-            type: "log",
-            msg: `WebLLM prompt=${inTok} tok, generated=${outTok} tok in ${(genMs / 1000).toFixed(1)}s (${tps.toFixed(1)} tok/s)`,
-        });
+            const content = isQwen3 ? `${userPrompt}\n\n/no_think` : userPrompt;
+            const schemaStr = JSON.stringify(buildSpeakerSchema(speakerIds));
 
-        const parsed = extractJsonObject(decoded);
-        const speakers = normalizeSpeakers(parsed, speakerIds);
+            const resp = await engine.chat.completions.create({
+                messages: [
+                    { role: "system", content: WEBLLM_SYSTEM_PROMPT },
+                    { role: "user", content },
+                ],
+                temperature: 0.1,
+                max_tokens: 768,
+                response_format: { type: "json_object", schema: schemaStr },
+                ...(isQwen3 ? { extra_body: { enable_thinking: false } } : {}),
+            });
+
+            genMs = performance.now() - tGen0;
+            rawOutput = resp.choices?.[0]?.message?.content || "";
+            const usage = resp.usage || {};
+            inTok = usage.prompt_tokens || 0;
+            outTok = usage.completion_tokens || 0;
+            tps = usage.extra?.decode_tokens_per_s || (outTok / Math.max(0.01, genMs / 1000));
+            self.postMessage({
+                type: "log",
+                msg: `WebLLM Speaker ID: prompt=${inTok} tok, generated=${outTok} tok in ${(genMs / 1000).toFixed(1)}s (${tps.toFixed(1)} tok/s)`,
+            });
+
+            const parsed = extractJsonObject(rawOutput);
+            speakers = normalizeSpeakers(parsed, speakerIds);
+        }
+
+        const chapterTitles = [];
+        let chapterGenMs = 0;
+        let chapterTokens = 0;
+        if (Array.isArray(chapterPrompts) && chapterPrompts.length) {
+            const tCh0 = performance.now();
+            for (let i = 0; i < chapterPrompts.length; i++) {
+                self.postMessage({
+                    type: "chapter_progress",
+                    msg: `Titling chapter ${i + 1}/${chapterPrompts.length}...`,
+                    frac: 0.5 + 0.5 * (i / chapterPrompts.length),
+                });
+                const cContent = isQwen3 ? `${chapterPrompts[i]}\n\n/no_think` : chapterPrompts[i];
+                try {
+                    const resp = await engine.chat.completions.create({
+                        messages: [
+                            { role: "system", content: CHAPTER_TITLE_SYSTEM_PROMPT },
+                            { role: "user", content: cContent },
+                        ],
+                        temperature: 0.1,
+                        max_tokens: 96,
+                        response_format: { type: "json_object", schema: CHAPTER_TITLE_SCHEMA },
+                        ...(isQwen3 ? { extra_body: { enable_thinking: false } } : {}),
+                    });
+                    const u = resp.usage || {};
+                    chapterTokens += (u.prompt_tokens || 0) + (u.completion_tokens || 0);
+                    const parsed = extractJsonObject(resp.choices?.[0]?.message?.content || "");
+                    chapterTitles.push({
+                        title: String(parsed?.title || "").trim() || `Chapter ${i + 1}`,
+                        summary: String(parsed?.summary || "").trim(),
+                    });
+                } catch (e) {
+                    self.postMessage({ type: "log", msg: `Chapter ${i + 1} titling fallback: ${e.message}` });
+                    chapterTitles.push({ title: `Chapter ${i + 1}`, summary: "" });
+                }
+            }
+            chapterGenMs = performance.now() - tCh0;
+            self.postMessage({
+                type: "log",
+                msg: `WebLLM titled ${chapterTitles.length} chapters in ${(chapterGenMs / 1000).toFixed(1)}s (${chapterTokens} tok)`,
+            });
+        }
 
         return {
             modelId: `webllm:${mlcModel}`,
@@ -168,15 +238,18 @@ async function runWebLLM(mlcModel, userPrompt, speakerIds) {
             inputTokens: inTok,
             outputTokens: outTok,
             decodeTokPerSec: Math.round(tps * 10) / 10,
-            rawOutput: decoded,
+            rawOutput,
             speakers,
+            chapterTitles,
+            chapterGenMs,
+            chapterTokens,
         };
     } finally {
         await engine.unload?.().catch?.(() => {});
     }
 }
 
-async function runTransformersJs(modelId, dtype, userPrompt) {
+async function runTransformersJs(modelId, dtype, userPrompt, chapterPrompts = []) {
     const tLoad0 = performance.now();
     self.postMessage({ type: "progress", msg: `Loading ${modelId} (${dtype}) in worker...`, frac: 0.05 });
     const { AutoTokenizer, AutoModelForCausalLM, env } = await import(TRANSFORMERS_CDN);
@@ -212,51 +285,99 @@ async function runTransformersJs(modelId, dtype, userPrompt) {
     const loadMs = performance.now() - tLoad0;
 
     try {
-        const tGen0 = performance.now();
-        self.postMessage({ type: "progress", msg: `Generating speaker map (${modelId})...`, frac: 0.72 });
+        let speakers = [];
+        let decoded = "";
+        let genMs = 0;
+        let inputLen = 0;
+        let outTokens = 0;
+        let tps = 0;
 
-        const messages = [
-            { role: "system", content: SPEAKER_SYSTEM_PROMPT },
-            { role: "user", content: userPrompt },
-        ];
-        let promptText;
-        try {
-            promptText = tokenizer.apply_chat_template(messages, {
-                add_generation_prompt: true,
-                tokenize: false,
-                enable_thinking: false,
+        if (userPrompt) {
+            const tGen0 = performance.now();
+            self.postMessage({ type: "progress", msg: `Generating speaker map (${modelId})...`, frac: 0.72 });
+
+            const messages = [
+                { role: "system", content: SPEAKER_SYSTEM_PROMPT },
+                { role: "user", content: userPrompt },
+            ];
+            let promptText;
+            try {
+                promptText = tokenizer.apply_chat_template(messages, {
+                    add_generation_prompt: true,
+                    tokenize: false,
+                    enable_thinking: false,
+                });
+            } catch {
+                promptText = tokenizer.apply_chat_template(messages, {
+                    add_generation_prompt: true,
+                    tokenize: false,
+                });
+            }
+
+            const prefill = "{\"speakers\":[";
+            const inputs = tokenizer(promptText + prefill, { return_tensors: "pt" });
+            inputLen = inputs.input_ids.dims[1];
+            self.postMessage({ type: "log", msg: `Speaker ID prompt: ${inputLen} tokens` });
+
+            const outputIds = await model.generate({
+                ...inputs,
+                max_new_tokens: 384,
+                do_sample: false,
+                repetition_penalty: 1.05,
             });
-        } catch {
-            promptText = tokenizer.apply_chat_template(messages, {
-                add_generation_prompt: true,
-                tokenize: false,
+
+            const genSlice = outputIds.slice(null, [inputLen, null]);
+            decoded = prefill + (tokenizer.batch_decode(genSlice, { skip_special_tokens: true })[0] || "");
+            genMs = performance.now() - tGen0;
+            outTokens = outputIds.dims[1] - inputLen;
+            tps = outTokens / Math.max(0.01, genMs / 1000);
+            self.postMessage({
+                type: "log",
+                msg: `Speaker ID generated ${outTokens} tokens in ${(genMs / 1000).toFixed(1)}s (${tps.toFixed(1)} tok/s)`,
             });
+
+            const parsed = extractJsonObject(decoded);
+            speakers = Array.isArray(parsed.speakers) ? parsed.speakers : [];
         }
 
-        const prefill = "{\"speakers\":[";
-        const inputs = tokenizer(promptText + prefill, { return_tensors: "pt" });
-        const inputLen = inputs.input_ids.dims[1];
-        self.postMessage({ type: "log", msg: `Speaker ID prompt: ${inputLen} tokens` });
-
-        const outputIds = await model.generate({
-            ...inputs,
-            max_new_tokens: 384,
-            do_sample: false,
-            repetition_penalty: 1.05,
-        });
-
-        const genSlice = outputIds.slice(null, [inputLen, null]);
-        const decoded = prefill + (tokenizer.batch_decode(genSlice, { skip_special_tokens: true })[0] || "");
-        const genMs = performance.now() - tGen0;
-        const outTokens = outputIds.dims[1] - inputLen;
-        const tps = outTokens / Math.max(0.01, genMs / 1000);
-        self.postMessage({
-            type: "log",
-            msg: `Speaker ID generated ${outTokens} tokens in ${(genMs / 1000).toFixed(1)}s (${tps.toFixed(1)} tok/s)`,
-        });
-
-        const parsed = extractJsonObject(decoded);
-        const speakers = Array.isArray(parsed.speakers) ? parsed.speakers : [];
+        const chapterTitles = [];
+        let chapterGenMs = 0;
+        if (Array.isArray(chapterPrompts) && chapterPrompts.length) {
+            const tCh0 = performance.now();
+            for (let i = 0; i < chapterPrompts.length; i++) {
+                self.postMessage({
+                    type: "chapter_progress",
+                    msg: `Titling chapter ${i + 1}/${chapterPrompts.length}...`,
+                    frac: 0.5 + 0.5 * (i / chapterPrompts.length),
+                });
+                const msgs = [
+                    { role: "system", content: CHAPTER_TITLE_SYSTEM_PROMPT },
+                    { role: "user", content: chapterPrompts[i] },
+                ];
+                let pText;
+                try {
+                    pText = tokenizer.apply_chat_template(msgs, { add_generation_prompt: true, tokenize: false, enable_thinking: false });
+                } catch {
+                    pText = tokenizer.apply_chat_template(msgs, { add_generation_prompt: true, tokenize: false });
+                }
+                const pref = "{\"title\":\"";
+                const inp = tokenizer(pText + pref, { return_tensors: "pt" });
+                const inL = inp.input_ids.dims[1];
+                try {
+                    const oIds = await model.generate({ ...inp, max_new_tokens: 80, do_sample: false, repetition_penalty: 1.05 });
+                    const gSlice = oIds.slice(null, [inL, null]);
+                    const dec = pref + (tokenizer.batch_decode(gSlice, { skip_special_tokens: true })[0] || "");
+                    const parsed = extractJsonObject(dec);
+                    chapterTitles.push({
+                        title: String(parsed?.title || "").trim() || `Chapter ${i + 1}`,
+                        summary: String(parsed?.summary || "").trim(),
+                    });
+                } catch {
+                    chapterTitles.push({ title: `Chapter ${i + 1}`, summary: "" });
+                }
+            }
+            chapterGenMs = performance.now() - tCh0;
+        }
 
         return {
             modelId,
@@ -269,6 +390,9 @@ async function runTransformersJs(modelId, dtype, userPrompt) {
             decodeTokPerSec: Math.round(tps * 10) / 10,
             rawOutput: decoded,
             speakers,
+            chapterTitles,
+            chapterGenMs,
+            chapterTokens: 0,
         };
     } finally {
         await model.dispose?.().catch?.(() => {});
@@ -276,11 +400,11 @@ async function runTransformersJs(modelId, dtype, userPrompt) {
 }
 
 self.onmessage = async (ev) => {
-    const { userPrompt, speakerIds = [], modelId, dtype } = ev.data;
+    const { userPrompt, speakerIds = [], chapterPrompts = [], modelId, dtype } = ev.data;
     try {
         const result = modelId.startsWith("webllm:")
-            ? await runWebLLM(modelId.slice("webllm:".length), userPrompt, speakerIds)
-            : await runTransformersJs(modelId, dtype, userPrompt);
+            ? await runWebLLM(modelId.slice("webllm:".length), userPrompt, speakerIds, chapterPrompts)
+            : await runTransformersJs(modelId, dtype, userPrompt, chapterPrompts);
         self.postMessage({ type: "done", result });
     } catch (err) {
         self.postMessage({ type: "error", error: String(err?.stack || err) });

@@ -1,0 +1,343 @@
+// Client-side Adaptive-Lambda BGE-small Penalized DP Chapterization.
+// Mirrors pipeline/chapterize.py's adaptive_dp_segment() in pure JS + Float32Array.
+
+import { fmtTime } from "./rss.js";
+
+function splitSentences(text) {
+    return (text || "")
+        .trim()
+        .split(/(?<=[.!?])\s+(?=[A-Z0-9"'“‘(\[])/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+}
+
+/**
+ * Flatten diarized turns into ~45-word / ~18s timestamped beats for semantic segmentation.
+ */
+export function buildBeats(turns, speakerMap = null, targetWords = 45) {
+    const beats = [];
+    for (let tidx = 0; tidx < turns.length; tidx++) {
+        const turn = turns[tidx];
+        const speaker = speakerMap?.get(Number(turn.speaker))?.name || `Speaker ${turn.speaker}`;
+        const text = (turn.text || "").trim();
+        if (!text) continue;
+        const dur = Number(turn.end) - Number(turn.start);
+        const words = text.split(/\s+/);
+
+        if (dur <= 25.0 && words.length <= targetWords + 15) {
+            beats.push({
+                id: beats.length,
+                turn: tidx,
+                speaker,
+                start: Number(turn.start),
+                end: Number(turn.end),
+                text,
+            });
+            continue;
+        }
+
+        const sentences = splitSentences(text);
+        if (sentences.length <= 1) {
+            beats.push({
+                id: beats.length,
+                turn: tidx,
+                speaker,
+                start: Number(turn.start),
+                end: Number(turn.end),
+                text,
+            });
+            continue;
+        }
+
+        // Proportional sentence start timestamps across turn duration
+        const totalChars = Math.max(1, sentences.reduce((acc, s) => acc + s.length, 0));
+        let charPos = 0;
+        const sentStarts = sentences.map((s) => {
+            const st = Number(turn.start) + dur * (charPos / totalChars);
+            charPos += s.length;
+            return st;
+        });
+
+        let bufSents = [];
+        let bufStart = sentStarts[0];
+        let bufWords = 0;
+
+        for (let si = 0; si < sentences.length; si++) {
+            const sent = sentences[si];
+            const sw = sent.split(/\s+/).length;
+            if (bufSents.length && (bufWords + sw > targetWords || (sentStarts[si] - bufStart) >= 18.0)) {
+                beats.push({
+                    id: beats.length,
+                    turn: tidx,
+                    speaker,
+                    start: bufStart,
+                    end: sentStarts[si],
+                    text: bufSents.join(" "),
+                });
+                bufSents = [sent];
+                bufStart = sentStarts[si];
+                bufWords = sw;
+            } else {
+                bufSents.push(sent);
+                bufWords += sw;
+            }
+        }
+        if (bufSents.length) {
+            beats.push({
+                id: beats.length,
+                turn: tidx,
+                speaker,
+                start: bufStart,
+                end: Number(turn.end),
+                text: bufSents.join(" "),
+            });
+        }
+    }
+    return beats;
+}
+
+/**
+ * Exact O(N^2) variance-prior penalized DP with monotonic density-bounded binary search.
+ */
+export function adaptiveDpSegment(
+    flatEmbs,
+    dim,
+    beats,
+    totalDuration,
+    {
+        lamScale = 5.0,
+        minLen = 3,
+        minPerChapterMin = 10.0,
+        maxPerChapterMin = 3.0,
+    } = {},
+) {
+    const n = beats.length;
+    if (n < 2 * minLen) return { cuts: [], chosenLam: 0, varEp: 0 };
+
+    // Mean embedding and episode variance: var_ep = 1 - ||mean(e)||^2
+    const mean = new Float32Array(dim);
+    for (let i = 0; i < n; i++) {
+        const off = i * dim;
+        for (let d = 0; d < dim; d++) mean[d] += flatEmbs[off + d];
+    }
+    let meanNormSq = 0;
+    for (let d = 0; d < dim; d++) {
+        mean[d] /= n;
+        meanNormSq += mean[d] * mean[d];
+    }
+    const varEp = Math.max(0.05, 1.0 - meanNormSq);
+    const lam0 = lamScale * varEp;
+
+    // Prefix sums: cs[(i)*dim + d] = sum_{j < i} e_j[d]
+    const cs = new Float32Array((n + 1) * dim);
+    for (let i = 0; i < n; i++) {
+        const prev = i * dim;
+        const cur = (i + 1) * dim;
+        for (let d = 0; d < dim; d++) cs[cur + d] = cs[prev + d] + flatEmbs[prev + d];
+    }
+
+    // Pairwise segment gain G[a * (n+1) + b] = ||cs[b] - cs[a]||^2 / (b - a)
+    const stride = n + 1;
+    const G = new Float32Array(stride * stride).fill(-1e9);
+    for (let a = 0; a < n; a++) {
+        const aOff = a * dim;
+        for (let b = a + minLen; b <= n; b++) {
+            const bOff = b * dim;
+            let sq = 0;
+            for (let d = 0; d < dim; d++) {
+                const diff = cs[bOff + d] - cs[aOff + d];
+                sq += diff * diff;
+            }
+            G[a * stride + b] = sq / (b - a);
+        }
+    }
+
+    // Small acoustic pause & music/theme transition bonus
+    const bonus = new Float32Array(n + 1);
+    for (let i = 1; i < n; i++) {
+        const gap = beats[i].start - beats[i - 1].end;
+        if (gap >= 1.5) bonus[i] += 0.15 * Math.min(gap, 5.0);
+        const s0 = beats[i - 1].speaker.toLowerCase();
+        const s1 = beats[i].speaker.toLowerCase();
+        const m0 = s0.includes("music") || s0.includes("theme");
+        const m1 = s1.includes("music") || s1.includes("theme");
+        if (m0 !== m1) bonus[i] += 0.4;
+    }
+
+    const dp = new Float32Array(n + 1);
+    const parent = new Int32Array(n + 1);
+
+    function solve(lam) {
+        dp.fill(-1e9);
+        parent.fill(0);
+        dp[0] = 0;
+        for (let b = minLen; b <= n; b++) {
+            let best = G[b]; // G[0 * stride + b]
+            let bestA = 0;
+            const aHi = b - minLen;
+            for (let a = minLen; a <= aHi; a++) {
+                const sc = dp[a] + G[a * stride + b] + bonus[a] - lam;
+                if (sc > best) {
+                    best = sc;
+                    bestA = a;
+                }
+            }
+            dp[b] = best;
+            parent[b] = bestA;
+        }
+        const cuts = [];
+        let cur = parent[n];
+        while (cur > 0) {
+            if (beats[cur].start >= 30.0 && (totalDuration - beats[cur].start) >= 25.0) {
+                cuts.push(cur);
+            }
+            cur = parent[cur];
+        }
+        cuts.reverse();
+        return cuts;
+    }
+
+    let cuts = solve(lam0);
+    const durMin = totalDuration / 60.0;
+    if (durMin < 8.0) return { cuts, chosenLam: lam0, varEp };
+
+    const loCh = Math.max(2, Math.round(durMin / minPerChapterMin));
+    const hiCh = Math.max(loCh + 2, Math.round(durMin / maxPerChapterMin));
+    const n0 = cuts.length + 1;
+    if (n0 >= loCh && n0 <= hiCh) return { cuts, chosenLam: lam0, varEp };
+
+    let lo = n0 < loCh ? 0.55 : lam0;
+    let hi = n0 < loCh ? lam0 : 2.5;
+    let chosenLam = lam0;
+    for (let iter = 0; iter < 10; iter++) {
+        const mid = 0.5 * (lo + hi);
+        const midCuts = solve(mid);
+        const nc = midCuts.length + 1;
+        chosenLam = mid;
+        cuts = midCuts;
+        if (nc < loCh) hi = mid;
+        else if (nc > hiCh) lo = mid;
+        else break;
+    }
+    return { cuts, chosenLam, varEp };
+}
+
+function spanExcerpt(spanBeats, headWords = 95, midWords = 55) {
+    const words = spanBeats.map((b) => b.text).join(" ").trim().split(/\s+/).filter(Boolean);
+    if (words.length <= headWords + midWords) return words.join(" ");
+    const mid = Math.floor(words.length / 2);
+    return `${words.slice(0, headWords).join(" ")} ... ${words.slice(mid, mid + midWords).join(" ")}`;
+}
+
+export function buildChapterTitlePrompts(chapters, totalDuration, context = null) {
+    const spellingHints = [];
+    const showTitle = context?.show?.title;
+    if (showTitle) spellingHints.push(`Show: ${showTitle}`);
+    const notes = context?.episode?.show_notes || "";
+    if (notes) {
+        const cleanLines = notes
+            .split(/\r?\n/)
+            .map((l) => l.replace(/\(https?:\/\/[^)]+\)/g, "").replace(/https?:\/\/\S+/g, "").replace(/^[\s•\-*–—\u200e]+/, "").trim())
+            .filter((l) => l.length >= 4 && l.length <= 90 && !/^(this episode|links and show|get |submit )/i.test(l));
+        if (cleanLines.length) {
+            spellingHints.push(`Topics/Names mentioned in show notes: ${cleanLines.slice(0, 20).join("; ").slice(0, 600)}`);
+        }
+    }
+    const hintBlock = spellingHints.length ? `\n\n## Optional Spelling Reference (ONLY use names that appear in the excerpt above)\n${spellingHints.join("\n")}` : "";
+
+    return chapters.map((ch, idx) => (
+        `## Transcript Excerpt — Chapter ${idx + 1} of ${chapters.length} (${fmtTime(ch.startTime)} - ${fmtTime(ch.endTime)} of ${fmtTime(totalDuration)})\n` +
+        `${ch.excerpt}${hintBlock}`
+    ));
+}
+
+export function segmentChaptersInBrowser({
+    turns,
+    totalDuration,
+    speakerMap = null,
+    modelId = "Xenova/bge-small-en-v1.5",
+    onProgress,
+    onLog,
+}) {
+    const beats = buildBeats(turns, speakerMap, 45);
+    if (beats.length < 6) {
+        return Promise.resolve({
+            chapters: [
+                {
+                    id: 0,
+                    startTime: 0,
+                    endTime: Math.round(totalDuration * 100) / 100,
+                    timestamp: "0:00:00",
+                    title: "Full Episode",
+                    summary: "",
+                    excerpt: spanExcerpt(beats),
+                },
+            ],
+            chosenLam: 0,
+            varEp: 0,
+            beatCount: beats.length,
+            embedLoadMs: 0,
+            embedRunMs: 0,
+            dpMs: 0,
+        });
+    }
+
+    const texts = beats.map((b) => `${b.speaker}: ${b.text}`);
+
+    return new Promise((resolve, reject) => {
+        const worker = new Worker(new URL("./embed_worker.js", import.meta.url), { type: "module" });
+        const cleanup = () => {
+            try { worker.terminate(); } catch {}
+        };
+        worker.onmessage = (ev) => {
+            const msg = ev.data;
+            if (msg.type === "progress") onProgress?.(msg.msg, msg.frac);
+            else if (msg.type === "log") onLog?.(msg.msg);
+            else if (msg.type === "done") {
+                cleanup();
+                const tDp0 = performance.now();
+                const { cuts, chosenLam, varEp } = adaptiveDpSegment(
+                    msg.embeddings,
+                    msg.dim,
+                    beats,
+                    totalDuration,
+                );
+                const dpMs = performance.now() - tDp0;
+                const starts = [0, ...cuts];
+                const chapters = starts.map((a, idx) => {
+                    const b = idx + 1 < starts.length ? starts[idx + 1] : beats.length;
+                    const startTime = a > 0 ? Math.round(beats[a].start * 100) / 100 : 0;
+                    const endTime = b < beats.length
+                        ? Math.round(beats[b].start * 100) / 100
+                        : Math.round(totalDuration * 100) / 100;
+                    return {
+                        id: idx,
+                        startTime,
+                        endTime,
+                        timestamp: fmtTime(startTime),
+                        title: `Chapter ${idx + 1}`,
+                        summary: "",
+                        excerpt: spanExcerpt(beats.slice(a, b)),
+                    };
+                });
+                resolve({
+                    chapters,
+                    chosenLam: Math.round(chosenLam * 1000) / 1000,
+                    varEp: Math.round(varEp * 10000) / 10000,
+                    beatCount: beats.length,
+                    embedLoadMs: msg.loadMs,
+                    embedRunMs: msg.runMs,
+                    dpMs,
+                });
+            } else if (msg.type === "error") {
+                cleanup();
+                reject(new Error(msg.error));
+            }
+        };
+        worker.onerror = (err) => {
+            cleanup();
+            reject(new Error(err.message || "Embed worker error"));
+        };
+        worker.postMessage({ texts, modelId, batchSize: 32 });
+    });
+}

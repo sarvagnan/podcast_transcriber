@@ -169,6 +169,8 @@ def main():
     parser.add_argument("--retries", type=int, default=2, help="Per-chunk correction retries (default: 2)")
 
     # Chapterization LLM
+    parser.add_argument("--chapter-method", choices=["llm", "local-dp"], default="llm", help="Chapterization method: whole-episode LLM ('llm') or adaptive BGE-small DP + per-chapter titler ('local-dp')")
+    parser.add_argument("--chapter-embed-model", default="BAAI/bge-small-en-v1.5", help="Embedding model for --chapter-method local-dp")
     parser.add_argument("--chapter-adapter", choices=ADAPTERS, help="Override adapter for chapterization")
     parser.add_argument("--chapter-model", help="Override model for chapterization (e.g. gpt-6.2-sol)")
     parser.add_argument("--chapter-effort", help="Override reasoning effort for chapterization (e.g. low)")
@@ -237,7 +239,7 @@ def main():
             _log(f"  correct:      {corr_path} + {out_dir / 'corrected.md'} ({args.adapter}/{args.model}, effort={args.effort})", to_stderr=to_stderr)
         if "chapters" in selected:
             mode = "blind" if args.blind_chapters else "with-context"
-            _log(f"  chapters:     {ch_path} + {out_dir / 'chapters.md'} ({ch_adapter}/{ch_model}, {mode})", to_stderr=to_stderr)
+            _log(f"  chapters:     {ch_path} + {out_dir / 'chapters.md'} ({args.chapter_method}, {ch_adapter}/{ch_model}, {mode})", to_stderr=to_stderr)
         if "viewer" in selected:
             _log(f"  viewer:       {viewer_path}", to_stderr=to_stderr)
         if args.embed_chapters:
@@ -367,6 +369,10 @@ def main():
             str(PIPELINE_DIR / "chapterize.py"),
             str(ch_input),
             str(ch_path),
+            "--method",
+            args.chapter_method,
+            "--embed-model",
+            args.chapter_embed_model,
             "--adapter",
             ch_adapter,
             "--timeout",

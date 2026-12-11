@@ -12,7 +12,7 @@ Given a podcast audio file and its RSS feed (URL or local XML), `pipeline/run.py
 4. **Correct (`pipeline/correct.py`)** — Two-stage structured LLM pass grounded in podcast info and episode show notes (`pipeline/rss.py`):
    - **Stage 1 (Speaker ID):** maps `Speaker 0, 1, …` to real host/guest names (or music/clip labels).
    - **Stage 2 (Proofreading):** runs concurrent ~2,000-word chunks returning verbatim find/replace JSON edits rather than rewriting text, preserving word timestamps and logging every applied/rejected edit.
-5. **Chapterize (`pipeline/chapterize.py`)** — Generates Podcasting 2.0 chapters (`chapters.json`), FFmpeg metadata (`chapters.ffmeta`), and Markdown (`chapters.md`), snapping each chapter boundary to exact word-level timestamps.
+5. **Chapterize (`pipeline/chapterize.py`)** — Generates Podcasting 2.0 chapters (`chapters.json`), FFmpeg metadata (`chapters.ffmeta`), and Markdown (`chapters.md`), snapping each chapter boundary to exact word-level timestamps. Supports both whole-episode LLM chapterization (`--method llm`, default) and a local/offline adaptive-$\lambda$ embedding DP mode (`--method local-dp`: `BAAI/bge-small-en-v1.5` optimal topic segmentation with per-episode variance calibration + monotonic density search, followed by per-chapter small-LLM titling).
 6. **Interactive Viewer (`pipeline/build_viewer.py`)** — Builds a single self-contained HTML viewer (`viewer.html`) comparing raw transcript, diarization timeline, combined turns, inline diff-highlighted corrections, and clickable chapters.
 
 ## Requirements
@@ -89,6 +89,12 @@ uv run python pipeline/run.py episode.mp3 --rss feed.xml \
 # Separate model for chapterization
 uv run python pipeline/run.py episode.mp3 --rss feed.xml \
   --chapter-adapter codex --chapter-model gpt-6.2-sol
+
+# Local / offline chapterization (adaptive BGE-small DP + small local LLM titler)
+uv run python pipeline/run.py episode.mp3 --rss feed.xml \
+  --chapter-method local-dp --chapter-adapter openai --chapter-model LFM3-1.7B
+# Or boundary detection only (zero LLM calls):
+uv run python pipeline/chapterize.py runs/episode/combined.json --method local-dp --no-titles
 ```
 
 ### Multi-Episode Batch Processing (`pipeline/batch.py`)
@@ -135,15 +141,16 @@ uv run python pipeline/batch.py --manifest jobs.json --out-root runs/batch
   - **Cohere Nano `Q4_0` (`cohere_asr_metal`):** **76–80× RT** cold (51.3s for a 1h 08m episode; ~56× RT thermally sustained with `2` workers), `1,150–1,297 tok/s` decode, 1.23 GB peak RAM, 2.17% aggregate word disagreement vs. 2B `Q8_0` across 26 episodes.
   - **Nemotron-3 (`diarize_metal` / `diarize` CPU):** ~140–240× RT on Metal (269 MB peak RAM); ~40–74× RT on CPU/Accelerate (finishes completely hidden inside 2B ASR during `pipeline/batch.py` runs).
   - **3-episode pipelined batch (`pipeline/batch.py`, 21.7 min total, 2B `Q8_0` + CPU diarize + combine):** 66.7s total wall time (**19.5× effective end-to-end RT** including cold model load, zero reloads).
+  - **Local adaptive-$\lambda$ DP chapterization (`--chapter-method local-dp`, `BAAI/bge-small-en-v1.5`):** ~1.3s/episode for boundary detection (**50.7% F1** on 5 embedded-chapter shows; **45.3% F1 @30s / 53.3% F1 @60s** across 26 episodes / 26.05h); ~27.5s total for a 1h 08m episode when paired with local `LFM3-1.7B` per-chapter titling (full 26-episode corpus in 4m 45s, 329× RT).
 - **Browser WebGPU prototype (`web/`, tested live on a 1h 08m episode):**
   - **Cohere Nano Q4 + `align.onnx` (WebGPU):** ~43× RT (94s for 1h 08m, 3.58% diff WER vs. native 2B Q8).
   - **Nemotron-3 FP32 (WebGPU `step.onnx`):** ~82× RT (50s for 1h 08m; WASM INT8 fallback runs ~10–14× RT).
-  - **Speaker ID (WebLLM `Qwen3-1.7B-q4f16_1-MLC` in a Web Worker):** ~19–20 tok/s, ~1.5–2s warm cache load, strict JSON Schema via xgrammar.
-  - **End-to-end 1h 08m episode in one tab:** ~3m 05s (~22× RT), peak JS heap 554 MB (dropping to 370 MB after worker termination).
+  - **Speaker ID + Chapters (WebLLM `Qwen3-1.7B-q4f16_1-MLC` + `Xenova/bge-small-en-v1.5` `q8` WASM in dedicated Web Workers):** ~19–20 tok/s, ~1.5–2s warm cache load, strict JSON Schema via xgrammar; both Speaker ID and per-chapter titling share a single WebLLM load before terminating cleanly.
+  - **End-to-end 1h 08m episode in one tab (through Speaker ID):** ~3m 05s (~22× RT), peak JS heap 554 MB (dropping to 370 MB after worker termination).
 
 ## Client-Side Browser Prototype (`web/`)
 
-`web/` runs **Audio Decode → Cohere Nano Q4 WebGPU (+ 10 ms alignment) → Nemotron-3 Diarization (WebGPU FP32 or WASM INT8) → Combine → Speaker ID (WebLLM WebGPU in a dedicated Web Worker)** entirely inside a browser tab with inline speaker editing, 5-second voice preview clips, and Markdown export.
+`web/` runs **Audio Decode → Cohere Nano Q4 WebGPU (+ 10 ms alignment) → Nemotron-3 Diarization (WebGPU FP32 or WASM INT8) → Combine → Speaker ID & Adaptive BGE-small DP Chapters (dedicated WASM + WebLLM Web Workers)** entirely inside a browser tab with inline speaker/chapter editing, clickable chapter jumps, 5-second audio preview clips, Markdown export, and Podcasting 2.0 `chapters.json` download.
 
 ### Running Locally
 
@@ -172,4 +179,5 @@ web/                    Client-side WebGPU browser prototype (ONNX Runtime Web +
 - [antirez/cohere-asr.c](https://github.com/antirez/cohere-asr.c) (vendored in `vendor/cohere-asr.c/`)
 - [rjwittams/earshot](https://github.com/rjwittams/earshot) & `rjwittams/cohere-transcribe-2-nano-onnx-q4` (Apache-2.0, browser ASR & alignment modules in `web/asr/`)
 - [NealCaren/Nemotron-3-Diarization-ONNX](https://huggingface.co/NealCaren/Nemotron-3-Diarization-ONNX) (browser ONNX diarization graphs)
+- [BAAI/bge-small-en-v1.5](https://huggingface.co/BAAI/bge-small-en-v1.5) & [Xenova/bge-small-en-v1.5](https://huggingface.co/Xenova/bge-small-en-v1.5) (MIT, local & browser chapter boundary embeddings)
 - [@mlc-ai/web-llm](https://github.com/mlc-ai/web-llm) & [@huggingface/transformers](https://github.com/huggingface/transformers.js)

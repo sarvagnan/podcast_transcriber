@@ -14,6 +14,7 @@ Outputs:
 """
 
 import argparse
+import concurrent.futures
 import json
 import re
 import time
@@ -308,6 +309,267 @@ def write_ffmetadata(path: Path, chapters: list[dict], duration: float) -> None:
     path.write_text("\n".join(lines) + "\n")
 
 
+SINGLE_TITLE_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["title", "summary"],
+    "properties": {
+        "title": {"type": "string"},
+        "summary": {"type": "string"},
+    },
+}
+
+SINGLE_TITLE_SYSTEM_PROMPT = """Write a concise podcast chapter title and 1-sentence summary for ONLY the specific topic discussed in the Transcript Excerpt.
+
+Rules:
+- `title`: 3-7 words naming the SPECIFIC subject discussed in the Transcript Excerpt (like a human podcast producer).
+- NEVER reuse the podcast's overall episode title or tagline as the chapter title, and never copy filler greetings ("Hello and welcome").
+- `summary`: one concise, concrete sentence summarizing what is discussed in this excerpt.
+- If an Optional Spelling Reference appears after the excerpt, use it ONLY to spell names/products that actually appear in the excerpt.
+- Return ONLY JSON matching the schema."""
+
+
+def embed_segments_bge(segments: list[dict], model_id: str = "BAAI/bge-small-en-v1.5", batch_size: int = 64):
+    """Embed timestamped beats with a local HuggingFace encoder (BGE CLS pooling + L2 norm)."""
+    import numpy as np
+    import torch
+    from transformers import AutoModel, AutoTokenizer
+
+    device = "mps" if torch.backends.mps.is_available() else ("cuda" if torch.cuda.is_available() else "cpu")
+    try:
+        tok = AutoTokenizer.from_pretrained(model_id, local_files_only=True)
+        model = AutoModel.from_pretrained(model_id, local_files_only=True).to(device).eval()
+    except Exception:
+        tok = AutoTokenizer.from_pretrained(model_id)
+        model = AutoModel.from_pretrained(model_id).to(device).eval()
+
+    texts = [f"{s['speaker']}: {s['text']}" for s in segments]
+    out = []
+    with torch.inference_mode():
+        for i in range(0, len(texts), batch_size):
+            enc = tok(
+                texts[i : i + batch_size],
+                padding=True,
+                truncation=True,
+                max_length=256,
+                return_tensors="pt",
+            ).to(device)
+            h = model(**enc).last_hidden_state[:, 0]
+            h = torch.nn.functional.normalize(h, p=2, dim=-1)
+            out.append(h.float().cpu().numpy())
+    if device == "mps":
+        torch.mps.empty_cache()
+    return np.vstack(out) if out else np.zeros((0, 384), dtype=np.float32)
+
+
+def adaptive_dp_segment(
+    embs,
+    segments: list[dict],
+    total_duration: float,
+    *,
+    lam_scale: float = 5.0,
+    min_len: int = 3,
+    min_per_chapter_min: float = 10.0,
+    max_per_chapter_min: float = 3.0,
+) -> tuple[list[int], float, float]:
+    """Variance-prior penalized DP segmentation with monotonic density-bounded binary search.
+
+    Returns `(cut_segment_indices, chosen_lambda, episode_variance)`.
+    """
+    import numpy as np
+
+    n = len(segments)
+    if n < 2 * min_len:
+        return [], 0.0, 0.0
+
+    mean_e = embs.mean(axis=0)
+    var_ep = float(max(0.05, 1.0 - float(np.dot(mean_e, mean_e))))
+    lam0 = lam_scale * var_ep
+
+    cs = np.vstack([np.zeros((1, embs.shape[1]), dtype=np.float32), np.cumsum(embs, axis=0)])
+    G = np.full((n + 1, n + 1), -1e9, dtype=np.float32)
+    for a in range(n):
+        b_min = a + min_len
+        if b_min > n:
+            break
+        diff = cs[b_min : n + 1] - cs[a]
+        lens = np.arange(min_len, n + 1 - a, dtype=np.float32)
+        G[a, b_min : n + 1] = np.sum(diff * diff, axis=1) / lens
+
+    bonus = np.zeros(n + 1, dtype=np.float32)
+    for i in range(1, n):
+        gap = segments[i]["start"] - segments[i - 1]["end"]
+        if gap >= 1.5:
+            bonus[i] += 0.15 * min(gap, 5.0)
+        sp0, sp1 = segments[i - 1]["speaker"].lower(), segments[i]["speaker"].lower()
+        if ("music" in sp1 or "theme" in sp1) != ("music" in sp0 or "theme" in sp0):
+            bonus[i] += 0.40
+
+    def _solve(lam: float) -> list[int]:
+        dp = np.full(n + 1, -1e9, dtype=np.float32)
+        parent = np.zeros(n + 1, dtype=np.int32)
+        dp[0] = 0.0
+        for b in range(min_len, n + 1):
+            best = float(G[0, b])
+            best_a = 0
+            a_hi = b - min_len + 1
+            if a_hi > min_len:
+                scores = dp[min_len:a_hi] + G[min_len:a_hi, b] + bonus[min_len:a_hi] - lam
+                off = int(np.argmax(scores))
+                if float(scores[off]) > best:
+                    best = float(scores[off])
+                    best_a = min_len + off
+            dp[b] = best
+            parent[b] = best_a
+        cuts = []
+        cur = int(parent[n])
+        while cur > 0:
+            if segments[cur]["start"] >= 30.0 and (total_duration - segments[cur]["start"]) >= 25.0:
+                cuts.append(cur)
+            cur = int(parent[cur])
+        cuts.reverse()
+        return cuts
+
+    cuts = _solve(lam0)
+    dur_min = total_duration / 60.0
+    if dur_min < 8.0:
+        return cuts, lam0, var_ep
+
+    lo_ch = max(2, int(round(dur_min / min_per_chapter_min)))
+    hi_ch = max(lo_ch + 2, int(round(dur_min / max_per_chapter_min)))
+    n0 = len(cuts) + 1
+    if lo_ch <= n0 <= hi_ch:
+        return cuts, lam0, var_ep
+
+    lo, hi = (0.55, lam0) if n0 < lo_ch else (lam0, 2.50)
+    chosen_lam = lam0
+    for _ in range(10):
+        mid = 0.5 * (lo + hi)
+        mid_cuts = _solve(mid)
+        nc = len(mid_cuts) + 1
+        chosen_lam, cuts = mid, mid_cuts
+        if nc < lo_ch:
+            hi = mid
+        elif nc > hi_ch:
+            lo = mid
+        else:
+            break
+    return cuts, chosen_lam, var_ep
+
+
+def _span_excerpt(span_segs: list[dict], head_words: int = 95, mid_words: int = 55) -> str:
+    words = " ".join(s["text"] for s in span_segs).split()
+    if len(words) <= head_words + mid_words:
+        return " ".join(words)
+    mid = len(words) // 2
+    return " ".join(words[:head_words]) + " ... " + " ".join(words[mid : mid + mid_words])
+
+
+def _spelling_hints(ctx: dict | None) -> str:
+    if not ctx:
+        return ""
+    hints = []
+    show_title = (ctx.get("show") or {}).get("title")
+    if show_title:
+        hints.append(f"Show: {show_title}")
+    notes = (ctx.get("episode") or {}).get("show_notes") or ""
+    if notes:
+        clean_lines = []
+        for line in notes.splitlines():
+            line = re.sub(r"\(https?://[^)]+\)", "", line)
+            line = re.sub(r"https?://\S+", "", line)
+            line = re.sub(r"^[\s•\-\*–—\u200e]+", "", line).strip(" :-–—")
+            if 4 <= len(line) <= 90 and not line.lower().startswith(("this episode", "links and show", "get ", "submit ")):
+                clean_lines.append(line)
+        if clean_lines:
+            hints.append("Topics/Names in show notes: " + "; ".join(clean_lines[:20])[:600])
+    if not hints:
+        return ""
+    return "\n\n## Optional Spelling Reference (ONLY use names that appear in the excerpt above)\n" + "\n".join(hints)
+
+
+def run_local_dp_chapterize(
+    segments: list[dict],
+    total_duration: float,
+    ctx: dict | None,
+    args,
+) -> tuple[list[dict], dict]:
+    """Local embedding DP segmentation + optional per-chapter small-LLM titling."""
+    t_dp0 = time.time()
+    embs = embed_segments_bge(segments, model_id=args.embed_model)
+    cuts, chosen_lam, var_ep = adaptive_dp_segment(
+        embs, segments, total_duration, lam_scale=args.lambda_scale
+    )
+    dp_s = time.time() - t_dp0
+
+    starts = [0] + cuts
+    spans = [(starts[i], starts[i + 1] if i + 1 < len(starts) else len(segments)) for i in range(len(starts))]
+    hint_block = _spelling_hints(ctx)
+
+    def _title_one(idx: int) -> dict:
+        a, b = spans[idx]
+        t_a = round(segments[a]["start"], 2) if a > 0 else 0.0
+        t_b = round(segments[b]["start"], 2) if b < len(segments) else round(total_duration, 2)
+        if args.no_titles:
+            return {
+                "startTime": t_a,
+                "endTime": t_b,
+                "timestamp": fmt_time(t_a),
+                "title": f"Chapter {idx + 1}",
+                "summary": "",
+                "segment_id": segments[a]["id"],
+                "start_quote": "",
+                "snap_source": "bge_dp",
+            }
+        excerpt = _span_excerpt(segments[a:b])
+        user_prompt = (
+            f"## Transcript Excerpt - Chapter {idx + 1} of {len(spans)} "
+            f"({fmt_time(t_a)} - {fmt_time(t_b)} of {fmt_time(total_duration)})\n"
+            f"{excerpt}{hint_block}"
+        )
+        try:
+            resp, _ = run_agent(
+                args.adapter,
+                system_prompt=SINGLE_TITLE_SYSTEM_PROMPT,
+                user_prompt=user_prompt,
+                schema=SINGLE_TITLE_SCHEMA,
+                model=args.model,
+                effort=args.effort,
+                base_url=args.base_url,
+                timeout=args.timeout,
+            )
+            title = (resp.get("title") or "").strip() or f"Chapter {idx + 1}"
+            summary = (resp.get("summary") or "").strip()
+        except Exception as exc:
+            print(f"  [warn] chapter {idx + 1} titling failed ({exc}); using fallback", flush=True)
+            title, summary = f"Chapter {idx + 1}", ""
+        return {
+            "startTime": t_a,
+            "endTime": t_b,
+            "timestamp": fmt_time(t_a),
+            "title": title,
+            "summary": summary,
+            "segment_id": segments[a]["id"],
+            "start_quote": "",
+            "snap_source": "bge_dp",
+        }
+
+    workers = 1 if args.no_titles else max(1, min(args.title_concurrency, len(spans)))
+    if workers == 1:
+        chapters = [_title_one(i) for i in range(len(spans))]
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+            chapters = list(ex.map(_title_one, range(len(spans))))
+
+    meta = {
+        "embed_model": args.embed_model,
+        "dp_seconds": round(dp_s, 2),
+        "adaptive_lambda": round(chosen_lam, 3),
+        "episode_variance": round(var_ep, 4),
+    }
+    return chapters, meta
+
+
 def load_context(args) -> dict | None:
     if args.blind:
         return None
@@ -327,6 +589,16 @@ def main():
     parser.add_argument("--rss", help="Optional RSS feed path/URL")
     parser.add_argument("--episode", help="Episode number/title match for --rss")
     parser.add_argument("--blind", action="store_true", help="Ignore show notes/context (transcript-only chapterization)")
+    parser.add_argument(
+        "--method",
+        choices=["llm", "local-dp"],
+        default="llm",
+        help="Chapterization method: whole-episode LLM ('llm', default) or adaptive BGE-small DP + per-chapter titler ('local-dp')",
+    )
+    parser.add_argument("--embed-model", default="BAAI/bge-small-en-v1.5", help="Embedding model for --method local-dp")
+    parser.add_argument("--lambda-scale", type=float, default=5.0, help="Variance-prior lambda multiplier for --method local-dp (default: 5.0)")
+    parser.add_argument("--no-titles", action="store_true", help="Skip LLM titling in --method local-dp (zero-LLM boundaries)")
+    parser.add_argument("--title-concurrency", type=int, default=4, help="Parallel per-chapter titling workers for --method local-dp (default: 4)")
     parser.add_argument("--adapter", choices=ADAPTERS, default="codex", help="Agent/LLM adapter (default: codex)")
     parser.add_argument("--model", help="Optional model override")
     parser.add_argument("--effort", help="Optional reasoning effort (e.g. low, medium, high)")
@@ -355,70 +627,83 @@ def main():
 
     started = time.time()
     mode = "blind" if not context_block else "with-context"
-    print(
-        f"Chapterizing {len(segments)} segments ({fmt_time(total_duration)}, {mode}) "
-        f"via {args.adapter} ({args.model or 'default'})...",
-        flush=True,
-    )
-    resp, usage = run_agent(
-        args.adapter,
-        system_prompt=CHAPTER_SYSTEM_PROMPT,
-        user_prompt=prompt,
-        schema=CHAPTER_SCHEMA,
-        model=args.model,
-        effort=args.effort,
-        base_url=args.base_url,
-        timeout=args.timeout,
-    )
-    elapsed = time.time() - started
+    usage = None
+    extra_meta: dict = {}
 
-    raw_chapters = resp.get("chapters", [])
-    resolved = []
-    for idx, ch in enumerate(raw_chapters):
-        sid = int(ch.get("segment_id", 0))
-        quote = (ch.get("start_quote") or "").strip()
-        title = (ch.get("title") or f"Chapter {idx + 1}").strip()
-        summary = (ch.get("summary") or "").strip()
-        ts, snap_src = snap_quote_timestamp(quote, sid, segments, turns)
-        if idx == 0 and ts < 15.0:
-            ts = 0.0
-            snap_src = "snapped_to_0"
-        resolved.append(
-            {
-                "startTime": round(ts, 2),
-                "title": title,
-                "summary": summary,
-                "segment_id": sid,
-                "start_quote": quote,
-                "snap_source": snap_src,
-            }
+    if args.method == "local-dp":
+        titler = "no-titles" if args.no_titles else f"{args.adapter}/{args.model or 'default'}"
+        print(
+            f"Chapterizing {len(segments)} segments ({fmt_time(total_duration)}, {mode}, local-dp) "
+            f"via {args.embed_model} + {titler}...",
+            flush=True,
         )
-
-    # Sort chronologically and drop near-duplicate boundaries (< 10s apart)
-    resolved.sort(key=lambda c: c["startTime"])
-    cleaned = []
-    for ch in resolved:
-        if cleaned and (ch["startTime"] - cleaned[-1]["startTime"]) < 10.0:
-            continue
-        cleaned.append(ch)
-    if cleaned and cleaned[0]["startTime"] > 15.0:
-        cleaned.insert(
-            0,
-            {
-                "startTime": 0.0,
-                "title": "Introduction",
-                "summary": "",
-                "segment_id": 0,
-                "start_quote": "",
-                "snap_source": "auto_intro",
-            },
+        cleaned, extra_meta = run_local_dp_chapterize(segments, total_duration, ctx, args)
+        elapsed = time.time() - started
+    else:
+        print(
+            f"Chapterizing {len(segments)} segments ({fmt_time(total_duration)}, {mode}) "
+            f"via {args.adapter} ({args.model or 'default'})...",
+            flush=True,
         )
-    elif cleaned:
-        cleaned[0]["startTime"] = 0.0
+        resp, usage = run_agent(
+            args.adapter,
+            system_prompt=CHAPTER_SYSTEM_PROMPT,
+            user_prompt=prompt,
+            schema=CHAPTER_SCHEMA,
+            model=args.model,
+            effort=args.effort,
+            base_url=args.base_url,
+            timeout=args.timeout,
+        )
+        elapsed = time.time() - started
 
-    for i, ch in enumerate(cleaned):
-        ch["endTime"] = round(cleaned[i + 1]["startTime"], 2) if i + 1 < len(cleaned) else round(total_duration, 2)
-        ch["timestamp"] = fmt_time(ch["startTime"])
+        raw_chapters = resp.get("chapters", [])
+        resolved = []
+        for idx, ch in enumerate(raw_chapters):
+            sid = int(ch.get("segment_id", 0))
+            quote = (ch.get("start_quote") or "").strip()
+            title = (ch.get("title") or f"Chapter {idx + 1}").strip()
+            summary = (ch.get("summary") or "").strip()
+            ts, snap_src = snap_quote_timestamp(quote, sid, segments, turns)
+            if idx == 0 and ts < 15.0:
+                ts = 0.0
+                snap_src = "snapped_to_0"
+            resolved.append(
+                {
+                    "startTime": round(ts, 2),
+                    "title": title,
+                    "summary": summary,
+                    "segment_id": sid,
+                    "start_quote": quote,
+                    "snap_source": snap_src,
+                }
+            )
+
+        # Sort chronologically and drop near-duplicate boundaries (< 10s apart)
+        resolved.sort(key=lambda c: c["startTime"])
+        cleaned = []
+        for ch in resolved:
+            if cleaned and (ch["startTime"] - cleaned[-1]["startTime"]) < 10.0:
+                continue
+            cleaned.append(ch)
+        if cleaned and cleaned[0]["startTime"] > 15.0:
+            cleaned.insert(
+                0,
+                {
+                    "startTime": 0.0,
+                    "title": "Introduction",
+                    "summary": "",
+                    "segment_id": 0,
+                    "start_quote": "",
+                    "snap_source": "auto_intro",
+                },
+            )
+        elif cleaned:
+            cleaned[0]["startTime"] = 0.0
+
+        for i, ch in enumerate(cleaned):
+            ch["endTime"] = round(cleaned[i + 1]["startTime"], 2) if i + 1 < len(cleaned) else round(total_duration, 2)
+            ch["timestamp"] = fmt_time(ch["startTime"])
 
     out_json = Path(args.out)
     out_ffmeta = Path(args.out.removesuffix(".json") + ".ffmeta")
@@ -426,13 +711,15 @@ def main():
 
     payload = {
         "version": "1.2.0",
-        "adapter": args.adapter,
+        "method": args.method,
+        "adapter": "none" if (args.method == "local-dp" and args.no_titles) else args.adapter,
         "model": args.model or "default",
         "effort": args.effort or "default",
         "mode": mode,
         "wall_seconds": round(elapsed, 2),
         "duration": round(total_duration, 2),
         "usage": usage,
+        **extra_meta,
         "chapters": cleaned,
     }
     out_json.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n")

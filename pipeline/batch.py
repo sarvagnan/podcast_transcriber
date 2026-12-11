@@ -402,6 +402,10 @@ def _run_post_stages(job: EpisodeJob, selected: set[str], ch_adapter: str, ch_mo
             str(PIPELINE_DIR / "chapterize.py"),
             str(ch_input),
             str(job.ch_path),
+            "--method",
+            args.chapter_method,
+            "--embed-model",
+            args.chapter_embed_model,
             "--adapter",
             ch_adapter,
             "--timeout",
@@ -574,6 +578,8 @@ def main() -> None:
     parser.add_argument("--concurrency", type=int, default=4, help="Per-episode LLM chunk workers for correct.py (default: 4)")
     parser.add_argument("--timeout", type=int, default=300, help="Per-call LLM timeout in seconds")
     parser.add_argument("--retries", type=int, default=2, help="Per-chunk correction retries")
+    parser.add_argument("--chapter-method", choices=["llm", "local-dp"], default="llm", help="Chapterization method ('llm' or 'local-dp')")
+    parser.add_argument("--chapter-embed-model", default="BAAI/bge-small-en-v1.5", help="Embedding model for --chapter-method local-dp")
     parser.add_argument("--chapter-adapter", choices=ADAPTERS, help="Override adapter for chapterization")
     parser.add_argument("--chapter-model", help="Override model for chapterization")
     parser.add_argument("--chapter-effort", help="Override reasoning effort for chapterization")
