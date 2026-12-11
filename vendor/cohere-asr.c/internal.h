@@ -15,7 +15,8 @@ enum {
     MAX_FRAMES = 3500,
     MAX_STEPS = (MAX_FRAMES + 7) / 8,
     BANDS = 128,
-    RATE = 16000
+    RATE = 16000,
+    MAX_BATCH = 16
 };
 typedef struct {
     buf w, b;
@@ -52,7 +53,7 @@ typedef struct {
 struct cohere_ctx {
     timing *times;
     device *dev;
-    int width, nenc, ndec;
+    int width, nenc, ndec, batch_cap;
     char *vocab[VOCAB];
     affine conv[7], sub;
     enc_layer enc[48];
@@ -66,10 +67,10 @@ int bpe_init(timing *head);
 int bpe_token(timing *head, const char *name, int id);
 int bpe_merge(timing *head, const char *left, const char *right, int rank);
 void bpe_free(timing *head);
-void timing_forward(cohere_ctx *m, int layer, int steps, int frames);
+void timing_forward(cohere_ctx *m, int layer, int steps, int frames, int slot);
 int mostly_cjk(const char *text);
 int align_words(cohere_ctx *m, const cohere_options *opts, const char *text, const int *pieces,
-                int npieces, int lang, int frames, double offset);
+                int npieces, int lang, int frames, double offset, int slot);
 int load_checkpoint(cohere_ctx *ctx, const char *dir);
 void log_mel(float *features, const float *samples, int count);
 double now_ms(void);

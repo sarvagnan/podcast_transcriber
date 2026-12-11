@@ -44,12 +44,23 @@ static cohere_ctx *load(const char *dir, int threads, int timed) {
     if (timed) {
         m->times = calloc(1, sizeof(timing));
         if (!m->times) goto fail;
-        m->times->scores = malloc(MAX_STEPS * CTC_PAD * sizeof(float));
-        m->times->boundaries = malloc(MAX_FRAMES * 32 * sizeof(float));
-        if (!m->times->scores || !m->times->boundaries) goto fail;
     }
     m->dev = dev_open(threads);
-    if (!m->dev || !load_checkpoint(m, dir)) goto fail;
+    if (!m->dev) goto fail;
+    int max_b = dev_max_batch(m->dev);
+    if (max_b > MAX_BATCH) max_b = MAX_BATCH;
+    m->batch_cap = max_b > 1 ? (max_b < 4 ? max_b : 4) : 1;
+    const char *cb = getenv("COHERE_BATCH");
+    if (cb && *cb) {
+        int req = atoi(cb);
+        if (req >= 1) m->batch_cap = req > max_b ? max_b : req;
+    }
+    if (timed) {
+        m->times->scores = malloc((size_t)m->batch_cap * MAX_STEPS * CTC_PAD * sizeof(float));
+        m->times->boundaries = malloc((size_t)m->batch_cap * MAX_FRAMES * 32 * sizeof(float));
+        if (!m->times->scores || !m->times->boundaries) goto fail;
+    }
+    if (!load_checkpoint(m, dir)) goto fail;
     dev_weights_done(m->dev);
     m->features = malloc((MAX_FRAMES * BANDS + 35 * RATE) * sizeof(float));
     if (!m->features) goto fail;
@@ -67,13 +78,13 @@ static cohere_ctx *load(const char *dir, int threads, int timed) {
     WORK(m->val, h);
     WORK(m->att, h);
     WORK(m->projected, MAX_STEPS * DEC);
-    WORK(m->logits, VOCAB);
+    WORK(m->logits, (size_t)m->batch_cap * VOCAB);
     for (int i = 0; i < m->ndec; i++) {
         dec_layer *l = m->dec + i;
-        WORK(l->key, LIMIT * KV);
-        WORK(l->value, LIMIT * KV);
-        WORK(l->audio_key, MAX_STEPS * DEC);
-        WORK(l->audio_value, MAX_STEPS * DEC);
+        WORK(l->key, (size_t)m->batch_cap * LIMIT * KV);
+        WORK(l->value, (size_t)m->batch_cap * LIMIT * KV);
+        WORK(l->audio_key, (size_t)m->batch_cap * MAX_STEPS * DEC);
+        WORK(l->audio_value, (size_t)m->batch_cap * MAX_STEPS * DEC);
     }
     if (!dev_sync(m->dev)) goto fail;
     return m;
@@ -164,7 +175,7 @@ static int subsample(cohere_ctx *m, int t) {
     launch(d, BIAS, m->x, m->x, m->sub.b, NULL, t * m->width, m->width, 0, 0);
     return t;
 }
-static int encode(cohere_ctx *m, const float *pcm, int count, int timed) {
+static int encode(cohere_ctx *m, const float *pcm, int count, int timed, int slot) {
     device *d = m->dev;
     log_mel(m->features, pcm, count);
     dev_write(d, m->mel, m->features, (count / 160) * BANDS);
@@ -179,7 +190,7 @@ static int encode(cohere_ctx *m, const float *pcm, int count, int timed) {
         launch(d, DEPTH, m->u, m->v, l->dw, l->bias, t * w, w, 0, 0);
         residual(m, l->pw2, m->u, t, w, w, 0);
         feed_forward(m, &l->ff[1], t, w);
-        if (timed) timing_forward(m, i, t, count / 160);
+        if (timed) timing_forward(m, i, t, count / 160, slot);
     }
     launch(d, NORM, m->z, m->x, m->enc_norm, NULL, t, w, 0, 0);
     linear(d, m->projected, m->z, m->bridge, t, DEC, w);
@@ -220,6 +231,40 @@ static int decode(cohere_ctx *m, int t, const int *prompt, int token, int pos) {
         if (!dev_commit(d)) decode_step(m, t, &token, pos, 1);
     }
     return top_token(d, m->logits);
+}
+static int decode_step_batch(cohere_ctx *m, const int *frames_arr, const int *tokens, int pos,
+                             int batch, int *out_tokens) {
+    device *d = m->dev;
+    int self_keys[MAX_BATCH];
+    for (int b = 0; b < batch; b++) {
+        embedding(d, m->x, b, m->embedding, tokens[b]);
+        self_keys[b] = pos + 1;
+    }
+    for (int i = 0; i < m->ndec; i++) {
+        dec_layer *l = m->dec + i;
+        attention *sa = &l->self;
+        launch(d, NORM, m->z, m->x, sa->norm, NULL, batch, DEC, 0, 0);
+        linear(d, m->q, m->z, sa->q, batch, DEC, DEC);
+        linear(d, m->k, m->z, sa->k, batch, KV, DEC);
+        linear(d, m->val, m->z, sa->v, batch, KV, DEC);
+        head_norm_batch(d, m->q, m->q, sa->qn, batch, 8, 128, pos, 0);
+        head_norm_batch(d, l->key, m->k, sa->kn, batch, 4, 128, pos, LIMIT * KV);
+        cache_batch(d, l->value, m->val, batch, KV, pos, LIMIT * KV);
+        attend_batch(d, m->att, m->q, l->key, l->value, batch, self_keys, 128, 4, LIMIT * KV);
+        residual(m, sa->out, m->att, batch, DEC, DEC, 0);
+
+        attention *ca = &l->cross;
+        launch(d, NORM, m->z, m->x, ca->norm, NULL, batch, DEC, 0, 0);
+        linear(d, m->q, m->z, ca->q, batch, DEC, DEC);
+        launch(d, HEAD_NORM, m->q, m->q, ca->qn, NULL, batch * 8, 128, 0, 0);
+        attend_batch(d, m->att, m->q, l->audio_key, l->audio_value, batch, frames_arr, 128, 8,
+                     MAX_STEPS * DEC);
+        residual(m, ca->out, m->att, batch, DEC, DEC, 0);
+        feed_forward(m, &l->ff, batch, DEC);
+    }
+    launch(d, NORM, m->z, m->x, m->dec_norm, NULL, batch, DEC, 0, 0);
+    linear(d, m->logits, m->z, m->embedding, batch, VOCAB, DEC);
+    return top_tokens_batch(d, m->logits, out_tokens, batch);
 }
 
 typedef struct {
@@ -316,7 +361,186 @@ static char *run(cohere_ctx *m, const float *pcm, size_t n, cohere_reader reader
         pcm = buffer;
     }
     size_t processed = 0;
-    while (n || !eof) {
+    if (m->batch_cap > 1 && !reader && !opts->emit) {
+        typedef struct {
+            const float *pcm;
+            int count, t, frames, active, ntokens, cur_token;
+            size_t processed;
+            int tokens[LIMIT];
+        } chunk_slot;
+        chunk_slot *slots = malloc((size_t)m->batch_cap * sizeof(chunk_slot));
+        if (!slots) goto fail;
+        while (n) {
+            int nb = 0;
+            while (n && nb < m->batch_cap) {
+                int count = n > (size_t)limit ? quiet_cut(pcm, limit, window) : (int)n;
+                int sound = 0;
+                for (int i = 0; i < count; i++)
+                    if (pcm[i] != 0) {
+                        sound = 1;
+                        break;
+                    }
+                st.segments++;
+                if (sound && count >= 320) {
+                    slots[nb++] = (chunk_slot){.pcm = pcm,
+                                               .count = count,
+                                               .frames = count / 160,
+                                               .processed = processed};
+                }
+                processed += count;
+                n -= count;
+                pcm += count;
+            }
+            if (!nb) continue;
+            if (nb == 1) {
+                double begin = now_ms();
+                int t = encode(m, slots[0].pcm, slots[0].count, opts->word != NULL, 0);
+                if (!t) {
+                    free(slots);
+                    goto fail;
+                }
+                double mid = now_ms();
+                st.encode_ms += mid - begin;
+                int id = 0, pieces[LIMIT], npieces = 0;
+                size_t start = out.len;
+                out.first = 1;
+                for (int pos = PROMPT - 1; pos < LIMIT - 1; pos++) {
+                    id = decode(m, t, prompt, id, pos);
+                    if (id < 0 || id >= VOCAB) {
+                        free(slots);
+                        goto fail;
+                    }
+                    if (id == 3) break;
+                    if (!piece(&out, m, id)) {
+                        free(slots);
+                        goto fail;
+                    }
+                    int end = (int)(out.len - start);
+                    pieces[npieces++] = (id >= 255 && id <= 510) ? -1 - end : end;
+                    st.tokens++;
+                }
+                if (id != 3) {
+                    fprintf(stderr, "Decoder reached the 512-token limit. Try a shorter segment.\n");
+                    free(slots);
+                    goto fail;
+                }
+                if (out.have && !append(&out, "\xef\xbf\xbd")) {
+                    free(slots);
+                    goto fail;
+                }
+                out.have = 0;
+                if (lang == 21 && out.len > start) out.space = !mostly_cjk(out.text + start);
+                if (opts->word &&
+                    !align_words(m, opts, out.text + start, pieces, npieces, lang, slots[0].frames,
+                                 (double)slots[0].processed / RATE, 0)) {
+                    free(slots);
+                    goto fail;
+                }
+                st.decode_ms += now_ms() - mid;
+                continue;
+            }
+            /* Encode and prefill in reverse slot order so slot 0 holds chunk 0 directly
+             * without an extra copy when the loop finishes. */
+            int active = 0;
+            int frames_arr[MAX_BATCH];
+            for (int b = nb - 1; b >= 0; b--) {
+                double begin = now_ms();
+                int t = encode(m, slots[b].pcm, slots[b].count, opts->word != NULL, b);
+                if (!t) {
+                    free(slots);
+                    goto fail;
+                }
+                double mid = now_ms();
+                st.encode_ms += mid - begin;
+                slots[b].t = t;
+                frames_arr[b] = t;
+                decode_step(m, t, prompt, 0, PROMPT);
+                int id = top_token(m->dev, m->logits);
+                if (id < 0 || id >= VOCAB) {
+                    free(slots);
+                    goto fail;
+                }
+                if (id != 3) {
+                    slots[b].tokens[slots[b].ntokens++] = id;
+                    slots[b].cur_token = id;
+                    slots[b].active = 1;
+                    active++;
+                }
+                if (b > 0) {
+                    for (int i = 0; i < m->ndec; i++) {
+                        dec_layer *l = m->dec + i;
+                        launch(m->dev, COPY_OFF, l->audio_key, l->audio_key, NULL, NULL, t * DEC,
+                               b * MAX_STEPS * DEC, 0, 0);
+                        launch(m->dev, COPY_OFF, l->audio_value, l->audio_value, NULL, NULL,
+                               t * DEC, b * MAX_STEPS * DEC, 0, 0);
+                        launch(m->dev, COPY_OFF, l->key, l->key, NULL, NULL, PROMPT * KV,
+                               b * LIMIT * KV, 0, 0);
+                        launch(m->dev, COPY_OFF, l->value, l->value, NULL, NULL, PROMPT * KV,
+                               b * LIMIT * KV, 0, 0);
+                    }
+                }
+                st.decode_ms += now_ms() - mid;
+            }
+            double dec_begin = now_ms();
+            for (int pos = PROMPT; pos < LIMIT - 1 && active > 0; pos++) {
+                int in_tok[MAX_BATCH], out_tok[MAX_BATCH];
+                for (int b = 0; b < nb; b++) in_tok[b] = slots[b].active ? slots[b].cur_token : 3;
+                if (!decode_step_batch(m, frames_arr, in_tok, pos, nb, out_tok)) {
+                    free(slots);
+                    goto fail;
+                }
+                for (int b = 0; b < nb; b++) {
+                    if (!slots[b].active) continue;
+                    int id = out_tok[b];
+                    if (id < 0 || id >= VOCAB) {
+                        free(slots);
+                        goto fail;
+                    }
+                    if (id == 3) {
+                        slots[b].active = 0;
+                        active--;
+                    } else {
+                        slots[b].tokens[slots[b].ntokens++] = id;
+                        slots[b].cur_token = id;
+                    }
+                }
+            }
+            if (active > 0) {
+                fprintf(stderr, "Decoder reached the 512-token limit. Try a shorter segment.\n");
+                free(slots);
+                goto fail;
+            }
+            for (int b = 0; b < nb; b++) {
+                int pieces[LIMIT], npieces = 0;
+                size_t start = out.len;
+                out.first = 1;
+                for (int k = 0; k < slots[b].ntokens; k++) {
+                    int id = slots[b].tokens[k];
+                    if (!piece(&out, m, id)) {
+                        free(slots);
+                        goto fail;
+                    }
+                    int end = (int)(out.len - start);
+                    pieces[npieces++] = (id >= 255 && id <= 510) ? -1 - end : end;
+                    st.tokens++;
+                }
+                if (out.have && !append(&out, "\xef\xbf\xbd")) {
+                    free(slots);
+                    goto fail;
+                }
+                out.have = 0;
+                if (lang == 21 && out.len > start) out.space = !mostly_cjk(out.text + start);
+                if (opts->word &&
+                    !align_words(m, opts, out.text + start, pieces, npieces, lang, slots[b].frames,
+                                 (double)slots[b].processed / RATE, b)) {
+                    free(slots);
+                    goto fail;
+                }
+            }
+            st.decode_ms += now_ms() - dec_begin;
+        }
+        free(slots);
+    } else while (n || !eof) {
         /* Look ahead one sample so the last chunk is not cut needlessly. */
         while (!eof && n <= (size_t)limit) {
             size_t space = limit + 1 - n;
@@ -337,7 +561,7 @@ static char *run(cohere_ctx *m, const float *pcm, size_t n, cohere_reader reader
         st.segments++;
         if (sound && count >= 320) {
             double begin = now_ms();
-            int t = encode(m, pcm, count, opts->word != NULL);
+            int t = encode(m, pcm, count, opts->word != NULL, 0);
             if (!t) goto fail;
             double mid = now_ms();
             st.encode_ms += mid - begin;
@@ -363,7 +587,7 @@ static char *run(cohere_ctx *m, const float *pcm, size_t n, cohere_reader reader
             out.have = 0;
             if (lang == 21 && out.len > start) out.space = !mostly_cjk(out.text + start);
             if (opts->word && !align_words(m, opts, out.text + start, pieces, npieces, lang,
-                                           count / 160, (double)processed / RATE))
+                                           count / 160, (double)processed / RATE, 0))
                 goto fail;
             st.decode_ms += now_ms() - mid;
         }

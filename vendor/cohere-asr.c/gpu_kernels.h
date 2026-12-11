@@ -114,6 +114,9 @@ KERNEL void pointwise(FLOAT_ARGS) {
 #endif
         y[i + p] = a[i];
         break;
+    case COPY_OFF:
+        y[i + p] = a[i + q];
+        break;
     case WINDOW: {
         int t = idx / (p * 5) + (idx % 5 - 2) * r;
         y[i] = t < 0 || t >= q ? 0.f : a[t * p + (idx / 5) % p];

@@ -319,6 +319,28 @@ int top_token(device *d, buf logits) {
     CHECK(GPU(MemcpyAsync)(&id, d->token, 4, GPU(MemcpyDeviceToHost), d->stream));
     return dev_sync(d) ? id : -1;
 }
+int dev_max_batch(device *d) {
+    (void)d;
+    return 1;
+}
+void head_norm_batch(device *d, buf y, buf a, buf b, int batch, int heads, int dim, int pos,
+                     int slot_stride) {
+    (void)d; (void)y; (void)a; (void)b; (void)batch; (void)heads; (void)dim; (void)pos; (void)slot_stride;
+    abort();
+}
+void cache_batch(device *d, buf y, buf a, int batch, int kv, int pos, int slot_stride) {
+    (void)d; (void)y; (void)a; (void)batch; (void)kv; (void)pos; (void)slot_stride;
+    abort();
+}
+void attend_batch(device *d, buf y, buf q, buf k, buf v, int batch, const int *keys, int dim,
+                  int kvheads, int slot_stride) {
+    (void)d; (void)y; (void)q; (void)k; (void)v; (void)batch; (void)keys; (void)dim; (void)kvheads; (void)slot_stride;
+    abort();
+}
+int top_tokens_batch(device *d, buf logits, int *out, int batch) {
+    (void)d; (void)logits; (void)out; (void)batch;
+    abort();
+}
 void launch(device *d, enum operation op, buf y, buf a, buf b, buf c, int n, int p, int q, int r) {
     if (d->failed) return;
     Params s = {n, p, q, r, (int)op, d->capturing ? d->step : nullptr};

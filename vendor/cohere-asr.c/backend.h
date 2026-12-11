@@ -23,6 +23,13 @@ void dev_read(device *d, float *dest, buf src, size_t count);
 void linear(device *d, buf y, buf x, buf weight, int rows, int out, int in);
 void embedding(device *d, buf y, int row, buf table, int token);
 int top_token(device *d, buf logits);
+int dev_max_batch(device *d);
+void head_norm_batch(device *d, buf y, buf a, buf b, int batch, int heads, int dim, int pos,
+                     int slot_stride);
+void cache_batch(device *d, buf y, buf a, int batch, int kv, int pos, int slot_stride);
+void attend_batch(device *d, buf y, buf q, buf k, buf v, int batch, const int *keys, int dim,
+                  int kvheads, int slot_stride);
+int top_tokens_batch(device *d, buf logits, int *out, int batch);
 /* On a cache miss the caller records the ordinary decoder step. A failed
  * capture disables graphs and requests one immediate eager retry. */
 int dev_replay(device *d, int token, int pos, int frames);

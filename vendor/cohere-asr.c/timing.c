@@ -9,12 +9,12 @@
 #include <xlocale.h>
 #endif
 
-void timing_forward(cohere_ctx *m, int layer, int steps, int frames) {
+void timing_forward(cohere_ctx *m, int layer, int steps, int frames, int slot) {
     timing *h = m->times;
     device *d = m->dev;
     if (layer == 8) {
         linear(d, m->sub2, m->x, h->ctc, steps, CTC_PAD, m->width);
-        dev_read(d, h->scores, m->sub2, steps * CTC_PAD);
+        dev_read(d, h->scores + (size_t)slot * MAX_STEPS * CTC_PAD, m->sub2, steps * CTC_PAD);
     }
     if (layer != (m->nenc == 24 ? 18 : 24)) return;
     /* The main encoder needs only x across this call. Reuse its large
@@ -33,7 +33,7 @@ void timing_forward(cohere_ctx *m, int layer, int steps, int frames) {
         launch(d, RESIDUAL, h->hidden, m->u, h->point[i].b, NULL, count, 256, 0, 1);
     }
     linear(d, m->u, h->hidden, h->classifier, frames, 32, 256);
-    dev_read(d, h->boundaries, m->u, frames * 32);
+    dev_read(d, h->boundaries + (size_t)slot * MAX_FRAMES * 32, m->u, frames * 32);
 }
 
 enum { TABLE = 65536, MAX_LABELS = 2 * MAX_STEPS };
@@ -196,7 +196,8 @@ typedef struct {
 /* Every path emits exactly one label (or blank) per frame, so the common
  * log-softmax denominator cancels. Store only a two-bit transition per
  * state in a byte, and keep two rows of scores. */
-static int anchors(timing *h, const int *ids, int count, int frames, word *words, int nw) {
+static int anchors(timing *h, const float *slot_scores, const int *ids, int count, int frames,
+                   word *words, int nw) {
     int needed = count;
     for (int i = 1; i < count; i++) needed += ids[i] == ids[i - 1];
     int split = needed > frames ? 2 : 1, time = frames * split;
@@ -208,7 +209,7 @@ static int anchors(timing *h, const int *ids, int count, int frames, word *words
     for (int j = 0; j < states; j++) table[0][j] = j ? -INFINITY : 0;
     for (int t = 0; t < time; t++) {
         float *prev = table[t % 2], *cur = table[(t + 1) % 2];
-        float *logits = h->scores + (t / split) * CTC_PAD;
+        const float *logits = slot_scores + (t / split) * CTC_PAD;
         for (int j = 0; j < states; j++) {
             int id = j % 2 ? ids[j / 2] : BLANK, move = 0;
             if (j && prev[j - 1] > prev[j]) move = 1;
@@ -239,7 +240,7 @@ static int anchors(timing *h, const int *ids, int count, int frames, word *words
 
 /* Constrained maximum-score boundary path. A running maximum gives linear
  * work in the 97-position search window, including the minimum duration. */
-static void refine(timing *h, int frames, word *words, int nw) {
+static void refine(timing *h, const float *slot_boundaries, int frames, word *words, int nw) {
     enum { RADIUS = 48, RANGE = 2 * RADIUS + 1 };
     int *trace = malloc((size_t)2 * nw * RANGE * sizeof(int));
     if (!trace) return;
@@ -263,7 +264,7 @@ static void refine(timing *h, int frames, word *words, int nw) {
                 }
             }
             int pos = t == frames ? frames - 1 : t;
-            double logit = h->boundaries[pos * 32 + i % 2] + h->out_bias[i % 2];
+            double logit = slot_boundaries[pos * 32 + i % 2] + h->out_bias[i % 2];
             double val = best - log1p(exp(-logit)) - .05 * abs(t - anchor);
             scores[i % 2][t - left] = val;
             trace[i * RANGE + t - left] = at;
@@ -288,7 +289,7 @@ static void refine(timing *h, int frames, word *words, int nw) {
     free(trace);
 }
 int align_words(cohere_ctx *m, const cohere_options *opts, const char *text, const int *pieces,
-                int npieces, int lang, int frames, double offset) {
+                int npieces, int lang, int frames, double offset, int slot) {
     if (!*text) return 1;
     int cjk = lang == 50 || lang == 98 || (lang == 21 && mostly_cjk(text));
     char *copy = strdup(text);
@@ -329,8 +330,10 @@ int align_words(cohere_ctx *m, const cohere_options *opts, const char *text, con
         pos = end;
     }
     if (n) {
-        if (!anchors(m->times, ids, n, (frames + 7) / 8, words, nw)) goto fail;
-        refine(m->times, frames, words, nw);
+        const float *slot_scores = m->times->scores + (size_t)slot * MAX_STEPS * CTC_PAD;
+        const float *slot_boundaries = m->times->boundaries + (size_t)slot * MAX_FRAMES * 32;
+        if (!anchors(m->times, slot_scores, ids, n, (frames + 7) / 8, words, nw)) goto fail;
+        refine(m->times, slot_boundaries, frames, words, nw);
         for (int i = 0; i < nw; i++) {
             word w = words[i];
             opts->word(w.name, offset + w.start * .01, offset + fmin(w.end, frames) * .01,

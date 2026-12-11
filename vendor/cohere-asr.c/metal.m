@@ -15,10 +15,16 @@ static const unsigned char shaders[] = {
 typedef struct {
     int n, p, q, r, op;
 } Params;
+typedef struct {
+    int dim, kvheads, slot_stride, _pad;
+    int keys[16];
+} BatchAttendParams;
 enum quant_mode { QUANT_FP16 = 0, QUANT_Q8 = 1, QUANT_Q4 = 2 };
 enum pipeline {
     POINT, HEADS, RMS, ATTEND, SELECT, ROW, GEMV, PACK, GEMM, GROUP,
-    ROW_Q8, ROW_Q4, GEMV_Q8, GEMV_Q4, GEMM_Q8, GEMM_Q4, COUNT
+    ROW_Q8, ROW_Q4, GEMV_Q8, GEMV_Q4, GEMM_Q8, GEMM_Q4,
+    GEMB4, GEMB8, GEMB16, GEMB4_Q8, GEMB8_Q8, GEMB16_Q8, GEMB4_Q4, GEMB8_Q4, GEMB16_Q4,
+    HEADS_B, CACHE_B, ATTEND_B, SELECT_B, COUNT
 };
 @interface MetalState : NSObject {
   @public
@@ -83,7 +89,11 @@ device *dev_open(int threads) {
             @"pointwise", @"head_norm", @"rms_norm", @"attend", @"select_token", @"token_row",
             @"matrix_vector", @"pack_rows", @"matmul", @"group_norm",
             @"token_row_q8", @"token_row_q4", @"matrix_vector_q8", @"matrix_vector_q4",
-            @"matmul_q8", @"matmul_q4"
+            @"matmul_q8", @"matmul_q4",
+            @"matrix_batch4", @"matrix_batch8", @"matrix_batch16",
+            @"matrix_batch4_q8", @"matrix_batch8_q8", @"matrix_batch16_q8",
+            @"matrix_batch4_q4", @"matrix_batch8_q4", @"matrix_batch16_q4",
+            @"head_norm_batch", @"cache_batch", @"attend_batch", @"select_token_batch"
         ];
         for (int i = 0; i < COUNT; i++) {
             id<MTLFunction> fn = [lib newFunctionWithName:names[i]];
@@ -98,7 +108,7 @@ device *dev_open(int threads) {
         }
         s->scratch = [s->gpu newBufferWithLength:16 * 1024 * 1024
                                          options:MTLResourceStorageModePrivate];
-        s->token = [s->gpu newBufferWithLength:4 options:MTLResourceStorageModeShared];
+        s->token = [s->gpu newBufferWithLength:16 * 4 options:MTLResourceStorageModeShared];
         if (!s->scratch || !s->token) return NULL;
         return (device *)(__bridge_retained void *)s;
     }
@@ -312,20 +322,27 @@ static enum quant_mode weight_kind(buf w, size_t elems) {
 }
 void linear(device *d, buf y, buf x, buf w, int m, int n, int k) {
     enum quant_mode q = weight_kind(w, (size_t)n * (size_t)k);
-    if (m == 1) {
+    if (m == 1 && (q == QUANT_FP16 || k % 128 == 0)) {
         enum pipeline op = q == QUANT_Q8 ? GEMV_Q8 : (q == QUANT_Q4 ? GEMV_Q4 : GEMV);
         dispatch(d, op, y, x, w, NULL, (Params){n, k, 0, 0, 0}, (n + 7) / 8, 1);
+    } else if (m <= 16 && (q == QUANT_FP16 ? (k % 4 == 0) : (k % 128 == 0))) {
+        int tier = m <= 4 ? 0 : (m <= 8 ? 1 : 2);
+        enum pipeline base = q == QUANT_Q8 ? GEMB4_Q8 : (q == QUANT_Q4 ? GEMB4_Q4 : GEMB4);
+        dispatch(d, (enum pipeline)(base + tier), y, x, w, NULL, (Params){n, k, m, 0, 0},
+                 (n + 7) / 8, 1);
     } else {
         MetalState *s = state(d);
         buf tmp = (__bridge void *)s->scratch;
-        int pad = ((m + 31) / 32) * 32 * k;
+        int tile_m = q == QUANT_FP16 ? 32 : 64;
+        int pad = ((m + tile_m - 1) / tile_m) * tile_m * k;
         if (pad * 2 > (int)s->scratch.length || n % 32 || k % 8 || (q != QUANT_FP16 && k % 32)) {
             s->failed = YES;
             return;
         }
         enum pipeline op = q == QUANT_Q8 ? GEMM_Q8 : (q == QUANT_Q4 ? GEMM_Q4 : GEMM);
         dispatch(d, PACK, tmp, x, NULL, NULL, (Params){m * k, pad, 0, 0, 0}, groups(pad), 1);
-        dispatch(d, op, y, tmp, w, NULL, (Params){m, n, k, 0, 0}, n / 32, (m + 31) / 32);
+        dispatch(d, op, y, tmp, w, NULL, (Params){m, n, k, 0, 0}, n / 32,
+                 (m + tile_m - 1) / tile_m);
     }
 }
 void embedding(device *d, buf y, int row, buf w, int token) {
@@ -349,4 +366,52 @@ int top_token(device *d, buf logits) {
     MetalState *s = state(d);
     dispatch(d, SELECT, (__bridge void *)s->token, logits, NULL, NULL, (Params){0}, 1, 1);
     return dev_sync(d) ? *(int *)s->token.contents : -1;
+}
+int dev_max_batch(device *d) {
+    (void)d;
+    return 16;
+}
+void head_norm_batch(device *d, buf y, buf a, buf b, int batch, int heads, int dim, int pos,
+                     int slot_stride) {
+    int total = batch * heads;
+    dispatch(d, HEADS_B, y, a, b, NULL, (Params){total, dim, heads, pos, slot_stride},
+             (total + 7) / 8, 1);
+}
+void cache_batch(device *d, buf y, buf a, int batch, int kv, int pos, int slot_stride) {
+    int total = batch * kv;
+    dispatch(d, CACHE_B, y, a, NULL, NULL, (Params){total, kv, pos * kv, slot_stride, 0},
+             groups(total), 1);
+}
+void attend_batch(device *d, buf y, buf q, buf k, buf v, int batch, const int *keys, int dim,
+                  int kvheads, int slot_stride) {
+    MetalState *s = state(d);
+    if (s->failed || batch < 1 || batch > 16) return;
+    if (!s->command) {
+        @autoreleasepool {
+            s->command = [s->queue commandBuffer];
+            s->encoder = [s->command computeCommandEncoder];
+        }
+        if (!s->encoder) {
+            s->failed = YES;
+            return;
+        }
+    }
+    BatchAttendParams bp = {dim, kvheads, slot_stride, 0, {0}};
+    for (int i = 0; i < batch; i++) bp.keys[i] = keys[i];
+    id<MTLComputeCommandEncoder> enc = s->encoder;
+    [enc setComputePipelineState:s->pipelines[ATTEND_B]];
+    [enc setBuffer:buffer(y) offset:0 atIndex:0];
+    [enc setBuffer:buffer(q) offset:0 atIndex:1];
+    [enc setBuffer:buffer(k) offset:0 atIndex:2];
+    [enc setBuffer:buffer(v) offset:0 atIndex:3];
+    [enc setBytes:&bp length:sizeof bp atIndex:4];
+    [enc dispatchThreadgroups:MTLSizeMake(batch * 8, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
+int top_tokens_batch(device *d, buf logits, int *out, int batch) {
+    MetalState *s = state(d);
+    dispatch(d, SELECT_B, (__bridge void *)s->token, logits, NULL, NULL, (Params){0}, batch, 1);
+    if (!dev_sync(d)) return 0;
+    memcpy(out, s->token.contents, (size_t)batch * sizeof(int));
+    return 1;
 }

@@ -15,6 +15,7 @@ static void usage(FILE *f) {
                "  --clean                 shorthand for --transcript-mode clean\n"
                "  -S SECONDS              maximum chunk length, 1..35 (default 35)\n"
                "  -W SECONDS              quiet-cut window, (0,35] (default 5)\n"
+               "  --chunk-batch N         chunks decoded simultaneously, 1..16 (default 4 on Metal)\n"
                "  -t THREADS              CPU worker count (default 8)\n"
                "  --silent                print only the completed transcript\n"
                "  --timestamps            JSON with word start and end times in seconds\n"
@@ -170,6 +171,11 @@ int main(int argc, char **argv) {
             double n = numeric(argv[++i]);
             if (n < 1 || n > 1024 || n != (int)n) goto bad;
             threads = (int)n;
+        } else if (!strcmp(a, "--chunk-batch")) {
+            const char *val = argv[++i];
+            double n = numeric(val);
+            if (n < 1 || n > MAX_BATCH || n != (int)n) goto bad;
+            setenv("COHERE_BATCH", val, 1);
         } else
             goto bad;
     }

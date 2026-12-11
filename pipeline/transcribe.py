@@ -146,6 +146,7 @@ def run_cohere_metal(wav_in: str, duration: float, args) -> dict:
     binary = ensure_cohere_c_binary("cohere_asr_metal")
     model_dir = resolve_model_dir(args.model)
 
+    chunk_batch = max(1, min(16, int(args.batch_size)))
     cmd = [
         str(binary),
         "-d",
@@ -154,6 +155,8 @@ def run_cohere_metal(wav_in: str, duration: float, args) -> dict:
         wav_in,
         "--language",
         args.language,
+        "--chunk-batch",
+        str(chunk_batch),
         "--timestamps",
         "--silent",
     ]
@@ -181,6 +184,7 @@ def run_cohere_metal(wav_in: str, duration: float, args) -> dict:
         "model": args.model,
         "backend": f"cohere-metal/{args.quant}",
         "quant": args.quant,
+        "chunk_batch": chunk_batch,
         "audio_seconds": audio_s,
         "wall_seconds": round(elapsed, 2),
         "inference_seconds": round(float(raw.get("wall_ms", 0.0)) / 1000.0, 2),
@@ -389,12 +393,14 @@ def main():
     parser.add_argument("--device", help="Optional device override (e.g. mps, cpu, cuda)")
     parser.add_argument("--language", default="en")
     parser.add_argument("--clean", action="store_true", help="Enable Cohere disfluency-removal mode (cohere-metal)")
-    parser.add_argument("--batch-size", type=int, default=8, help="Batch size (transformers / whisper backends)")
+    parser.add_argument("--batch-size", type=int, default=None, help="Chunk batch size (default: 4 for cohere-metal, 8 for transformers/whisper)")
     parser.add_argument("--limit-seconds", type=float, help="Only transcribe the first N seconds")
     args = parser.parse_args()
 
     backend = normalize_backend(args.backend)
     args.backend = backend
+    if args.batch_size is None:
+        args.batch_size = 4 if backend == "cohere-metal" else 8
     if not args.model:
         args.model = DEFAULT_MODELS[backend]
 

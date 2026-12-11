@@ -177,6 +177,28 @@ int top_token(device *d, buf logits) {
         if (v[i] > v[best]) best = i;
     return isfinite(v[best]) ? best : -1;
 }
+int dev_max_batch(device *d) {
+    (void)d;
+    return 1;
+}
+void head_norm_batch(device *d, buf y, buf a, buf b, int batch, int heads, int dim, int pos,
+                     int slot_stride) {
+    (void)d; (void)y; (void)a; (void)b; (void)batch; (void)heads; (void)dim; (void)pos; (void)slot_stride;
+    abort();
+}
+void cache_batch(device *d, buf y, buf a, int batch, int kv, int pos, int slot_stride) {
+    (void)d; (void)y; (void)a; (void)batch; (void)kv; (void)pos; (void)slot_stride;
+    abort();
+}
+void attend_batch(device *d, buf y, buf q, buf k, buf v, int batch, const int *keys, int dim,
+                  int kvheads, int slot_stride) {
+    (void)d; (void)y; (void)q; (void)k; (void)v; (void)batch; (void)keys; (void)dim; (void)kvheads; (void)slot_stride;
+    abort();
+}
+int top_tokens_batch(device *d, buf logits, int *out, int batch) {
+    (void)d; (void)logits; (void)out; (void)batch;
+    abort();
+}
 
 static float sigmoid(float x) {
     return 1 / (1 + expf(-x));
@@ -296,6 +318,9 @@ void launch(device *d, enum operation op, buf dst, buf src, buf weight, buf extr
         break;
     case CACHE:
         memcpy(y + p, a, n * 4);
+        break;
+    case COPY_OFF:
+        memcpy(y + p, a + q, n * 4);
         break;
     case WINDOW:
         PARALLEL(n >= 32768)

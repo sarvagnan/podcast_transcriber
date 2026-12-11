@@ -154,7 +154,7 @@ def main():
     parser.add_argument("--transcribe-quant", choices=["fp16", "q8", "q4"], default="q8", help="Weight precision for cohere-metal (default: q8)")
     parser.add_argument("--transcribe-device", help="Optional device override for transcription backend (e.g. mps, cpu, cuda)")
     parser.add_argument("--language", default="en")
-    parser.add_argument("--batch-size", type=int, default=8)
+    parser.add_argument("--batch-size", type=int, default=None, help="ASR chunk batch size (default: 4 for cohere-metal, 8 for transformers/whisper)")
     parser.add_argument("--diarize-backend", choices=["metal", "cpu", "transformers"], default=default_diar)
     parser.add_argument("--limit-seconds", type=float, help="Optional duration cap for quick tests")
     parser.add_argument("--sequential", action="store_true", help="Run transcribe and diarize sequentially instead of in parallel")
@@ -291,9 +291,9 @@ def main():
         args.transcribe_quant,
         "--language",
         args.language,
-        "--batch-size",
-        str(args.batch_size),
     ]
+    if args.batch_size is not None:
+        tr_cmd += ["--batch-size", str(args.batch_size)]
     if args.transcribe_device:
         tr_cmd += ["--device", args.transcribe_device]
     diar_cmd = [

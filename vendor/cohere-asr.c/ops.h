@@ -16,5 +16,6 @@ enum operation {
     ADD_SUB,
     GELU,
     GROUP_NORM,
+    COPY_OFF,
     NUM_OPS
 };
