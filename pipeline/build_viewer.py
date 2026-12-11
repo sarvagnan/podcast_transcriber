@@ -399,6 +399,23 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     padding: 28px;
     color: var(--muted-foreground, #71717a);
   }
+  .turn-ad {
+    background: #fffbeb;
+    border-left: 3px solid #d97706;
+    padding-left: 10px;
+    border-radius: 4px;
+    opacity: 0.88;
+  }
+  .ad-badge {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 10px;
+    font-weight: 600;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: #fef3c7;
+    color: #92400e;
+    border: 1px solid #fcd34d;
+  }
   .load-more {
     display: block;
     width: 100%;
@@ -503,9 +520,13 @@ const correctedTurns = DATA.turns.map((t, idx) => {
     cleanText: clean,
     diffHtml,
     editCount: list.length,
+    isAd: Boolean(t.is_ad),
+    ad: t.ad || null,
+    adSpans: t.ad_spans || [],
   };
 });
 
+const ADS = (DATA.ads && Array.isArray(DATA.ads.list)) ? DATA.ads.list : [];
 const CHAPTERS = (DATA.chapters && DATA.chapters.list) ? DATA.chapters.list : [];
 
 function chapterForTime(sec) {
@@ -549,6 +570,14 @@ if (CHAPTERS.length) {
   document.getElementById("tab-chapters").style.display = "";
   document.getElementById("b-chapters").textContent = CHAPTERS.length;
 }
+if (ADS.length) {
+  const adSec = ADS.reduce((a, x) => a + Math.max(0, (x.end || 0) - (x.start || 0)), 0);
+  stats.push({
+    label: "6. External Ads",
+    val: `${ADS.length} ad${ADS.length > 1 ? "s" : ""}`,
+    meta: `${fmt(adSec)} total (${((adSec / Math.max(1, DATA.meta.audio_seconds)) * 100).toFixed(1)}%)`,
+  });
+}
 document.getElementById("stats-grid").innerHTML = stats.map(s => `
   <div class="stat">
     <div class="stat-label">${esc(s.label)}</div>
@@ -569,8 +598,19 @@ const state = {
   speaker: "all",
   chapter: "all",
   diffMode: "inline", // inline | clean | edited_only
+  hideAds: false,
   limit: 80,
 };
+
+function adBadgesHtml(t) {
+  if (t.isAd && t.ad) {
+    return `<span class="ad-badge" title="${esc(t.ad.ad_type || "external_ad")}">AD · ${esc(t.ad.sponsor || "Sponsor")}</span>`;
+  }
+  if (t.adSpans && t.adSpans.length) {
+    return t.adSpans.map(s => `<span class="ad-badge" title="${esc(s.ad_type || "external_ad")}">AD ${fmt(s.start)}&ndash;${fmt(s.end)} · ${esc(s.sponsor || "Sponsor")}</span>`).join(" ");
+  }
+  return "";
+}
 
 function speakerPills(named) {
   const ids = Object.keys(DATA.diarization.talk_time).sort((a, b) => Number(a) - Number(b));
@@ -605,6 +645,7 @@ function render() {
 
     const activeCh = (CHAPTERS.length && state.chapter !== "all") ? CHAPTERS[Number(state.chapter)] : null;
     const filtered = correctedTurns.filter(t => {
+      if (state.hideAds && t.isAd) return false;
       if (state.speaker !== "all" && String(t.speaker) !== state.speaker) return false;
       if (activeCh && (t.end < activeCh.startTime + 0.2 || t.start >= activeCh.endTime)) return false;
       if (state.diffMode === "edited_only" && t.editCount === 0) return false;
@@ -623,11 +664,12 @@ function render() {
         }).join("");
       }
       return `${divider}
-        <div class="turn">
+        <div class="turn${t.isAd ? " turn-ad" : ""}">
           <div class="turn-head">
             <span class="dot spk-${t.speaker % 6}"></span>
             <span class="spk-name">${esc(t.name)}</span>
             <span class="ts">[${fmt(t.start)} &ndash; ${fmt(t.end)}]</span>
+            ${adBadgesHtml(t)}
             ${t.editCount ? `<span class="badge">${t.editCount} edit${t.editCount > 1 ? "s" : ""}</span>` : ""}
             <span class="turn-id">#${t.idx}</span>
           </div>
@@ -668,6 +710,7 @@ function render() {
         <button class="pill ${state.diffMode === "inline" ? "active" : ""}" data-mode="inline">Inline diffs</button>
         <button class="pill ${state.diffMode === "edited_only" ? "active" : ""}" data-mode="edited_only">Edited only</button>
         <button class="pill ${state.diffMode === "clean" ? "active" : ""}" data-mode="clean">Clean text</button>
+        ${ADS.length ? `<button class="pill ${state.hideAds ? "active" : ""}" id="toggle-ads">${state.hideAds ? "Show" : "Hide"} ads (${ADS.length})</button>` : ""}
       </div>
       ${activeChBanner}
       <div class="card">
@@ -689,7 +732,7 @@ function render() {
         <div class="ch-row" data-jump-ch="${i}">
           <div class="ts" style="padding-top:2px;"><span class="dot spk-${i % 6}" style="margin-right:5px;"></span>${esc(c.timestamp || fmt(c.startTime))}</div>
           <div>
-            <div class="ch-title">${esc(c.title)}</div>
+            <div class="ch-title">${esc(c.title)} ${c.is_ad ? `<span class="ad-badge">AD${c.ad_sponsor ? " · " + esc(c.ad_sponsor) : ""}</span>` : ""}</div>
             ${c.summary ? `<div class="ch-sum">${esc(c.summary)}</div>` : ""}
           </div>
           <div class="ch-dur">${durStr} &rarr;</div>
@@ -757,18 +800,20 @@ function render() {
       ${rejHtml}
     `;
   } else if (state.tab === "combined") {
-    const filtered = DATA.turns.map((t, idx) => ({ ...t, idx })).filter(t => {
+    const filtered = DATA.turns.map((t, idx) => ({ ...t, idx, isAd: Boolean(t.is_ad), adSpans: t.ad_spans || [] })).filter(t => {
+      if (state.hideAds && t.isAd) return false;
       if (state.speaker !== "all" && String(t.speaker) !== state.speaker) return false;
       if (ql && !t.text.toLowerCase().includes(ql)) return false;
       return true;
     });
     const shown = filtered.slice(0, state.limit);
     const turnsHtml = shown.length ? shown.map(t => `
-      <div class="turn">
+      <div class="turn${t.isAd ? " turn-ad" : ""}">
         <div class="turn-head">
           <span class="dot spk-${t.speaker}"></span>
           <span class="spk-name">Speaker ${t.speaker}</span>
           <span class="ts">[${fmt(t.start)} &ndash; ${fmt(t.end)}]</span>
+          ${adBadgesHtml(t)}
           <span class="turn-id">#${t.idx}</span>
         </div>
         <div class="turn-text">${highlightQuery(esc(t.text), q)}</div>
@@ -782,6 +827,7 @@ function render() {
       <div class="toolbar" style="margin-bottom:8px;">
         <input class="search" id="search-input" placeholder="Search combined turns (before LLM correction)..." value="${esc(state.query)}">
         ${speakerPills(false)}
+        ${ADS.length ? `<button class="pill ${state.hideAds ? "active" : ""}" id="toggle-ads">${state.hideAds ? "Show" : "Hide"} ads (${ADS.length})</button>` : ""}
       </div>
       <div class="card">
         <div class="scroll-pane">${turnsHtml}${moreBtn}</div>
@@ -937,6 +983,14 @@ function render() {
       render();
     });
   }
+  const togAds = document.getElementById("toggle-ads");
+  if (togAds) {
+    togAds.addEventListener("click", () => {
+      state.hideAds = !state.hideAds;
+      state.limit = 80;
+      render();
+    });
+  }
   root.querySelectorAll("[data-jump-ch]").forEach(el => {
     el.addEventListener("click", () => jumpToChapter(el.dataset.jumpCh));
   });
@@ -967,6 +1021,7 @@ def main():
     parser.add_argument("--corrected", required=True)
     parser.add_argument("--edits", required=True)
     parser.add_argument("--chapters", help="Optional chapters.json from chapterize.py")
+    parser.add_argument("--ads", help="Optional ads.json from ads.py")
     parser.add_argument("--model-label", help="Override resolved LLM model label for display")
     parser.add_argument("--out", required=True)
     args = parser.parse_args()
@@ -977,10 +1032,42 @@ def main():
     corr = json.loads(Path(args.corrected).read_text())
     edits = json.loads(Path(args.edits).read_text())
     ch_data = json.loads(Path(args.chapters).read_text()) if args.chapters else None
+    ads_data = json.loads(Path(args.ads).read_text()) if args.ads and Path(args.ads).is_file() else None
+    ads_list = (ads_data.get("ads") if ads_data else None) or corr.get("ads") or comb.get("ads") or []
 
     resolved_model = args.model_label or edits.get("model") or ""
     if resolved_model in ("", "default"):
         resolved_model = (edits.get("stage1_usage") or {}).get("model") or resolved_model
+    corr_turns = corr.get("turns") or []
+    viewer_turns = []
+    for idx, t in enumerate(comb["turns"]):
+        ct = corr_turns[idx] if idx < len(corr_turns) else {}
+        t0, t1 = round(t["start"], 2), round(t["end"], 2)
+        is_ad = bool(ct.get("is_ad") or t.get("is_ad"))
+        ad_obj = ct.get("ad") or t.get("ad")
+        ad_spans = ct.get("ad_spans") or t.get("ad_spans")
+        if not ad_spans and ads_list:
+            tdur = max(0.01, t1 - t0)
+            spans, cov = [], 0.0
+            for a in ads_list:
+                ov0, ov1 = max(t0, a["start"]), min(t1, a["end"])
+                if ov1 - ov0 >= 1.0:
+                    cov += ov1 - ov0
+                    spans.append({"id": a.get("id", 0), "start": round(ov0, 2), "end": round(ov1, 2), "ad_type": a.get("ad_type", "sponsor_read"), "sponsor": a.get("sponsor", "Sponsor")})
+            if spans:
+                ad_spans = spans
+                if cov / tdur >= 0.75:
+                    is_ad = True
+                    ad_obj = spans[0]
+        viewer_turns.append({
+            "speaker": t["speaker"],
+            "start": t0,
+            "end": t1,
+            "text": t["text"],
+            **({"is_ad": True, "ad": ad_obj} if is_ad else {}),
+            **({"ad_spans": ad_spans} if ad_spans else {}),
+        })
+
     payload = {
         "context": corr.get("context", {"show": {}, "episode": {}}),
         "speakers": corr.get("speakers", {}),
@@ -999,10 +1086,12 @@ def main():
             "talk_time": diar.get("talk_time_seconds", {}),
             "segments": [[s["speaker"], s["start"], s["end"]] for s in diar.get("segments", [])],
         },
-        "turns": [
-            {"speaker": t["speaker"], "start": round(t["start"], 2), "end": round(t["end"], 2), "text": t["text"]}
-            for t in comb["turns"]
-        ],
+        "turns": viewer_turns,
+        "ads": {
+            "method": (ads_data or {}).get("method", ""),
+            "model": (ads_data or {}).get("model", ""),
+            "list": ads_list,
+        } if ads_list else None,
         "edits": {
             "applied": edits.get("applied", []),
             "rejected": edits.get("rejected", []),

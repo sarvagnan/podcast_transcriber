@@ -82,6 +82,7 @@ class EpisodeJob:
     edits_path: Path = field(init=False)
     ch_path: Path = field(init=False)
     ffmeta_path: Path = field(init=False)
+    ads_path: Path = field(init=False)
     viewer_path: Path = field(init=False)
     has_context: bool = False
     audio_seconds: float = 0.0
@@ -98,6 +99,7 @@ class EpisodeJob:
         self.edits_path = self.out_dir / "corrected_edits.json"
         self.ch_path = self.out_dir / "chapters.json"
         self.ffmeta_path = self.out_dir / "chapters.ffmeta"
+        self.ads_path = self.out_dir / "ads.json"
         self.viewer_path = self.out_dir / "viewer.html"
 
 
@@ -286,7 +288,7 @@ def _prep_job(job: EpisodeJob, selected: set[str], args) -> None:
     if job.wav_path.is_file():
         job.audio_seconds = _wav_duration(job.wav_path)
 
-    if "correct" in selected or "chapters" in selected:
+    if "correct" in selected or "chapters" in selected or "ads" in selected:
         if job.context is not None:
             job.has_context = job.ctx_path.is_file()
         elif job.rss:
@@ -351,7 +353,17 @@ def _run_transcribe_fallback(job: EpisodeJob, tr_backend: str, tr_model: str, ba
     _log(f"[{job.slug}] transcribe ({tr_backend}) done in {dt:.1f}s ({rt:.1f}x RT)")
 
 
-def _run_post_stages(job: EpisodeJob, selected: set[str], ch_adapter: str, ch_model: str, ch_effort: str, args) -> None:
+def _run_post_stages(
+    job: EpisodeJob,
+    selected: set[str],
+    ch_adapter: str,
+    ch_model: str,
+    ch_effort: str,
+    ads_adapter: str,
+    ads_model: str,
+    ads_effort: str,
+    args,
+) -> None:
     py = sys.executable
 
     if "combine" in selected and _need(job.comb_path, args.force):
@@ -425,6 +437,41 @@ def _run_post_stages(job: EpisodeJob, selected: set[str], ch_adapter: str, ch_mo
         job.timings["chapters"] = round(dt, 2)
         _log(f"[{job.slug}] chapters ({ch_adapter}/{ch_model}) done in {dt:.1f}s")
 
+    if "ads" in selected and _need(job.ads_path, args.force):
+        ads_input = job.corr_path if job.corr_path.is_file() else job.comb_path
+        if not ads_input.is_file():
+            raise RuntimeError(f"ads missing required input {job.corr_path} or {job.comb_path}")
+        cmd = [
+            py,
+            str(PIPELINE_DIR / "ads.py"),
+            str(ads_input),
+            str(job.ads_path),
+            "--adapter",
+            ads_adapter,
+            "--concurrency",
+            str(args.concurrency),
+            "--timeout",
+            str(args.timeout),
+        ]
+        if ads_model:
+            cmd += ["--model", ads_model]
+        if ads_effort:
+            cmd += ["--effort", ads_effort]
+        if args.base_url:
+            cmd += ["--base-url", args.base_url]
+        if job.has_context:
+            cmd += ["--context", str(job.ctx_path)]
+        if job.wav_path.is_file():
+            cmd += ["--audio", str(job.wav_path)]
+        if args.ads_heuristic_only:
+            cmd.append("--heuristic-only")
+        for tag_p in (job.comb_path, job.corr_path, job.ch_path):
+            if tag_p.is_file():
+                cmd += ["--tag", str(tag_p)]
+        dt = _run_subprocess(cmd, f"{job.slug}/ads")
+        job.timings["ads"] = round(dt, 2)
+        _log(f"[{job.slug}] ads ({'heuristic' if args.ads_heuristic_only else f'{ads_adapter}/{ads_model}'}) done in {dt:.1f}s")
+
     if "viewer" in selected:
         required = (job.tr_path, job.diar_path, job.comb_path, job.corr_path, job.edits_path)
         if all(p.is_file() for p in required) and _need(job.viewer_path, args.force):
@@ -446,6 +493,8 @@ def _run_post_stages(job: EpisodeJob, selected: set[str], ch_adapter: str, ch_mo
             ]
             if job.ch_path.is_file():
                 cmd += ["--chapters", str(job.ch_path)]
+            if job.ads_path.is_file():
+                cmd += ["--ads", str(job.ads_path)]
             dt = _run_subprocess(cmd, f"{job.slug}/viewer")
             job.timings["viewer"] = round(dt, 2)
 
@@ -584,6 +633,10 @@ def main() -> None:
     parser.add_argument("--chapter-model", help="Override model for chapterization")
     parser.add_argument("--chapter-effort", help="Override reasoning effort for chapterization")
     parser.add_argument("--blind-chapters", action="store_true", help="Chapterize from transcript only")
+    parser.add_argument("--ads-adapter", choices=ADAPTERS, help="Override adapter for external ad verification")
+    parser.add_argument("--ads-model", help="Override model for external ad verification")
+    parser.add_argument("--ads-effort", help="Override reasoning effort for external ad verification")
+    parser.add_argument("--ads-heuristic-only", action="store_true", help="Detect external ads heuristically without LLM")
 
     parser.add_argument("--force", action="store_true", help="Re-run selected stages even if outputs already exist")
     parser.add_argument("--dry-run", action="store_true", help="Print planned batch config and episodes without running")
@@ -617,6 +670,9 @@ def main() -> None:
     ch_adapter = args.chapter_adapter or args.adapter
     ch_model = args.chapter_model or args.model
     ch_effort = args.chapter_effort or args.effort
+    ads_adapter = args.ads_adapter or ch_adapter
+    ads_model = args.ads_model or ch_model
+    ads_effort = args.ads_effort or ch_effort
     ordered_stages = [s for s in ALL_STAGES if s in selected]
     use_persistent_metal = "transcribe" in selected and tr_backend == "cohere-metal"
 
@@ -636,7 +692,7 @@ def main() -> None:
     asr_queue: queue.Queue[EpisodeJob | None] = queue.Queue()
     workers: list[CohereMetalBatchWorker] = []
 
-    post_stages = selected & {"combine", "correct", "chapters", "viewer"}
+    post_stages = selected & {"combine", "correct", "chapters", "ads", "viewer"}
     job_locks = {j.slug: threading.Lock() for j in jobs}
     job_done_flags = {j.slug: {"tr": False, "diar": False, "post_submitted": False} for j in jobs}
 
@@ -659,7 +715,7 @@ def main() -> None:
 
         def _post() -> None:
             try:
-                _run_post_stages(job, selected, ch_adapter, ch_model, ch_effort, args)
+                _run_post_stages(job, selected, ch_adapter, ch_model, ch_effort, ads_adapter, ads_model, ads_effort, args)
             except Exception as exc:
                 job.error = f"post: {exc}"
                 _log(f"[{job.slug}] FAILED ({job.error})")

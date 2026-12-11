@@ -5,6 +5,14 @@ import { combineTranscript } from "./combine.js";
 import { fmtTime, parseRssXml } from "./rss.js";
 import { runLlmTasksInBrowser } from "./speaker_id.js";
 import { buildChapterTitlePrompts, segmentChaptersInBrowser } from "./chapters.js";
+import {
+    buildAdVerifyPrompts,
+    extractShowNotesSponsors,
+    mergeVerifiedAds,
+    proposeAdCandidates,
+    segmentSentences,
+    tagTurnsAndChaptersWithAds,
+} from "./ads.js";
 
 const COLORS = ["#2563eb", "#059669", "#d97706", "#9333ea", "#dc2626", "#0891b2", "#4f46e5", "#be185d"];
 
@@ -21,6 +29,7 @@ const state = {
     speakerMap: new Map(), // id -> { name, role, evidence }
     llmResult: null,
     chapters: [],
+    ads: [],
     playCtx: null,
     playSrc: null,
 };
@@ -133,6 +142,7 @@ function renderChapters() {
         row.innerHTML = `
             <button type="button" class="ch-ts" data-jump="${ch.startTime}">${fmtTime(ch.startTime)}</button>
             <input type="text" class="ch-title" data-ch="${i}" value="${(ch.title || "").replace(/"/g, "&quot;")}" />
+            ${ch.is_ad ? `<span class="ad-badge">AD · ${(ch.ad_sponsor || "Sponsor").replace(/</g, "&lt;")}</span>` : ""}
             <button type="button" class="btn-mini" data-ch-play="${ch.startTime}">▶ 5s</button>
             <span class="ch-sum">${(ch.summary || "").replace(/</g, "&lt;")}</span>
         `;
@@ -162,6 +172,62 @@ function renderChapters() {
     card.hidden = false;
 }
 
+function renderAds() {
+    const card = $("ads-card");
+    const list = $("ads-list");
+    if (!state.ads || !state.ads.length) {
+        card.hidden = true;
+        list.innerHTML = "";
+        return;
+    }
+    list.innerHTML = "";
+    for (const ad of state.ads) {
+        const row = document.createElement("div");
+        row.className = "ad-row";
+        row.innerHTML = `
+            <button type="button" class="ch-ts" data-ad-jump="${ad.start}">${fmtTime(ad.start)}–${fmtTime(ad.end)}</button>
+            <span class="ad-badge">${ad.ad_type === "dai_ad" ? "DAI AD" : "SPONSOR"} · ${(ad.sponsor || "Sponsor").replace(/</g, "&lt;")}</span>
+            <span class="muted">(${Math.round(ad.duration)}s)</span>
+            <button type="button" class="btn-mini" data-ad-play="${ad.start}">▶ 5s</button>
+            <span class="ch-sum">${(ad.reason || "").replace(/</g, "&lt;")}</span>
+        `;
+        list.appendChild(row);
+    }
+    list.querySelectorAll("[data-ad-play]").forEach((btn) => {
+        btn.addEventListener("click", () => playClipAt(Number(btn.dataset.adPlay), 5.0));
+    });
+    list.querySelectorAll("[data-ad-jump]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+            const t = Number(btn.dataset.adJump);
+            const turns = $("transcript-list").querySelectorAll(".turn");
+            for (const el of turns) {
+                if (Number(el.dataset.end) >= t + 0.5) {
+                    el.scrollIntoView({ behavior: "smooth", block: "start" });
+                    break;
+                }
+            }
+        });
+    });
+    card.hidden = false;
+}
+
+function exportAdsJson() {
+    const adSec = Math.round((state.ads || []).reduce((a, x) => a + (x.duration || 0), 0) * 100) / 100;
+    const payload = {
+        method: "hybrid (browser WebGPU)",
+        duration: Math.round(state.audioSeconds * 100) / 100,
+        ad_count: (state.ads || []).length,
+        ad_seconds: adSec,
+        ad_fraction: state.audioSeconds > 0 ? Math.round((adSec / state.audioSeconds) * 10000) / 10000 : 0,
+        ads: state.ads || [],
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = "ads.json";
+    a.click();
+}
+
 function exportChaptersJson() {
     if (!state.chapters?.length) return;
     const payload = {
@@ -173,7 +239,9 @@ function exportChaptersJson() {
             endTime: c.endTime,
             title: c.title,
             summary: c.summary || "",
+            ...(c.is_ad ? { is_ad: true, ad_sponsor: c.ad_sponsor, ad_type: c.ad_type } : {}),
         })),
+        ...(state.ads?.length ? { ads: state.ads } : {}),
     };
     const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
     const a = document.createElement("a");
@@ -225,17 +293,28 @@ function renderSpeakersAndTranscript() {
 function renderTranscriptOnly() {
     if (!state.combined) return;
     const q = ($("search-box").value || "").trim().toLowerCase();
+    const hideAds = $("hide-ads")?.checked ?? false;
     const out = $("transcript-list");
     const html = [];
     for (const t of state.combined.turns) {
+        if (hideAds && t.is_ad) continue;
         const name = state.speakerMap.get(t.speaker)?.name || `Speaker ${t.speaker}`;
         if (q && !t.text.toLowerCase().includes(q) && !name.toLowerCase().includes(q)) continue;
         const color = COLORS[t.speaker % COLORS.length];
+        let adBadges = "";
+        if (t.is_ad && t.ad) {
+            adBadges = `<span class="ad-badge">AD · ${(t.ad.sponsor || "Sponsor").replace(/</g, "&lt;")}</span>`;
+        } else if (t.ad_spans?.length) {
+            adBadges = t.ad_spans
+                .map((s) => `<span class="ad-badge">AD ${fmtTime(s.start)}–${fmtTime(s.end)} · ${(s.sponsor || "Sponsor").replace(/</g, "&lt;")}</span>`)
+                .join(" ");
+        }
         html.push(
-            `<div class="turn" data-start="${t.start}">
+            `<div class="turn${t.is_ad ? " turn-ad" : ""}" data-start="${t.start}" data-end="${t.end}">
                 <div class="turn-head">
                     <span class="ts">${fmtTime(t.start)}</span>
                     <span class="spk" style="color:${color}">${name}</span>
+                    ${adBadges}
                 </div>
                 <div class="turn-text">${t.text.replace(/</g, "&lt;")}</div>
             </div>`,
@@ -402,9 +481,35 @@ async function runPipeline() {
         // 4a. Optional Adaptive BGE-small DP Chapter Segmentation (dedicated 33 MB WASM worker)
         const wantSpeakerId = $("enable-llm").checked;
         const wantChapters = $("enable-chapters")?.checked ?? false;
+        const wantAds = $("enable-ads")?.checked ?? false;
         let dpRes = null;
         state.chapters = [];
+        state.ads = [];
         renderChapters();
+        renderAds();
+
+        // Prepare fast Stage A external ad candidates (<50ms pure JS)
+        let adSents = [];
+        let adSponsors = [];
+        let adPrompts = [];
+        if (wantAds) {
+            setStage("ads", 0.15, "Scanning ad candidates...");
+            adSents = segmentSentences(combined.turns, state.speakerMap);
+            adSponsors = extractShowNotesSponsors(state.context);
+            const adWindows = proposeAdCandidates(adSents, dec.duration, adSponsors, {
+                context: state.context,
+                pcm16k: dec.pcm,
+            });
+            adPrompts = buildAdVerifyPrompts(adSents, adWindows, state.context, adSponsors);
+            log(`Ad Stage A: ${adWindows.length} candidate window(s), ${adSponsors.length} show-notes sponsor(s)`);
+            if (!adWindows.length) {
+                setStage("ads", 1, "0 external ads");
+            } else {
+                setStage("ads", 0.25, `${adWindows.length} candidate(s) (waiting for LLM)...`);
+            }
+        } else {
+            setStage("ads", 1, "Skipped");
+        }
 
         if (wantChapters) {
             setStage("chapters", 0.05, "Loading BGE-small embedder...");
@@ -431,8 +536,8 @@ async function runPipeline() {
             setStage("chapters", 1, "Skipped");
         }
 
-        // 4b. Single-load WebGPU LLM Worker for Speaker ID + per-chapter titling
-        if (wantSpeakerId || wantChapters) {
+        // 4b. Single-load WebGPU LLM Worker for Speaker ID + per-chapter titling + external ad verification
+        if (wantSpeakerId || wantChapters || (wantAds && adPrompts.length)) {
             const modelId = $("llm-model").value;
             const chapterPrompts = wantChapters && dpRes
                 ? buildChapterTitlePrompts(dpRes.chapters, dec.duration, state.context)
@@ -445,12 +550,15 @@ async function runPipeline() {
                 context: state.context || { show: {}, episode: {} },
                 doSpeakerId: wantSpeakerId,
                 chapterPrompts,
+                adPrompts,
                 modelId,
                 onProgress: (msg, frac) => {
                     if (wantSpeakerId) setStage("llm", frac, msg);
                     else if (wantChapters) setStage("chapters", 0.5 + 0.15 * frac, msg);
+                    else if (wantAds) setStage("ads", 0.25 + 0.2 * frac, msg);
                 },
                 onChapterProgress: (msg, frac) => setStage("chapters", frac, msg),
+                onAdProgress: (msg, frac) => setStage("ads", frac, msg),
                 onLog: log,
             });
             state.llmResult = llmRes;
@@ -502,6 +610,24 @@ async function runPipeline() {
                 };
                 renderChapters();
             }
+
+            if (wantAds && adPrompts.length) {
+                state.ads = mergeVerifiedAds(llmRes.rawAds || [], adSents, adSponsors);
+                tagTurnsAndChaptersWithAds(combined.turns, state.chapters, state.ads);
+                const adSec = state.ads.reduce((a, x) => a + x.duration, 0);
+                setStage("ads", 1, `${state.ads.length} external ad(s) (${Math.round(adSec)}s)`);
+                bench.stages.ads = {
+                    candidates: adPrompts.length,
+                    count: state.ads.length,
+                    adSeconds: Math.round(adSec * 10) / 10,
+                    genMs: Math.round(llmRes.adGenMs || 0),
+                    ads: state.ads,
+                };
+                log(`External ads tagged: ${state.ads.length} ad(s) (${adSec.toFixed(0)}s total)`);
+                renderAds();
+                renderChapters();
+                renderTranscriptOnly();
+            }
             bench.memory.afterLlm = memSnapshot();
         } else {
             setStage("llm", 1, "Skipped");
@@ -552,13 +678,16 @@ $("load-sample-btn").addEventListener("click", async () => {
 
 $("run-btn").addEventListener("click", runPipeline);
 $("search-box").addEventListener("input", renderTranscriptOnly);
+$("hide-ads")?.addEventListener("change", renderTranscriptOnly);
 $("export-md-btn").addEventListener("click", exportMarkdown);
 $("export-chapters-btn").addEventListener("click", exportChaptersJson);
+$("export-ads-btn")?.addEventListener("click", exportAdsJson);
 
 // Expose helper for automated browser testing
-window.__runSample = async (slug, { enableLlm = true, enableChapters = true, modelId = "webllm:Qwen3-1.7B-q4f16_1-MLC", diarBackend = "webgpu" } = {}) => {
+window.__runSample = async (slug, { enableLlm = true, enableChapters = true, enableAds = true, modelId = "webllm:Qwen3-1.7B-q4f16_1-MLC", diarBackend = "webgpu" } = {}) => {
     $("enable-llm").checked = enableLlm;
     if ($("enable-chapters")) $("enable-chapters").checked = enableChapters;
+    if ($("enable-ads")) $("enable-ads").checked = enableAds;
     $("llm-model").value = modelId;
     if ($("diar-backend")) $("diar-backend").value = diarBackend;
     await loadSample(slug);

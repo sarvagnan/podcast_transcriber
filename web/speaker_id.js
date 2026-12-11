@@ -8,10 +8,12 @@ export function runLlmTasksInBrowser({
     context,
     doSpeakerId = true,
     chapterPrompts = [],
+    adPrompts = [],
     modelId = "webllm:Qwen3-1.7B-q4f16_1-MLC",
     dtype = "q4f16",
     onProgress,
     onChapterProgress,
+    onAdProgress,
     onLog,
 }) {
     const contextBlock = formatContextBlock(context);
@@ -29,6 +31,7 @@ export function runLlmTasksInBrowser({
             const msg = ev.data;
             if (msg.type === "progress") onProgress?.(msg.msg, msg.frac);
             else if (msg.type === "chapter_progress") onChapterProgress?.(msg.msg, msg.frac);
+            else if (msg.type === "ad_progress") onAdProgress?.(msg.msg, msg.frac);
             else if (msg.type === "log") onLog?.(msg.msg);
             else if (msg.type === "done") {
                 cleanup();
@@ -42,7 +45,7 @@ export function runLlmTasksInBrowser({
             cleanup();
             reject(new Error(err.message || "LLM worker error"));
         };
-        worker.postMessage({ userPrompt, speakerIds, chapterPrompts, modelId, dtype });
+        worker.postMessage({ userPrompt, speakerIds, chapterPrompts, adPrompts, modelId, dtype });
     });
 }
 

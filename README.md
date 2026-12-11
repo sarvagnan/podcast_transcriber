@@ -4,7 +4,7 @@ A local-first podcast transcription, speaker diarization, show-notes correction,
 
 ## Pipeline Overview
 
-Given a podcast audio file and its RSS feed (URL or local XML), `pipeline/run.py` runs six resumable stages into `runs/<episode>/`:
+Given a podcast audio file and its RSS feed (URL or local XML), `pipeline/run.py` runs seven resumable stages into `runs/<episode>/`:
 
 1. **Transcribe (`pipeline/transcribe.py`)** — Word-level transcription with 10 ms timestamps. Defaults on Apple Silicon to a native C/Metal build of **Cohere Transcribe 2.0 (2B)** with load-time `Q8_0` quantization and batched chunk decoding (`--chunk-batch 4` default in `vendor/cohere-asr.c/`), with pluggable backends for `cohere-transformers`, `parakeet-mlx`, `moondream`, and `whisper`.
 2. **Diarize (`pipeline/diarize.py`)** — 8-speaker overlapping-speech diarization at 10 ms resolution using **NVIDIA Nemotron-3-Diarization** via a native C/Metal engine (`diarize_c/diarize_metal`, reading Hugging Face `.safetensors` directly), with CPU/Accelerate and `transformers` fallbacks. Runs in parallel with transcription.
@@ -13,7 +13,8 @@ Given a podcast audio file and its RSS feed (URL or local XML), `pipeline/run.py
    - **Stage 1 (Speaker ID):** maps `Speaker 0, 1, …` to real host/guest names (or music/clip labels).
    - **Stage 2 (Proofreading):** runs concurrent ~2,000-word chunks returning verbatim find/replace JSON edits rather than rewriting text, preserving word timestamps and logging every applied/rejected edit.
 5. **Chapterize (`pipeline/chapterize.py`)** — Generates Podcasting 2.0 chapters (`chapters.json`), FFmpeg metadata (`chapters.ffmeta`), and Markdown (`chapters.md`), snapping each chapter boundary to exact word-level timestamps. Supports both whole-episode LLM chapterization (`--method llm`, default) and a local/offline adaptive-$\lambda$ embedding DP mode (`--method local-dp`: `BAAI/bge-small-en-v1.5` optimal topic segmentation with per-episode variance calibration + monotonic density search, followed by per-chapter small-LLM titling).
-6. **Interactive Viewer (`pipeline/build_viewer.py`)** — Builds a single self-contained HTML viewer (`viewer.html`) comparing raw transcript, diarization timeline, combined turns, inline diff-highlighted corrections, and clickable chapters.
+6. **External Ad Detection (`pipeline/ads.py`)** — Detects external advertisements only (`sponsor_read` host reads and `dai_ad` dynamically inserted commercials / other-podcast cross-promos, excluding house promos, intro billboards, jokes, and editorial talk) via a two-stage sentence-level candidate proposer (RSS show-notes sponsors + orphan diarization speakers + lexical/CTA cues + 16 kHz loudness jumps) followed by strict-JSON LLM verification, and non-destructively tags `combined.json`, `corrected.json`, and `chapters.json` while emitting `ads.json` / `ads.md`.
+7. **Interactive Viewer (`pipeline/build_viewer.py`)** — Builds a single self-contained HTML viewer (`viewer.html`) comparing raw transcript, diarization timeline, combined turns, inline diff-highlighted corrections, clickable chapters, and external ad badges with a **Hide ads** toggle.
 
 ## Requirements
 
@@ -95,6 +96,10 @@ uv run python pipeline/run.py episode.mp3 --rss feed.xml \
   --chapter-method local-dp --chapter-adapter openai --chapter-model LFM3-1.7B
 # Or boundary detection only (zero LLM calls):
 uv run python pipeline/chapterize.py runs/episode/combined.json --method local-dp --no-titles
+
+# External ad detection & non-destructive tagging (separate model or standalone)
+uv run python pipeline/run.py --out-dir runs/episode --rss feed.xml \
+  --ads --ads-adapter openai --ads-model LFM3-1.7B --base-url http://127.0.0.1:8080/v1
 ```
 
 ### Multi-Episode Batch Processing (`pipeline/batch.py`)
@@ -127,7 +132,8 @@ uv run python pipeline/batch.py --manifest jobs.json --out-root runs/batch
 | `combined.json` / `combined.md` | Diarized speaker turns before LLM naming/correction |
 | `corrected.json` / `corrected.md` / `corrected_edits.json` | Named, proofread transcript + full edit audit log |
 | `chapters.json` / `chapters.md` / `chapters.ffmeta` | Podcasting 2.0 chapters, Markdown summary, and FFmpeg chapter file |
-| `viewer.html` | Self-contained 5-stage HTML viewer |
+| `ads.json` / `ads.md` | Detected external ads (also tagged non-destructively onto `combined.json`, `corrected.json`, and `chapters.json`) |
+| `viewer.html` | Self-contained interactive HTML viewer |
 
 ### Standalone Utilities
 
@@ -145,12 +151,12 @@ uv run python pipeline/batch.py --manifest jobs.json --out-root runs/batch
 - **Browser WebGPU prototype (`web/`, tested live on a 1h 08m episode):**
   - **Cohere Nano Q4 + `align.onnx` (WebGPU):** ~43× RT (94s for 1h 08m, 3.58% diff WER vs. native 2B Q8).
   - **Nemotron-3 FP32 (WebGPU `step.onnx`):** ~82× RT (50s for 1h 08m; WASM INT8 fallback runs ~10–14× RT).
-  - **Speaker ID + Chapters (WebLLM `Qwen3-1.7B-q4f16_1-MLC` + `Xenova/bge-small-en-v1.5` `q8` WASM in dedicated Web Workers):** ~19–20 tok/s, ~1.5–2s warm cache load, strict JSON Schema via xgrammar; both Speaker ID and per-chapter titling share a single WebLLM load before terminating cleanly.
+  - **Speaker ID + Chapters + External Ads (WebLLM `Qwen3-1.7B-q4f16_1-MLC` + `Xenova/bge-small-en-v1.5` `q8` WASM in dedicated Web Workers):** ~19–20 tok/s, ~1.5–2s warm cache load, strict JSON Schema via xgrammar; Speaker ID, per-chapter titling, and external ad verification all share a single WebLLM load before terminating cleanly.
   - **End-to-end 1h 08m episode in one tab (through Speaker ID):** ~3m 05s (~22× RT), peak JS heap 554 MB (dropping to 370 MB after worker termination).
 
 ## Client-Side Browser Prototype (`web/`)
 
-`web/` runs **Audio Decode → Cohere Nano Q4 WebGPU (+ 10 ms alignment) → Nemotron-3 Diarization (WebGPU FP32 or WASM INT8) → Combine → Speaker ID & Adaptive BGE-small DP Chapters (dedicated WASM + WebLLM Web Workers)** entirely inside a browser tab with inline speaker/chapter editing, clickable chapter jumps, 5-second audio preview clips, Markdown export, and Podcasting 2.0 `chapters.json` download.
+`web/` runs **Audio Decode → Cohere Nano Q4 WebGPU (+ 10 ms alignment) → Nemotron-3 Diarization (WebGPU FP32 or WASM INT8) → Combine → Speaker ID, Adaptive BGE-small DP Chapters & External Ad Tagging (dedicated WASM + WebLLM Web Workers)** entirely inside a browser tab with inline speaker/chapter editing, clickable chapter/ad jumps, non-destructive `AD` badges with a **Hide ads** toggle, 5-second audio preview clips, Markdown export, `ads.json`, and Podcasting 2.0 `chapters.json` download.
 
 ### Running Locally
 

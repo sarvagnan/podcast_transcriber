@@ -8,10 +8,11 @@ Output layout (inside --out-dir, default: runs/<audio_stem>/):
   combined.json / .md   Diarized transcript (Speaker 0, 1, ...) before LLM correction
   corrected.json / .md  Final named & corrected transcript (+ corrected_edits.json)
   chapters.json / .md   Podcasting 2.0 chapters (+ chapters.ffmeta for ffmpeg)
+  ads.json / .md        Detected external ads (also tagged onto combined/corrected/chapters)
   viewer.html           Self-contained interactive HTML viewer
 
 Stage selection:
-  By default, all stages run (transcribe, diarize, combine, correct, chapters, viewer)
+  By default, all stages run (transcribe, diarize, combine, correct, chapters, ads, viewer)
   and already-completed outputs are skipped unless --force is passed.
 
   - Turn individual stages off:  --no-chapters --no-viewer
@@ -49,7 +50,7 @@ from transcribe import (
 )
 
 PIPELINE_DIR = Path(__file__).resolve().parent
-ALL_STAGES = ("transcribe", "diarize", "combine", "correct", "chapters", "viewer")
+ALL_STAGES = ("transcribe", "diarize", "combine", "correct", "chapters", "ads", "viewer")
 
 
 def _log(msg: str, *, to_stderr: bool) -> None:
@@ -176,6 +177,12 @@ def main():
     parser.add_argument("--chapter-effort", help="Override reasoning effort for chapterization (e.g. low)")
     parser.add_argument("--blind-chapters", action="store_true", help="Chapterize from transcript only (ignore show notes)")
 
+    # External Ad Detection
+    parser.add_argument("--ads-adapter", choices=ADAPTERS, help="Override LLM adapter for external ad verification")
+    parser.add_argument("--ads-model", help="Override LLM model for external ad verification")
+    parser.add_argument("--ads-effort", help="Override reasoning effort for external ad verification")
+    parser.add_argument("--ads-heuristic-only", action="store_true", help="Detect external ad candidates heuristically without LLM verification")
+
     # Extras
     parser.add_argument("--embed-chapters", action="store_true", help="Mux chapters.ffmeta into a copy of the input audio")
     parser.add_argument("--force", action="store_true", help="Re-run selected stages even if outputs already exist")
@@ -210,6 +217,7 @@ def main():
     edits_path = out_dir / "corrected_edits.json"
     ch_path = out_dir / "chapters.json"
     ffmeta_path = out_dir / "chapters.ffmeta"
+    ads_path = out_dir / "ads.json"
     viewer_path = out_dir / "viewer.html"
 
     tr_backend = normalize_transcribe_backend(args.transcribe_backend)
@@ -217,6 +225,9 @@ def main():
     ch_adapter = args.chapter_adapter or args.adapter
     ch_model = args.chapter_model or args.model
     ch_effort = args.chapter_effort or args.effort
+    ads_adapter = args.ads_adapter or ch_adapter
+    ads_model = args.ads_model or ch_model
+    ads_effort = args.ads_effort or ch_effort
 
     ordered = [s for s in ALL_STAGES if s in selected]
 
@@ -226,7 +237,7 @@ def main():
         _log(f"Selected:       {', '.join(ordered)}", to_stderr=to_stderr)
         if "transcribe" in selected or "diarize" in selected:
             _log(f"  audio prep:   {wav_path} ({'exists' if wav_path.exists() else 'will convert'})", to_stderr=to_stderr)
-        if ("correct" in selected or "chapters" in selected) and (args.rss or args.context or ctx_path.exists()):
+        if ("correct" in selected or "chapters" in selected or "ads" in selected) and (args.rss or args.context or ctx_path.exists()):
             _log(f"  rss context:  {ctx_path} ({'exists' if ctx_path.exists() else 'will fetch'})", to_stderr=to_stderr)
         if "transcribe" in selected:
             extra = f"/{args.transcribe_quant}" if tr_backend == "cohere-metal" else (f"/{args.transcribe_device}" if args.transcribe_device else "")
@@ -240,6 +251,9 @@ def main():
         if "chapters" in selected:
             mode = "blind" if args.blind_chapters else "with-context"
             _log(f"  chapters:     {ch_path} + {out_dir / 'chapters.md'} ({args.chapter_method}, {ch_adapter}/{ch_model}, {mode})", to_stderr=to_stderr)
+        if "ads" in selected:
+            ads_mode = "heuristic-only" if args.ads_heuristic_only else f"{ads_adapter}/{ads_model}"
+            _log(f"  ads:          {ads_path} + {out_dir / 'ads.md'} ({ads_mode}, non-destructive tag)", to_stderr=to_stderr)
         if "viewer" in selected:
             _log(f"  viewer:       {viewer_path}", to_stderr=to_stderr)
         if args.embed_chapters:
@@ -262,9 +276,9 @@ def main():
                 to_stderr=to_stderr,
             )
 
-    # Prerequisite 2: RSS / Context (needed when running correct or chapters with RSS)
+    # Prerequisite 2: RSS / Context (needed when running correct, chapters, or ads with RSS)
     has_context = False
-    if "correct" in selected or "chapters" in selected:
+    if "correct" in selected or "chapters" in selected or "ads" in selected:
         if args.context:
             has_context = ctx_path.is_file()
         elif args.rss:
@@ -390,7 +404,41 @@ def main():
             cmd += ["--context", str(ctx_path)]
         _run(cmd, "chapters", to_stderr=to_stderr)
 
-    # Stage 6: Viewer
+    # Stage 6: External Ad Detection & Non-Destructive Tagging
+    if "ads" in selected and _need(ads_path, args.force, "ads", to_stderr=to_stderr):
+        ads_input = corr_path if corr_path.is_file() else comb_path
+        if not ads_input.is_file():
+            raise SystemExit(f"[ads] missing required input {corr_path} or {comb_path}")
+        cmd = [
+            py,
+            str(PIPELINE_DIR / "ads.py"),
+            str(ads_input),
+            str(ads_path),
+            "--adapter",
+            ads_adapter,
+            "--concurrency",
+            str(args.concurrency),
+            "--timeout",
+            str(args.timeout),
+        ]
+        if ads_model:
+            cmd += ["--model", ads_model]
+        if ads_effort:
+            cmd += ["--effort", ads_effort]
+        if args.base_url:
+            cmd += ["--base-url", args.base_url]
+        if has_context:
+            cmd += ["--context", str(ctx_path)]
+        if wav_path.is_file():
+            cmd += ["--audio", str(wav_path)]
+        if args.ads_heuristic_only:
+            cmd.append("--heuristic-only")
+        for tag_p in (comb_path, corr_path, ch_path):
+            if tag_p.is_file():
+                cmd += ["--tag", str(tag_p)]
+        _run(cmd, "ads", to_stderr=to_stderr)
+
+    # Stage 7: Viewer
     if "viewer" in selected:
         missing = [p for p in (tr_path, diar_path, comb_path, corr_path, edits_path) if not p.is_file()]
         if missing:
@@ -414,6 +462,8 @@ def main():
             ]
             if ch_path.is_file():
                 cmd += ["--chapters", str(ch_path)]
+            if ads_path.is_file():
+                cmd += ["--ads", str(ads_path)]
             _run(cmd, "viewer", to_stderr=to_stderr)
 
     # Optional: Embed chapters into audio copy
@@ -447,6 +497,7 @@ def main():
         ("Corrected Markdown", out_dir / "corrected.md"),
         ("Chapters Markdown", out_dir / "chapters.md"),
         ("Chapters FFMETADATA", ffmeta_path),
+        ("External Ads JSON", ads_path),
         ("Interactive Viewer", viewer_path),
     ]:
         if p.is_file():

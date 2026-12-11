@@ -38,6 +38,9 @@
   .btn-mini { padding: 3px 8px; font-size: 12px; }
   #transcript-list { max-height: 460px; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; padding-right: 6px; }
   .turn { border-bottom: 1px solid #f4f4f5; padding-bottom: 8px; }
+  .turn-ad { background: #fffbeb; border-left: 3px solid #d97706; padding: 6px 8px; border-radius: 5px; opacity: 0.9; }
+  .ad-badge { font-family: ui-monospace, monospace; font-size: 10.5px; font-weight: 600; padding: 1px 6px; border-radius: 999px; background: #fef3c7; color: #92400e; border: 1px solid #fcd34d; }
+  .ad-row { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; padding: 6px 0; border-bottom: 1px solid #f4f4f5; }
   .turn-head { display: flex; gap: 8px; align-items: baseline; margin-bottom: 2px; }
   .ts { font-family: ui-monospace, monospace; font-size: 11px; color: var(--muted); }
   .spk { font-weight: 650; font-size: 13px; }
@@ -83,6 +86,10 @@
         <input type="checkbox" id="enable-chapters" checked />
         Chapters (BGE DP)
       </label>
+      <label style="display:flex;align-items:center;gap:6px;">
+        <input type="checkbox" id="enable-ads" checked />
+        External Ads
+      </label>
       <select id="llm-model">
         <option value="webllm:Qwen3-1.7B-q4f16_1-MLC">WebLLM: Qwen3-1.7B-q4f16_1 (sharded WebGPU)</option>
         <option value="onnx-community/LFM3-1.7B-ONNX">ONNX: LFM3-1.7B-ONNX (q4f16 external, WebGPU)</option>
@@ -118,6 +125,19 @@
       <div class="bar"><div id="prog-chapters"></div></div>
       <div class="stage-status" id="status-chapters">Idle</div>
     </div>
+    <div class="stage">
+      <div class="stage-title">6. External Ads (Tag)</div>
+      <div class="bar"><div id="prog-ads"></div></div>
+      <div class="stage-status" id="status-ads">Idle</div>
+    </div>
+  </section>
+
+  <section class="card" id="ads-card" hidden>
+    <div class="row" style="justify-content:space-between;">
+      <strong>Detected External Ads (non-destructive tags — click timestamp to jump)</strong>
+      <button type="button" id="export-ads-btn">Download ads.json</button>
+    </div>
+    <div id="ads-list"></div>
   </section>
 
   <section class="card" id="chapters-card" hidden>
@@ -132,6 +152,10 @@
     <div class="row" style="justify-content:space-between;">
       <strong>Identified Speakers (click ▶ 5s to verify voice, edit inline)</strong>
       <div class="row">
+        <label style="display:flex;align-items:center;gap:5px;font-size:12.5px;">
+          <input type="checkbox" id="hide-ads" />
+          Hide ads
+        </label>
         <input type="text" id="search-box" placeholder="Search transcript..." />
         <button type="button" id="export-md-btn">Download .md</button>
       </div>
