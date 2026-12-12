@@ -1,3 +1,4 @@
+import { loadTransformers, loadWebLLM } from "./runtimes.js";
 import { verifyAdWindows } from "./ad_verification.js";
 // Dedicated Web Worker for Stage 4 Browser Speaker ID.
 // Supports:
@@ -6,9 +7,6 @@ import { verifyAdWindows } from "./ad_verification.js";
 // Calling worker.terminate() from the main thread guarantees full WebGPU + WASM memory release.
 
 import { fittingPrompts, SPEAKER_OUTPUT_TOKENS } from "./speaker_prompts.js";
-
-const TRANSFORMERS_CDN = "https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.3.2";
-const WEBLLM_CDN = "https://esm.run/@mlc-ai/web-llm";
 
 function extractJsonObject(text) {
     let s = (text || "").trim();
@@ -122,8 +120,9 @@ async function runWebLLM(mlcModel, userPrompt, alternatives, speakerIds, chapter
     self.postMessage({ type: "progress", msg: `Loading WebLLM ${mlcModel}...`, frac: 0.05 });
     self.postMessage({ type: "log", msg: `LLM worker (WebLLM): ${mlcModel}` });
 
-    const { CreateMLCEngine } = await import(WEBLLM_CDN);
+    const { CreateMLCEngine, appConfig } = await loadWebLLM(mlcModel);
     const engine = await CreateMLCEngine(mlcModel, {
+        appConfig,
         initProgressCallback: (p) => {
             const frac = typeof p.progress === "number" ? p.progress : 0;
             self.postMessage({
@@ -274,9 +273,7 @@ async function runWebLLM(mlcModel, userPrompt, alternatives, speakerIds, chapter
 async function runTransformersJs(modelId, dtype, userPrompt, speakerIds, chapterPrompts = [], adPrompts = []) {
     const tLoad0 = performance.now();
     self.postMessage({ type: "progress", msg: `Loading ${modelId} (${dtype}) in worker...`, frac: 0.05 });
-    const { AutoTokenizer, AutoModelForCausalLM, env } = await import(TRANSFORMERS_CDN);
-    env.allowLocalModels = false;
-    env.useBrowserCache = true;
+    const { AutoTokenizer, AutoModelForCausalLM } = await loadTransformers();
 
     const webgpu = "gpu" in navigator && (await navigator.gpu.requestAdapter().catch(() => null));
     const device = webgpu ? "webgpu" : "wasm";

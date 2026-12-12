@@ -34,6 +34,31 @@ const assert = require("node:assert/strict");
         });
         await page.goto(base.href);
         assert.equal(await page.evaluate(() => window.crossOriginIsolated), true);
+        // Exercise the speech import and WASM bytes with every external request blocked.
+        const runtime = await page.evaluate(async () => {
+            const { Transcriber } = await import("./asr/asr.js");
+            const ort = await import("./asr/ort.js");
+            const { loadTransformers, loadWebLLM } = await import("./runtimes.js");
+            const { env } = await loadTransformers();
+            const modelId = document.querySelector("#llm-model").value.slice("webllm:".length);
+            const { appConfig } = await loadWebLLM(modelId);
+            const wasm = await fetch(appConfig.model_list[0].model_lib);
+            // ONNX Identity, opset 13, one float input and output.
+            const graph = atob("CAg6OgoQCgF4EgF5IghJZGVudGl0eRIEdGVzdFoPCgF4EgoKCAgBEgQKAggBYg8KAXkSCgoICAESBAoCCAFCAhAN");
+            const session = await ort.InferenceSession.create(Uint8Array.from(graph, c => c.charCodeAt(0)),
+                { executionProviders: ["wasm"] });
+            const { y } = await session.run({ x: new ort.Tensor("float32", [42], [1]) });
+            const output = y.data[0];
+            await session.release();
+            return {
+                transcriber: typeof Transcriber,
+                sharedRuntime: env.backends.onnx.wasm === ort.env.wasm,
+                webLLM: wasm.ok && WebAssembly.validate(await wasm.arrayBuffer()),
+                output,
+            };
+        });
+        assert.deepEqual(runtime, { transcriber: "function", sharedRuntime: true, webLLM: true, output: 42 });
+        console.log("Offline runtime loading and ONNX inference passed at " + base.pathname);
         await page.fill("#rss-url", "https://show.example/rss");
         await page.press("#rss-url", "Enter");
         await page.getByRole("button", { name: /First show/ }).click();

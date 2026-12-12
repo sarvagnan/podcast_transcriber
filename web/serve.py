@@ -7,7 +7,7 @@ Serves:
   /samples/               -> runs/podcasts/
 
 Sets COOP/COEP headers (credentialless) so SharedArrayBuffer + multithreaded WASM work
-alongside CDN/HuggingFace fetches.
+alongside Hugging Face model downloads.
 """
 
 import argparse
@@ -123,6 +123,14 @@ def _fetch(url):
 
 
 class Handler(SimpleHTTPRequestHandler):
+    def send_header(self, keyword, value):
+        # Match the Worker's precompressed runtime response, including on HEAD.
+        if (keyword.lower() == "content-type" and value != self.error_content_type
+                and urlsplit(self.path).path.endswith(".wasm.gz")):
+            super().send_header("Content-Encoding", "gzip")
+            value = "application/wasm"
+        super().send_header(keyword, value)
+
     def end_headers(self):
         self.send_header("Cross-Origin-Opener-Policy", "same-origin")
         self.send_header("Cross-Origin-Embedder-Policy", "credentialless")

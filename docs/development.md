@@ -2,6 +2,12 @@
 
 Start with the [source map](architecture.md#source-map). The browser loads JavaScript modules directly. Run `python3 web/serve.py` from the project root for the [browser player](browser.md). No bundler is required. Use [Wrangler](cloudflare.md) to test the hosted path and download endpoints.
 
+## Browser runtimes
+
+The versioned files in `web/runtime/` ship with the player. To reproduce them, run `python3 scripts/vendor_browser.py`. This downloads the pinned npm archives, notices and Qwen WebAssembly, verifies their SHA-256 digests and connects the Transformers.js web build to the same ONNX Runtime used by speech recognition. No model weights are included.
+
+For an upgrade, update the source versions and digests, the paths in `web/asr/ort.js` and `web/runtimes.js`, and the [notices](third-party.md). Match the WebLLM model library to the selected model in its prebuilt configuration. Remove obsolete version directories and test both server mounts before pushing.
+
 ## Automated checks
 
 Use Python 3.12 or later with [uv](https://docs.astral.sh/uv/) and a current Node.js release (22.18 or later). Run these commands from the repository root.
@@ -16,7 +22,7 @@ The unit tests run without downloading model weights or podcast files. When chan
 
 ## Browser smoke test
 
-Start the Python server or Wrangler first. The optional Playwright test uses a synthetic feed, selects one episode and checks how the player handles an unavailable recording. It also checks cross-origin isolation and the location of both API requests. It avoids publisher traffic and model downloads.
+Start the Python server or Wrangler first. The Playwright test blocks external requests, runs a small ONNX identity graph and validates the WebLLM binary. It then uses a synthetic feed, selects one episode and checks how the player handles an unavailable recording. It also checks cross-origin isolation and the location of both API requests. It avoids publisher traffic and model downloads.
 
 ```sh
 npm install --no-save --no-package-lock playwright

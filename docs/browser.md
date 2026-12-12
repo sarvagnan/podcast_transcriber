@@ -26,7 +26,7 @@ Choose **Open episode** to return to the start screen, then expand **Processing 
 
 ## Data and network access
 
-The tab downloads runtime code and model files from external providers. It reuses cached model files when browser storage permits. The local server checks the Hugging Face cache for the speech and speaker models first. Clearing site data may trigger a fresh download.
+The player serves its own JavaScript and WebAssembly. The tab downloads model weights and configuration from Hugging Face. It reuses cached model files when browser storage permits. The local server checks the Hugging Face cache for the speech and speaker models first. Clearing site data may trigger a fresh download.
 
 The server receives the feed and selected audio URLs to fetch them from the publisher. Feed artwork may load directly from the publisher. A private feed link can contain an access token. Use the local server or open a file from disk for private material. The [hosted setup](cloudflare.md) uses a Cloudflare Worker for public feeds. Browser transcripts are not saved to the server.
 

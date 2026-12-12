@@ -1,7 +1,7 @@
 // Dedicated Web Worker for BGE-small beat embeddings (Xenova/bge-small-en-v1.5, ~33 MB q8 ONNX).
 // Runs in a fresh worker so calling worker.terminate() releases 100% of WASM/ONNX memory.
 
-const TRANSFORMERS_CDN = "https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.3.2";
+import { loadTransformers } from "./runtimes.js";
 
 self.onmessage = async (ev) => {
     const { texts = [], modelId = "Xenova/bge-small-en-v1.5", batchSize = 32 } = ev.data;
@@ -9,9 +9,7 @@ self.onmessage = async (ev) => {
         const tLoad0 = performance.now();
         self.postMessage({ type: "progress", msg: `Loading ${modelId} (q8)...`, frac: 0.05 });
 
-        const { pipeline, env } = await import(TRANSFORMERS_CDN);
-        env.allowLocalModels = false;
-        env.useBrowserCache = true;
+        const { pipeline } = await loadTransformers();
 
         const fileProgress = new Map();
         const progress_callback = (p) => {

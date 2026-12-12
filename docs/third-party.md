@@ -8,6 +8,9 @@ The [project MIT license](../LICENSE) covers the original code in this repositor
 | Browser speech recognition and alignment | Adapted from [rjwittams/earshot](https://github.com/rjwittams/earshot), [Apache 2.0](../web/asr/LICENSE). Includes browser integration and worker coordination changes. |
 | Inter | [Inter Project](https://github.com/rsms/inter), [SIL Open Font License](../web/assets/fonts/inter-LICENSE.txt) |
 | Space Grotesk | [Space Grotesk Project](https://github.com/floriankarsten/space-grotesk), [SIL Open Font License](../web/assets/fonts/space-grotesk-LICENSE.txt) |
+| ONNX Runtime Web 1.31.1 | [MIT](../web/runtime/ort-1.31.1/LICENSE.txt) and [third-party notices](../web/runtime/ort-1.31.1/ThirdPartyNotices.txt) |
+| Transformers.js 4.3.2 | [Apache 2.0](../web/runtime/transformers-4.3.2/LICENSE.txt). The web build imports the bundled ONNX Runtime. |
+| WebLLM 0.2.89 | [Apache 2.0](../web/runtime/web-llm-0.2.89/LICENSE.txt) with the matching [Qwen WebAssembly library](https://github.com/mlc-ai/binary-mlc-llm-libs/tree/main/web-llm-models/v0_2_87/base). |
 
 ## Models and runtimes
 

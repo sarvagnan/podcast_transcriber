@@ -150,3 +150,21 @@ test("feeds above 10 MiB stream up to 64 MiB and abort on overflow without a len
     await assert.rejects(reader.read(), /64 MiB/);
     assert.equal(cancelled, true);
 });
+
+test("the mounted runtime serves precompressed WASM without re-encoding or masking missing files", async () => {
+    const file = "/runtime/ort-1.31.1/ort-wasm-simd-threaded.asyncify.wasm.gz";
+    const bytes = Uint8Array.of(31, 139, 8);
+    const get = path => worker.fetch(new Request(base + path), {
+        ASSETS: { fetch: async request => new URL(request.url).pathname === file
+            ? new Response(bytes, { headers: { ETag: '"wasm"', "Content-Type": "application/gzip" } })
+            : new Response("Missing", { status: 404 }) },
+    });
+    const response = await get(file);
+    assert.equal(response.headers.get("Content-Encoding"), "gzip");
+    assert.equal(response.headers.get("Content-Type"), "application/wasm");
+    assert.equal(response.headers.get("ETag"), '"wasm"');
+    assert.deepEqual(new Uint8Array(await response.arrayBuffer()), bytes);
+    const missing = await get("/runtime/missing.wasm.gz");
+    assert.equal(missing.status, 404);
+    assert.equal(missing.headers.get("Content-Encoding"), null);
+});

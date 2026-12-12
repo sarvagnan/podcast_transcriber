@@ -162,6 +162,15 @@ export default {
         }
         if (!["GET", "HEAD"].includes(request.method)) return error(405, "Read-only asset.");
         site.pathname = path;
-        return env.ASSETS.fetch(new Request(site, request));
+        const asset = await env.ASSETS.fetch(new Request(site, request));
+        // The ONNX runtime exceeds the single-asset limit uncompressed.
+        // Stream its precompressed bytes without a second layer of gzip.
+        if (asset.ok && path.startsWith("/runtime/") && path.endsWith(".wasm.gz")) {
+            const headers = new Headers(asset.headers);
+            headers.set("Content-Type", "application/wasm");
+            headers.set("Content-Encoding", "gzip");
+            return new Response(asset.body, { status: asset.status, headers, encodeBody: "manual" });
+        }
+        return asset;
     },
 };

@@ -4,7 +4,9 @@ The live player is at `https://sarvagnan.com/apps/podcast_transcriber/`. The rep
 
 ## What runs where
 
-The browser handles transcription, speaker separation, naming and chapters. It downloads models directly from their providers. No GPU server, database or model API key is required. The Worker serves [static assets](https://developers.cloudflare.com/workers/static-assets/binding/) from `web/` and fetches public feeds and recordings so the browser can read publishers that restrict cross-origin requests.
+The browser handles transcription, speaker separation, naming and chapters. It downloads models directly from their providers. No GPU server, database or model API key is required. The app includes versioned JavaScript and WebAssembly under `web/runtime/`. The ONNX binary is stored as gzip to fit the asset size limit. The Worker streams the compressed bytes with manual encoding so the browser decompresses them exactly once.
+
+The Worker serves [static assets](https://developers.cloudflare.com/workers/static-assets/binding/) from `web/` and fetches public feeds and recordings so the browser can read publishers that restrict cross-origin requests.
 
 The two [Worker routes](https://developers.cloudflare.com/workers/configuration/routing/routes/) match the exact path without a slash and everything under the slash. The first redirects to the second. Use the trailing slash for bookmarks and links with query parameters. Other paths on the site keep their existing routing. If you change the path, update both routes and `mount` in the Worker.
 
@@ -36,7 +38,7 @@ Expect a 308 to the slash URL, then a 200 with the isolation headers from [web/_
 
 1. Confirm that the account manages the active `sarvagnan.com` zone and has a proxied DNS record for the existing site. Check current Worker routes and redirects for conflicts. Use routes so the main site keeps its current origin.
 2. Check the Worker name and the [rate limiter](https://developers.cloudflare.com/workers/runtime-apis/bindings/rate-limit/) namespace ID. Choose another ID if `18765` is in use by an unrelated limiter in that account. Review [platform limits](https://developers.cloudflare.com/workers/platform/limits/) and expected usage, especially for long audio downloads.
-3. Decide who may use the service. Deploying these routes makes the player public unless the site already restricts access. To limit use, protect both routes with Cloudflare Access or another authentication layer. The origin check and rate limit alone do not authenticate callers. The app shares a browser origin with the rest of the site and loads external JavaScript for inference. Review those dependencies and existing site policies before launch.
+3. Decide who may use the service. Deploying these routes makes the player public unless the site already restricts access. To limit use, protect both routes with Cloudflare Access or another authentication layer. The origin check and rate limit alone do not authenticate callers. The app shares a browser origin with the rest of the site and downloads external model weights for inference. Review those dependencies and existing site policies before launch.
 
 The download endpoints take same-origin JSON POST requests. The Worker checks HTTPS targets and redirects, requests no publisher credentials, limits feeds to 64 MiB and streams audio up to 512 MiB. The two endpoints share a limit of 20 requests per minute per IP at each Cloudflare location. Network clients can supply their own Origin header. For public use, monitor denied requests, bandwidth and CPU consumption. Keep private feeds on the local version. Anyone operating the Worker can see the requested URLs.
 

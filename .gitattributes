@@ -1,0 +1,2 @@
+# Reviewed upstream artifacts with pinned hashes in scripts/vendor_browser.py.
+web/runtime/** linguist-vendored -diff -text
