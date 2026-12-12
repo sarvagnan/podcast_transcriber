@@ -14,7 +14,7 @@ cd podcast_transcriber
 python3 web/serve.py
 ```
 
-1. Open [Podcast Transcriber](http://127.0.0.1:8765/). Paste an RSS URL such as `https://relay.fm/material/feed`, or choose **Use an audio file**.
+1. Open [Podcast Transcriber](http://127.0.0.1:8765/). Paste a podcast RSS feed URL or choose **Use an audio file**.
 2. Select an episode. The first run downloads the models and can use several gigabytes of storage. Keep the tab open while it works.
 3. Search the transcript, jump to a chapter or turn on **Follow** to keep the current passage in view.
 4. Choose **Open episode** to return to **Processing details and exports**. Download the Markdown transcript and chapter JSON before closing the tab.
