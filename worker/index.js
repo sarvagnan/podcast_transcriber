@@ -84,7 +84,14 @@ async function podcast(request, site, audio, env) {
                 await res.body.cancel();
                 return error(422, "The episode link did not return audio.");
             }
-            return new Response(limited(res.body, max), { headers: { ...headers, "Content-Type": type } });
+            const reply = { ...headers, "Content-Type": type };
+            // A declared length was checked above and HTTP enforces it, so hand the body straight
+            // through. Counting chunks in JavaScript could exceed the CPU limit on a long episode.
+            const length = res.headers.get("Content-Length");
+            if (/^\d+$/.test(length ?? "") && !res.headers.has("Content-Encoding")) {
+                return new Response(res.body, { headers: { ...reply, "Content-Length": length } });
+            }
+            return new Response(limited(res.body, max), { headers: reply });
         }
         const xml = await new Response(limited(res.body, max)).arrayBuffer();
         if (!/<rss\b/i.test(new TextDecoder().decode(xml.slice(0, 4096)))) {

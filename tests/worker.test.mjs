@@ -89,6 +89,25 @@ test("audio streams without forwarding publisher cookies or active documents", a
     assert.equal((await request()).status, 413);
 });
 
+test("audio with a declared length passes through untouched and keeps its length", async t => {
+    const bytes = new Uint8Array([73, 68, 51]);
+    const source = extra => new Response(bytes, { headers: { "Content-Type": "audio/mpeg", "Content-Length": "3", ...extra } });
+    const replies = [source(), source({ "Content-Encoding": "gzip" })];
+    const bodies = replies.map(reply => reply.body);
+    upstream(t, () => replies.shift());
+    const send = () => worker.fetch(post("audio", "https://pod.example/audio"), env);
+
+    const direct = await send();
+    assert.equal(direct.body, bodies[0]);
+    assert.equal(direct.headers.get("Content-Length"), "3");
+    assert.deepEqual(new Uint8Array(await direct.arrayBuffer()), bytes);
+
+    // The declared length describes the compressed bytes, so count the decoded ones instead.
+    const decoded = await send();
+    assert.notEqual(decoded.body, bodies[1]);
+    assert.equal(decoded.headers.has("Content-Length"), false);
+});
+
 test("the feed limit also applies without a Content-Length header", async t => {
     upstream(t, () => new Response(new Uint8Array(10 * 1024 * 1024 + 1)));
     assert.equal((await worker.fetch(post("rss", "https://pod.example/rss"), env)).status, 413);
