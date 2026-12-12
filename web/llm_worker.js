@@ -1,3 +1,4 @@
+import { verifyAdWindows } from "./ad_verification.js";
 // Dedicated Web Worker for Stage 4 Browser Speaker ID.
 // Supports:
 //   - "webllm:<model_id>" via @mlc-ai/web-llm (sharded WebGPU weights, e.g. Qwen3-1.7B-q4f16_1-MLC)
@@ -116,81 +117,6 @@ const CHAPTER_TITLE_SCHEMA = JSON.stringify({
     },
 });
 
-const AD_VERIFY_SYSTEM_PROMPT = `You are a strict podcast editor classifying whether a transcript excerpt contains an EXTERNAL ADVERTISEMENT.
-
-First choose ONE "verdict":
-- "external_ad": The excerpt contains ANY dedicated commercial/ad for an EXTERNAL brand, product, service, or a DIFFERENT podcast (not the podcast named in "Podcast:" above):
-  * Host-read sponsor commercial (20-180s pitching an external product, offer, URL, or promo code). NOTE: Using the show's name in a promo code or URL (e.g. "squarespace.com/showname") is STILL an "external_ad", NOT a "house_promo".
-  * Dynamically inserted / pre-recorded commercial or announcer spot.
-  * Podcast cross-promotion for a DIFFERENT podcast ("listen to <Other Podcast> wherever you get your podcasts") — ALWAYS "external_ad" ("dai_ad"), NOT "house_promo".
-  * Standalone sponsor legal disclaimer block (e.g. gambling helpline terms).
-  * IMPORTANT: If the excerpt has BOTH an opening greeting/billboard AND a full external commercial, verdict MUST be "external_ad" (return ONLY the full commercial, not the 1-sentence greeting).
-- "house_promo": Self-promotion ONLY for THIS exact podcast named in "Podcast:" above, its paid membership/Patreon/gift memberships, its own podcast network's membership drive, show merch, or feedback forms.
-- "intro_billboard": ONLY when the entire sponsor mention is a 1-sentence opening credit with NO product pitch and NO commercial anywhere else in the excerpt.
-- "editorial_content": Normal conversation, hosts discussing apps/products/sponsors/advertising as a topic, or brief jokes.
-- "non_ad_clip": A news clip, TV/movie clip, parody skit, or theme song.
-
-Then write a 1-sentence "explanation", and fill "ads":
-- If verdict is NOT "external_ad", "ads" MUST be [].
-- If verdict IS "external_ad", list ONE entry per external ad using the exact bracketed line numbers [0], [1], ... from the excerpt (start_id = first line of the ad, end_id = last line of the ad, ad_type = "sponsor_read" or "dai_ad", sponsor = 1-4 word brand/other-podcast name).
-- Return ONLY JSON matching the schema.`;
-
-const AD_VERIFY_SCHEMA = JSON.stringify({
-    type: "object",
-    additionalProperties: false,
-    required: ["verdict", "explanation", "ads"],
-    properties: {
-        verdict: {
-            type: "string",
-            enum: ["external_ad", "house_promo", "intro_billboard", "editorial_content", "non_ad_clip"],
-        },
-        explanation: { type: "string" },
-        ads: {
-            type: "array",
-            items: {
-                type: "object",
-                additionalProperties: false,
-                required: ["start_id", "end_id", "ad_type", "sponsor"],
-                properties: {
-                    start_id: { type: "integer" },
-                    end_id: { type: "integer" },
-                    ad_type: { type: "string", enum: ["sponsor_read", "dai_ad"] },
-                    sponsor: { type: "string" },
-                },
-            },
-        },
-    },
-});
-
-function mapWindowAdItems(parsed, win) {
-    if (parsed?.verdict !== "external_ad" || !Array.isArray(parsed.ads)) return [];
-    const expl = String(parsed.explanation || "").trim();
-    const base = Number(win.startId || 0);
-    const maxLocal = Math.max(0, Number(win.endId || base) - base);
-    const out = [];
-    for (const item of parsed.ads) {
-        if (!item || typeof item !== "object") continue;
-        const ls = Number(item.start_id);
-        const le = Number(item.end_id);
-        if (!Number.isFinite(ls) || !Number.isFinite(le)) continue;
-        let gs, ge;
-        if (base > 0 && ls >= base && ls <= win.endId && le >= base && le <= win.endId) {
-            gs = ls;
-            ge = le;
-        } else {
-            gs = base + Math.max(0, Math.min(maxLocal, Math.round(ls)));
-            ge = base + Math.max(0, Math.min(maxLocal, Math.round(le)));
-        }
-        out.push({
-            ...item,
-            start_id: Math.min(gs, ge),
-            end_id: Math.max(gs, ge),
-            reason: expl,
-        });
-    }
-    return out;
-}
-
 async function runWebLLM(mlcModel, userPrompt, alternatives, speakerIds, chapterPrompts = [], adPrompts = []) {
     const tLoad0 = performance.now();
     self.postMessage({ type: "progress", msg: `Loading WebLLM ${mlcModel}...`, frac: 0.05 });
@@ -306,41 +232,21 @@ async function runWebLLM(mlcModel, userPrompt, alternatives, speakerIds, chapter
             });
         }
 
-        const rawAds = [];
-        let adGenMs = 0;
-        if (Array.isArray(adPrompts) && adPrompts.length) {
-            const tAd0 = performance.now();
-            for (let i = 0; i < adPrompts.length; i++) {
-                const win = adPrompts[i];
-                self.postMessage({
-                    type: "ad_progress",
-                    msg: `Verifying ad candidate ${i + 1}/${adPrompts.length}...`,
-                    frac: 0.25 + 0.75 * (i / adPrompts.length),
-                });
-                const aContent = isQwen3 ? `${win.prompt}\n\n/no_think` : win.prompt;
-                try {
-                    const resp = await engine.chat.completions.create({
-                        messages: [
-                            { role: "system", content: AD_VERIFY_SYSTEM_PROMPT },
-                            { role: "user", content: aContent },
-                        ],
-                        temperature: 0.0,
-                        max_tokens: 256,
-                        response_format: { type: "json_object", schema: AD_VERIFY_SCHEMA },
-                        ...(isQwen3 ? { extra_body: { enable_thinking: false } } : {}),
-                    });
-                    const parsed = extractJsonObject(resp.choices?.[0]?.message?.content || "");
-                    rawAds.push(...mapWindowAdItems(parsed, win));
-                } catch (e) {
-                    self.postMessage({ type: "log", msg: `Ad candidate ${i + 1} error: ${e.message}` });
-                }
-            }
-            adGenMs = performance.now() - tAd0;
-            self.postMessage({
-                type: "log",
-                msg: `WebLLM checked ${adPrompts.length} ad candidate(s) in ${(adGenMs / 1000).toFixed(1)}s (${rawAds.length} raw hits)`,
+        const adResult = await verifyAdWindows(adPrompts, async (prompt, format) => {
+            const resp = await engine.chat.completions.create({
+                messages: [
+                    { role: "system", content: format.system },
+                    { role: "user", content: isQwen3 ? `${prompt}\n\n/no_think` : prompt },
+                ],
+                temperature: 0.0,
+                max_tokens: format.tokens,
+                response_format: { type: "json_object", schema: format.schema },
+                ...(isQwen3 ? { extra_body: { enable_thinking: false } } : {}),
             });
-        }
+            const choice = resp.choices?.[0];
+            if (choice?.finish_reason === "length") throw new Error("Ad reply reached the token limit");
+            return extractJsonObject(choice?.message?.content || "");
+        }, msg => self.postMessage(msg));
 
         return {
             modelId: `webllm:${mlcModel}`,
@@ -358,8 +264,7 @@ async function runWebLLM(mlcModel, userPrompt, alternatives, speakerIds, chapter
             chapterTitles,
             chapterGenMs,
             chapterTokens,
-            rawAds,
-            adGenMs,
+            ...adResult,
         };
     } finally {
         await engine.unload?.().catch?.(() => {});
@@ -498,40 +403,23 @@ async function runTransformersJs(modelId, dtype, userPrompt, speakerIds, chapter
             chapterGenMs = performance.now() - tCh0;
         }
 
-        const rawAds = [];
-        let adGenMs = 0;
-        if (Array.isArray(adPrompts) && adPrompts.length) {
-            const tAd0 = performance.now();
-            for (let i = 0; i < adPrompts.length; i++) {
-                const win = adPrompts[i];
-                self.postMessage({
-                    type: "ad_progress",
-                    msg: `Verifying ad candidate ${i + 1}/${adPrompts.length}...`,
-                    frac: 0.25 + 0.75 * (i / adPrompts.length),
-                });
-                const msgs = [
-                    { role: "system", content: AD_VERIFY_SYSTEM_PROMPT },
-                    { role: "user", content: win.prompt },
-                ];
-                let pText;
-                try {
-                    pText = tokenizer.apply_chat_template(msgs, { add_generation_prompt: true, tokenize: false, enable_thinking: false });
-                } catch {
-                    pText = tokenizer.apply_chat_template(msgs, { add_generation_prompt: true, tokenize: false });
-                }
-                const pref = "{\"verdict\":\"";
-                const inp = tokenizer(pText + pref, { return_tensors: "pt" });
-                const inL = inp.input_ids.dims[1];
-                try {
-                    const oIds = await model.generate({ ...inp, max_new_tokens: 220, do_sample: false, repetition_penalty: 1.05 });
-                    const gSlice = oIds.slice(null, [inL, null]);
-                    const dec = pref + (tokenizer.batch_decode(gSlice, { skip_special_tokens: true })[0] || "");
-                    const parsed = extractJsonObject(dec);
-                    rawAds.push(...mapWindowAdItems(parsed, win));
-                } catch {}
+        const adResult = await verifyAdWindows(adPrompts, async (prompt, format) => {
+            const msgs = [
+                { role: "system", content: format.system },
+                { role: "user", content: prompt },
+            ];
+            let pText;
+            try {
+                pText = tokenizer.apply_chat_template(msgs, { add_generation_prompt: true, tokenize: false, enable_thinking: false });
+            } catch {
+                pText = tokenizer.apply_chat_template(msgs, { add_generation_prompt: true, tokenize: false });
             }
-            adGenMs = performance.now() - tAd0;
-        }
+            const pref = '{"verdict":"';
+            const inp = tokenizer(pText + pref, { return_tensors: "pt" });
+            const oIds = await model.generate({ ...inp, max_new_tokens: format.tokens, do_sample: false, repetition_penalty: 1.05 });
+            const gSlice = oIds.slice(null, [inp.input_ids.dims[1], null]);
+            return extractJsonObject(pref + (tokenizer.batch_decode(gSlice, { skip_special_tokens: true })[0] || ""));
+        }, msg => self.postMessage(msg));
 
         return {
             modelId,
@@ -547,8 +435,7 @@ async function runTransformersJs(modelId, dtype, userPrompt, speakerIds, chapter
             chapterTitles,
             chapterGenMs,
             chapterTokens: 0,
-            rawAds,
-            adGenMs,
+            ...adResult,
         };
     } finally {
         await model.dispose?.().catch?.(() => {});

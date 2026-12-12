@@ -353,7 +353,7 @@ export function resolveSpeakers(rows, people, turns, context = {}) {
                     (!before && /^,? (?:why |you were |what do you )/.test(after.slice(first.length))) ||
                     (before.endsWith(", and that is ") && after === first) ||
                     (after === first + "?" && t.text.endsWith(". " + name.split(" ")[0] + "?")) ||
-                    (before.endsWith("love you, ") && after === first))) {
+                    ((before.endsWith("love you, ") || before.endsWith("take it away, ")) && after === first))) {
                 record(other, name, 3, i);
                 continue;
             }
@@ -385,10 +385,14 @@ export function resolveSpeakers(rows, people, turns, context = {}) {
     const claims = new Map(), winners = new Map();
     for (const table of clues.values()) {
         const top = strongest([...table.values()]);
+        // Several first names introduced in one turn tell us who is present,
+        // not which voice spoke. Block model-only guesses (scores 1 and 2),
+        // but let an independent direct handoff (3) identify another voice.
+        const rollCall = top.length > 1 && top[0].score === 4 && top.every(c => c.index === top[0].index);
         for (const claim of top) {
             const k = key(claim.name);
             if (!claims.has(k)) claims.set(k, []);
-            claims.get(k).push({ ...claim, mixed: top.length > 1 });
+            claims.get(k).push({ ...claim, score: rollCall ? 2 : claim.score, mixed: top.length > 1 });
         }
     }
     for (const list of claims.values()) {

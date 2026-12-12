@@ -345,6 +345,7 @@ function exportAdsJson() {
     const payload = {
         method: "hybrid (browser WebGPU)",
         duration: Math.round(state.audioSeconds * 100) / 100,
+        failed_candidates: state.llmResult?.failedAdWindows || [],
         ad_count: (state.ads || []).length,
         ad_seconds: adSec,
         ad_fraction: state.audioSeconds > 0 ? Math.round((adSec / state.audioSeconds) * 10000) / 10000 : 0,
@@ -752,7 +753,9 @@ async function runPipeline(cover = "") {
                         evidence: s.evidence || "",
                     });
                 }
-                setStage("llm", 1, llmRes.speakerError ? "Could not identify names · Kept speaker numbers" : `Labeled ${llmRes.speakers.length} speakers in ${(llmRes.genMs / 1000).toFixed(1)}s (load ${(llmRes.loadMs / 1000).toFixed(1)}s)`);
+                const named = llmRes.speakers.filter(s => ["host", "guest"].includes(s.role)).length;
+                setStage("llm", 1, llmRes.speakerError ? "Could not identify names · Kept speaker numbers" :
+                    `Named ${named} of ${llmRes.speakers.length} voices in ${(llmRes.genMs / 1000).toFixed(1)}s`);
                 bench.stages.speakerId = {
                     modelId: llmRes.modelId,
                     compact: llmRes.compact,
@@ -763,6 +766,7 @@ async function runPipeline(cover = "") {
                     inputTokens: llmRes.inputTokens,
                     outputTokens: llmRes.outputTokens,
                     decodeTokPerSec: llmRes.decodeTokPerSec,
+                    proposals: llmRes.speakerProposals,
                     speakers: llmRes.speakers,
                 };
                 log(`Speaker ID complete: ${llmRes.speakers.map((s) => `S${s.id}=${s.name} (${s.role})`).join(", ")}`);
@@ -799,9 +803,12 @@ async function runPipeline(cover = "") {
                 state.ads = mergeVerifiedAds(llmRes.rawAds || [], adSents, adSponsors);
                 tagTurnsAndChaptersWithAds(combined.turns, state.chapterSource ? [] : state.chapters, state.ads);
                 const adSec = state.ads.reduce((a, x) => a + x.duration, 0);
-                setStage("ads", 1, `${state.ads.length} external ad(s) (${Math.round(adSec)}s)`);
+                const failed = llmRes.failedAdWindows || [];
+                const warning = failed.length ? ` · Incomplete checks for candidates ${failed.join(", ")}` : "";
+                setStage("ads", 1, `${state.ads.length} external ad(s) (${Math.round(adSec)}s)${warning}`);
                 bench.stages.ads = {
                     candidates: adPrompts.length,
+                    failedCandidates: failed,
                     count: state.ads.length,
                     adSeconds: Math.round(adSec * 10) / 10,
                     genMs: Math.round(llmRes.adGenMs || 0),
@@ -819,8 +826,13 @@ async function runPipeline(cover = "") {
 
         const totalMs = performance.now() - tTotal0;
         bench.totalMs = Math.round(totalMs);
-        player.status(result.recovery?.status === "unresolved"
-            ? "Speaker separation was incomplete. Uncertain passages are marked Unknown speaker." : "");
+        const warnings = [];
+        if (result.recovery?.status === "unresolved") {
+            warnings.push("Speaker separation was incomplete. Uncertain passages are marked Unknown speaker.");
+        }
+        const missed = bench.stages.ads?.failedCandidates?.length;
+        if (missed) warnings.push(`Ad detection incomplete. Could not check ${missed} of ${adPrompts.length} passages.`);
+        player.status(warnings.join(" "));
         bench.done = true;
         bench.transcriptPreview = combined.turns.slice(0, 5).map((t) => ({
             start: t.start,

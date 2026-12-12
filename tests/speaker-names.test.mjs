@@ -81,6 +81,7 @@ test("the speaker worker gets feed choices and resolves reversed IDs before rend
     const result = await identifySpeakersInBrowser({ context: material, turns });
     assert.deepEqual(request.candidates, hosts);
     assert.match(request.userPrompt, /Episode author: Andy Ihnatko and Florence Ion/);
+    assert.deepEqual(result.speakerProposals.map(s => s.name), ["Florence Zion", "Andy", "Jo Guest"]);
     assert.deepEqual(result.speakers.map(s => s.name), ["Florence Ion", "Andy Ihnatko", "Jo Guest"]);
     assert.equal(turns[1].text, "Hi, Florence Zion");
 });

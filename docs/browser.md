@@ -19,8 +19,8 @@ Choose **Open episode** to return to the start screen, then expand **Processing 
 ## Generation settings
 
 - **Speaker ID** matches voices to names. A speaker number is local to the episode. One voice can be split across IDs, or two people can share one ID. Unclear matches stay numbered. The transcript can misspell names, especially when the feed has no credits.
-- **Generate missing chapters** controls the fallback. The player prefers ID3v2.3 or ID3v2.4 CHAP frames, then a list of at least two increasing timestamps with titles in the notes. Published titles and start times are preserved.
-- **External Ads** checks for sponsor reads and inserted ads. Hiding a detected ad leaves the recording intact.
+- **Generate missing chapters** controls the fallback. The player prefers ID3v2.3 or ID3v2.4 CHAP frames, then a list of at least two increasing timestamps with titles in the notes. Published titles and start times are preserved. When generating chapters, the player looks for topic changes and splits stretches longer than ten minutes where the transcript provides a suitable boundary.
+- **External Ads** checks for sponsor reads and inserted ads. Hiding a detected ad leaves the recording intact. If a check fails, the player retries that passage once. A warning lists how many passages remain unchecked. Processing details and the ad JSON identify those candidates by number.
 - **Diarize** selects the speaker separation backend. WebAssembly uses a smaller quantized model. Other stages may still require WebGPU. If scores freeze, the player retries once and marks unresolved spans as unknown.
 - The default language model is Qwen3 1.7B via WebLLM. Long prompts use shorter excerpts from each voice. If naming fails, chapter titling can continue with numbered speakers.
 
@@ -34,7 +34,7 @@ The server receives the feed and selected audio URLs to fetch them from the publ
 
 | Problem | What to try |
 | --- | --- |
-| Feed does not load | Use the RSS XML URL instead of a show page. The local proxy supports public HTTP and HTTPS addresses on standard ports. The Worker requires HTTPS. Feeds are limited to 10 MiB. |
+| Feed does not load | Use the RSS XML URL instead of a show page. The local proxy supports public HTTP and HTTPS addresses on standard ports. The Worker requires HTTPS. Feeds are limited to 64 MiB. |
 | Episode download fails | Check that the enclosure is accessible and no larger than 512 MiB. Some publishers block proxy downloads. Download the file separately and open it locally. |
 | Model fails to load | Check the WebGPU status in **Generation settings**, available storage and network access. Try a shorter episode or disable optional stages. |
 | No saved episodes appear | **Saved local episodes** is only available on the Python server with a populated `runs/podcasts/<slug>/` directory. Browser sessions do not populate it. |

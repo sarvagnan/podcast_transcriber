@@ -46,6 +46,7 @@ export function runLlmTasksInBrowser({
             else if (msg.type === "done") {
                 cleanup();
                 if (doSpeakerId && !msg.result.speakerError) {
+                    msg.result.speakerProposals = msg.result.speakers;
                     msg.result.speakers = resolveSpeakers(msg.result.speakers, candidates, turns, context);
                 }
                 resolve(msg.result);

@@ -388,14 +388,23 @@ def adaptive_dp_segment(
     lam0 = lam_scale * var_ep
 
     cs = np.vstack([np.zeros((1, embs.shape[1]), dtype=np.float32), np.cumsum(embs, axis=0)])
-    G = np.full((n + 1, n + 1), -1e9, dtype=np.float32)
-    for a in range(n):
+    G = np.full((n + 1, n + 1), -np.inf, dtype=np.float32)
+    times = np.array([0, *(s["start"] for s in segments[1:]), total_duration])
+    valid = (times >= 30) & (times <= total_duration - 25)
+    limits = np.searchsorted(times, times + min_per_chapter_min * 60, side="right")
+    for a in range(n - min_len + 1):
+        if a and not valid[a]:
+            continue
         b_min = a + min_len
-        if b_min > n:
-            break
-        diff = cs[b_min : n + 1] - cs[a]
-        lens = np.arange(min_len, n + 1 - a, dtype=np.float32)
-        G[a, b_min : n + 1] = np.sum(diff * diff, axis=1) / lens
+        # As in the browser, an overlong span is allowed only when there
+        # is no valid transcript boundary with enough beats on either side.
+        split = b_min
+        while split < n and not valid[split]:
+            split += 1
+        b_max = min(n + 1, max(split + min_len, int(limits[a])))
+        diff = cs[b_min:b_max] - cs[a]
+        lens = np.arange(min_len, b_max - a, dtype=np.float32)
+        G[a, b_min:b_max] = np.sum(diff * diff, axis=1) / lens
 
     bonus = np.zeros(n + 1, dtype=np.float32)
     for i in range(1, n):
@@ -407,7 +416,7 @@ def adaptive_dp_segment(
             bonus[i] += 0.40
 
     def _solve(lam: float) -> list[int]:
-        dp = np.full(n + 1, -1e9, dtype=np.float32)
+        dp = np.full(n + 1, -np.inf, dtype=np.float32)
         parent = np.zeros(n + 1, dtype=np.int32)
         dp[0] = 0.0
         for b in range(min_len, n + 1):
@@ -425,8 +434,7 @@ def adaptive_dp_segment(
         cuts = []
         cur = int(parent[n])
         while cur > 0:
-            if segments[cur]["start"] >= 30.0 and (total_duration - segments[cur]["start"]) >= 25.0:
-                cuts.append(cur)
+            cuts.append(cur)
             cur = int(parent[cur])
         cuts.reverse()
         return cuts
@@ -436,25 +444,30 @@ def adaptive_dp_segment(
     if dur_min < 8.0:
         return cuts, lam0, var_ep
 
-    lo_ch = max(2, int(round(dur_min / min_per_chapter_min)))
-    hi_ch = max(lo_ch + 2, int(round(dur_min / max_per_chapter_min)))
+    lo_ch = max(2, int(dur_min / min_per_chapter_min + 0.5))
+    hi_ch = max(lo_ch + 2, int(dur_min / max_per_chapter_min + 0.5))
     n0 = len(cuts) + 1
-    if lo_ch <= n0 <= hi_ch:
+    if lo_ch < n0 < hi_ch:
         return cuts, lam0, var_ep
 
-    lo, hi = (0.55, lam0) if n0 < lo_ch else (lam0, 2.50)
+    # Keep the solution closest to the target, favoring more cuts on ties.
+    target = (lo_ch + hi_ch + 1) // 2
+    lo, hi = (0.0, lam0) if n0 < target else (lam0, max(2.5, 2 * lam0))
     chosen_lam = lam0
-    for _ in range(10):
+    distance = abs(n0 - target)
+    for _ in range(12):
+        if not distance:
+            break
         mid = 0.5 * (lo + hi)
         mid_cuts = _solve(mid)
         nc = len(mid_cuts) + 1
-        chosen_lam, cuts = mid, mid_cuts
-        if nc < lo_ch:
+        delta = abs(nc - target)
+        if delta < distance or (delta == distance and len(mid_cuts) > len(cuts)):
+            distance, chosen_lam, cuts = delta, mid, mid_cuts
+        if nc < target:
             hi = mid
-        elif nc > hi_ch:
-            lo = mid
         else:
-            break
+            lo = mid
     return cuts, chosen_lam, var_ep
 
 

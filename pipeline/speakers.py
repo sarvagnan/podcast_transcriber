@@ -515,7 +515,7 @@ def _find_introductions(turns, firsts, credits, names, record):
                     or (not before and re.match(re.escape(first) + r",? (?:why |you were |what do you )", after))
                     or (before.endswith(", and that is ") and after == first)
                     or (after == first + "?" and turn["text"].endswith(". " + name.split()[0] + "?"))
-                    or (before.endswith("love you, ") and after == first)
+                    or (before.endswith(("love you, ", "take it away, ")) and after == first)
                 ):
                     record(other, name, 3, i)
                     continue
@@ -545,9 +545,11 @@ def _unique_winners(clues):
             name = top[0]
             claims[key(name)].append((sp, name, best))
         else:
-            # Do not redistribute a name from a mixed speaker ID to a weaker guess.
+            # First names in one merged roll call block model-only claims
+            # (1 and 2) but cannot veto a direct handoff (3) to another ID.
+            roll_call = best == 4 and len({options[name][1] for name in top}) == 1
             for name in top:
-                claims[key(name)].append((None, name, best))
+                claims[key(name)].append((None, name, 2 if roll_call else best))
     for group in claims.values():
         best = max(score for _, _, score in group)
         top = [(sp, name) for sp, name, score in group if score == best]

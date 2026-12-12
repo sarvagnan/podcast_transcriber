@@ -24,7 +24,7 @@ const NON_SPONSOR_DOMAINS = new Set([
 ]);
 
 const STRONG_AD_PATTERNS = [
-    ["brought_to_you", /\b(?:brought to you by|sponsored by|support for (?:the|this) show comes from|is a sponsor of|our sponsor(?:s)? (?:today|for this))\b/i, 2.2],
+    ["brought_to_you", /\b(?:brought to you by|sponsored by|support for [^.!?]{1,50} comes from|is a sponsor of|our sponsor(?:s)? (?:today|for this))\b/i, 2.2],
     ["thanks_sponsor", /\bthanks?(?: again| so much)? to .{1,60} for sponsoring\b/i, 2.5],
     ["promo_code", /\b(?:promo code|use code|discount code|offer code|redeem code|coupon code|enter code)\b/i, 2.4],
     ["percent_off", /\b(?:\d{1,2}\s?(?:%|percent)\s+off|\$\d+\s+off)\b/i, 2.0],
@@ -432,37 +432,37 @@ function matchSponsorText(textLow, name, domain = "") {
         const stem = domain.split(".")[0].toLowerCase();
         if (stem.length >= 4 && !tokens.includes(stem)) tokens.push(stem);
     }
-    return tokens.some((tok) => textLow.includes(tok) || (tok.length >= 5 && textLow.includes(tok.slice(0, -1))));
+    return tokens.some(tok => textLow.includes(tok));
 }
 
 function snapSponsorBounds(sId, eId, sponsor, sentences, sponsors) {
-    const openerRe = /\b(?:brought to you by|sponsored by|support for (?:the|this) show comes from|is a sponsor of|our (?:next |first |second |final )?sponsor)\b/i;
+    const openerRe = /\b(?:brought to you by|sponsored by|support for [^.!?]{1,50} comes from|is a sponsor of|our (?:next |first |second |final )?sponsor)\b/i;
     const closerRe = /\b(?:thanks?(?: again| so much)? to .{1,60} for sponsoring|promo code|use (?:the )?code|discount code|(?:go to|head (?:over )?to|visit)\s+[a-z0-9][a-z0-9-]*\.(?:com|co|io|ai|me|net|org|how)|[a-z0-9][a-z0-9-]*\.(?:com|co|io|ai|me|how)\/[a-z0-9-]+)\b/i;
     const spanLow = sentences.slice(sId, eId + 1).map((s) => s.text.toLowerCase()).join(" ");
-    let canon = sponsor;
-    let domain = "";
-    for (const sp of sponsors) {
-        if (matchSponsorText(sponsor.toLowerCase(), sp.name, sp.domain) || matchSponsorText(spanLow, sp.name, sp.domain)) {
-            canon = sp.name;
-            domain = sp.domain || "";
-            break;
-        }
-    }
-
+    // A model range can fall one or two sentences into the next read.
+    // Prefer the returned brand to a different sponsor mentioned in that range.
+    const credit = sponsors.find(sp => matchSponsorText(sponsor.toLowerCase(), sp.name, sp.domain)) ||
+        sponsors.find(sp => matchSponsorText(spanLow, sp.name, sp.domain));
+    const canon = credit?.name || sponsor;
+    const domain = credit?.domain || "";
     const tStart = sentences[sId].start;
-    for (let i = sId - 1; i >= 0; i--) {
+    for (let i = sId; i >= 0; i--) {
         if (tStart - sentences[i].start > 180.0) break;
         const txt = sentences[i].text;
-        if (openerRe.test(txt)) {
-            const low = txt.toLowerCase();
-            if (matchSponsorText(low, canon, domain)) { sId = i; break; }
-            const known = sponsors.find((sp) => matchSponsorText(low, sp.name, sp.domain));
-            if (known && (canon === "Unknown Sponsor" || sponsor.split(/\s+/).length > 4 || !spanLow.includes(sponsor.toLowerCase()))) {
-                sId = i;
-                canon = known.name;
-                domain = known.domain || "";
-                break;
-            }
+        if (!openerRe.test(txt)) continue;
+        if (matchSponsorText(txt.toLowerCase(), canon, domain)) {
+            sId = i;
+            break;
+        }
+        // Look behind a misaligned start, but never skip another full read.
+        if (i < sId && tStart - sentences[i].start > 10) break;
+    }
+
+    for (let i = sId + 1; i <= eId; i++) {
+        const txt = sentences[i].text;
+        if (openerRe.test(txt) && !matchSponsorText(txt.toLowerCase(), canon, domain)) {
+            eId = i - 1;
+            break;
         }
     }
 
@@ -495,6 +495,15 @@ export function mergeVerifiedAds(rawAds, sentences, sponsors = []) {
         if (sponsor.length > 48) sponsor = sponsor.split("(")[0].split(" - ")[0].trim().slice(0, 48) || "Unknown Sponsor";
         if (adType === "sponsor_read") {
             [sId, eId, sponsor] = snapSponsorBounds(sId, eId, sponsor, sentences, sponsors);
+        }
+        // A product discussion can trigger a model guess. For uncredited
+        // host reads and descriptive guesses in place of a brand, require
+        // evidence of a pitch before hiding editorial content.
+        const listed = sponsors.some(sp => matchSponsorText(sponsor.toLowerCase(), sp.name, sp.domain));
+        if (sponsors.length && !listed && (adType === "sponsor_read" || sponsor.split(/\s+/).length > 4)) {
+            const text = sentences.slice(sId, eId + 1).map(s => s.text).join(" ");
+            if (!STRONG_AD_PATTERNS.some(([, re]) => re.test(text)) &&
+                !MEDIUM_AD_PATTERNS.some(([tag, re]) => tag !== "ad_break" && re.test(text))) continue;
         }
         const t0 = sentences[sId].start;
         const t1 = sentences[eId].end;

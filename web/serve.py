@@ -55,7 +55,7 @@ mimetypes.add_type("application/octet-stream", ".data")
 mimetypes.add_type("application/octet-stream", ".bin")
 
 
-MAX_FEED = 10 * 1024 * 1024
+MAX_FEED = 64 * 1024 * 1024
 MAX_AUDIO = 512 * 1024 * 1024
 
 
@@ -143,57 +143,51 @@ class Handler(SimpleHTTPRequestHandler):
         try:
             with _fetch(url) as (response, final_url):
                 kind = response.headers.get_content_type()
+                limit = MAX_AUDIO if audio else MAX_FEED
+                length = response.length
+                if length is not None and length > limit:
+                    raise PodcastError(413, "Audio exceeds 512 MiB." if audio else "Feed exceeds 64 MiB.")
+                chunk = response.read(65536)
                 if audio:
                     if (response.getheader("Content-Type") and kind.startswith("text/")) or kind in ("application/json", "application/xml", "application/rss+xml"):
                         raise PodcastError(422, "The episode link did not return audio.")
-                    length = response.length
-                    if length is not None and length > MAX_AUDIO:
-                        raise PodcastError(413, "This episode exceeds the 512 MiB download limit.")
-                    chunk = response.read(65536)
                     if not chunk or chunk.lstrip().lower().startswith((b"<!doctype", b"<html", b"<?xml")):
                         raise PodcastError(422, "The episode link did not return audio.")
-                    # Frame streams without a size so an interrupted download isn't mistaken
-                    # for a complete episode by the browser.
-                    if length is None:
-                        self.protocol_version = "HTTP/1.1"
-                    self.send_response(200)
-                    self.send_header("Content-Type", kind if kind.startswith("audio/") else "application/octet-stream")
-                    if length is None:
-                        self.send_header("Transfer-Encoding", "chunked")
-                        self.send_header("Connection", "close")
-                    else:
-                        self.send_header("Content-Length", str(length))
-                    self.send_header("Cache-Control", "no-store")
-                    self.end_headers()
-                    started = True
-                    sent = 0
-                    while chunk:
-                        sent += len(chunk)
-                        if sent > MAX_AUDIO:
-                            self.close_connection = True
-                            return
-                        if length is None:
-                            self.wfile.write(f"{len(chunk):X}\r\n".encode() + chunk + b"\r\n")
-                        else:
-                            self.wfile.write(chunk)
-                        chunk = response.read(65536)
-                    if length is None:
-                        self.wfile.write(b"0\r\n\r\n")
-                    return
-
-                data = response.read(MAX_FEED + 1)
-                if len(data) > MAX_FEED:
-                    raise PodcastError(413, "This feed exceeds the 10 MB limit.")
-                if not re.search(rb"<(?:rss|feed|\?xml)\b", data[:4096], re.I):
-                    raise PodcastError(422, "This link did not return RSS. Paste the podcast’s feed URL.")
+                    if not kind.startswith("audio/"):
+                        kind = "application/octet-stream"
+                else:
+                    if not re.search(rb"<rss\b", chunk[:4096], re.I):
+                        raise PodcastError(422, "This link did not return RSS. Paste the podcast’s feed URL.")
+                    kind = "application/xml; charset=utf-8"
+                # Frame streams without a size so an interrupted download isn't mistaken
+                # for a complete episode by the browser.
+                if length is None:
+                    self.protocol_version = "HTTP/1.1"
                 self.send_response(200)
-                self.send_header("Content-Type", "application/xml; charset=utf-8")
-                self.send_header("Content-Length", str(len(data)))
-                self.send_header("X-Feed-URL", urllib.parse.quote(final_url, safe=""))
+                self.send_header("Content-Type", kind)
+                if not audio:
+                    self.send_header("X-Feed-URL", urllib.parse.quote(final_url, safe=""))
+                if length is None:
+                    self.send_header("Transfer-Encoding", "chunked")
+                    self.send_header("Connection", "close")
+                else:
+                    self.send_header("Content-Length", str(length))
                 self.send_header("Cache-Control", "no-store")
                 self.end_headers()
                 started = True
-                self.wfile.write(data)
+                sent = 0
+                while chunk:
+                    sent += len(chunk)
+                    if sent > limit:
+                        self.close_connection = True
+                        return
+                    if length is None:
+                        self.wfile.write(f"{len(chunk):X}\r\n".encode() + chunk + b"\r\n")
+                    else:
+                        self.wfile.write(chunk)
+                    chunk = response.read(65536)
+                if length is None:
+                    self.wfile.write(b"0\r\n\r\n")
         except PodcastError as exc:
             self._send_json(exc.status, {"error": str(exc)})
         except (OSError, ValueError, http.client.HTTPException):

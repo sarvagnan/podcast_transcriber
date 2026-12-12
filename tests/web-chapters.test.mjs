@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { embeddedMetadata } from "../web/artwork.js";
-import { chaptersFromNotes } from "../web/chapters.js";
+import { adaptiveDpSegment, chaptersFromNotes } from "../web/chapters.js";
 
 function size(number, bits = 8) {
     return Buffer.from([3, 2, 1, 0].map(i => (number >>> (bits * i)) & ((1 << bits) - 1)));
@@ -86,4 +86,39 @@ test("incidental times and isolated or untitled markers leave generation availab
         "3:14 One reference", "0:00\n3:00\n4:15", "0:00 Intro\n1:17 -"]) {
         assert.deepEqual(chaptersFromNotes(notes), []);
     }
+});
+
+function segments(n) {
+    return Array.from({ length: n }, (_, i) =>
+        ({ speaker: "Speaker 0", start: i * 20, end: (i + 1) * 20 }));
+}
+
+test("long homogeneous recordings split at eligible beats within ten minutes", () => {
+    const beats = segments(108);
+    const { cuts } = adaptiveDpSegment(new Float32Array(108).fill(1), 1, beats, 2160);
+    let previous = 0;
+    for (const index of [...cuts, beats.length]) {
+        assert.ok(index - previous >= 3);
+        assert.ok((index - previous) * 20 <= 600);
+        previous = index;
+    }
+});
+
+test("a small change in the starting penalty preserves distinct four-minute topics", () => {
+    const beats = segments(108);
+    const vectors = beats.flatMap((_, i) => {
+        const theta = 0.3 * Math.floor(i / 12);
+        return [Math.cos(theta), Math.sin(theta)];
+    });
+    for (const lamScale of [4.9, 5, 5.1]) {
+        const { cuts } = adaptiveDpSegment(vectors, 2, beats, 2160, { lamScale });
+        assert.deepEqual(cuts, [12, 24, 36, 48, 60, 72, 84, 96]);
+    }
+});
+
+test("long gaps never create a timestamp in silence or an invalid edge cut", () => {
+    const beats = [0, 1, 2, 3, 4, 5, 1790, 1793, 1795, 1798].map(start =>
+        ({ start, end: start + 1, speaker: "Host" }));
+    const { cuts } = adaptiveDpSegment(new Float32Array(10).fill(1), 1, beats, 1800);
+    assert.deepEqual(cuts, []);
 });

@@ -1,6 +1,6 @@
 # Hosting the player on Cloudflare Workers
 
-The intended URL is `https://sarvagnan.com/apps/podcast_transcriber/`. The repository includes a [Worker](../worker/index.js) and [Wrangler configuration](../wrangler.toml). A Git push alone does not run a deployment from this repository.
+The live player is at `https://sarvagnan.com/apps/podcast_transcriber/`. The repository includes a [Worker](../worker/index.js) and [Wrangler configuration](../wrangler.toml). **Pushing to `main` deploys the live Worker automatically.** Test changes locally before publishing.
 
 ## What runs where
 
@@ -38,11 +38,13 @@ Expect a 308 to the slash URL, then a 200 with the isolation headers from [web/_
 2. Check the Worker name and the [rate limiter](https://developers.cloudflare.com/workers/runtime-apis/bindings/rate-limit/) namespace ID. Choose another ID if `18765` is in use by an unrelated limiter in that account. Review [platform limits](https://developers.cloudflare.com/workers/platform/limits/) and expected usage, especially for long audio downloads.
 3. Decide who may use the service. Deploying these routes makes the player public unless the site already restricts access. To limit use, protect both routes with Cloudflare Access or another authentication layer. The origin check and rate limit alone do not authenticate callers. The app shares a browser origin with the rest of the site and loads external JavaScript for inference. Review those dependencies and existing site policies before launch.
 
-The download endpoints take same-origin JSON POST requests. The Worker checks HTTPS targets and redirects, requests no publisher credentials, limits feeds to 10 MiB and streams audio up to 512 MiB. The two endpoints share a limit of 20 requests per minute per IP at each Cloudflare location. Network clients can supply their own Origin header. For public use, monitor denied requests, bandwidth and CPU consumption. Keep private feeds on the local version. Anyone operating the Worker can see the requested URLs.
+The download endpoints take same-origin JSON POST requests. The Worker checks HTTPS targets and redirects, requests no publisher credentials, limits feeds to 64 MiB and streams audio up to 512 MiB. The two endpoints share a limit of 20 requests per minute per IP at each Cloudflare location. Network clients can supply their own Origin header. For public use, monitor denied requests, bandwidth and CPU consumption. Keep private feeds on the local version. Anyone operating the Worker can see the requested URLs.
 
-## Deploy when ready
+The Worker checks the first 4 KiB for RSS and streams the remaining XML. The cap applies to decoded bytes even when the publisher compresses the response or omits a length. A declared oversize response returns HTTP 413. If an unknown-length feed crosses the limit after streaming starts, the browser reports an interrupted download. In Workers, [readAtLeast](https://developers.cloudflare.com/workers/runtime-apis/streams/readablestreambyobreader/) groups small packets to reduce JavaScript work.
 
-Authenticate with the account that owns the zone and verify the account before running the last command. It publishes the Worker and attaches the configured routes. Both workers.dev and preview URLs are disabled.
+## Manual deployment
+
+Use this only if you intend to deploy outside the automatic build. Authenticate with the account that owns the zone and verify the account before running the last command. It publishes the Worker and attaches the configured routes. Both workers.dev and preview URLs are disabled.
 
 ```sh
 npx wrangler@4.173.1 login

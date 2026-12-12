@@ -171,10 +171,18 @@ export function adaptiveDpSegment(
 
     // Pairwise segment gain G[a * (n+1) + b] = ||cs[b] - cs[a]||^2 / (b - a)
     const stride = n + 1;
-    const G = new Float32Array(stride * stride).fill(-1e9);
+    const G = new Float32Array(stride * stride).fill(-Infinity);
+    // Reject overlong spans only when a real interior boundary can divide
+    // them. Sparse transcripts and long silences may leave no such boundary.
+    const times = [0, ...beats.slice(1).map(beat => beat.start), totalDuration];
+    const valid = times.map(t => t >= 30 && totalDuration - t >= 25);
     for (let a = 0; a < n; a++) {
+        if (a && !valid[a]) continue;
+        let split = a + minLen;
+        while (split < n && !valid[split]) split++;
         const aOff = a * dim;
         for (let b = a + minLen; b <= n; b++) {
+            if (split <= b - minLen && times[b] - times[a] > minPerChapterMin * 60) break;
             const bOff = b * dim;
             let sq = 0;
             for (let d = 0; d < dim; d++) {
@@ -201,7 +209,7 @@ export function adaptiveDpSegment(
     const parent = new Int32Array(n + 1);
 
     function solve(lam) {
-        dp.fill(-1e9);
+        dp.fill(-Infinity);
         parent.fill(0);
         dp[0] = 0;
         for (let b = minLen; b <= n; b++) {
@@ -221,9 +229,7 @@ export function adaptiveDpSegment(
         const cuts = [];
         let cur = parent[n];
         while (cur > 0) {
-            if (beats[cur].start >= 30.0 && (totalDuration - beats[cur].start) >= 25.0) {
-                cuts.push(cur);
-            }
+            cuts.push(cur);
             cur = parent[cur];
         }
         cuts.reverse();
@@ -237,20 +243,27 @@ export function adaptiveDpSegment(
     const loCh = Math.max(2, Math.round(durMin / minPerChapterMin));
     const hiCh = Math.max(loCh + 2, Math.round(durMin / maxPerChapterMin));
     const n0 = cuts.length + 1;
-    if (n0 >= loCh && n0 <= hiCh) return { cuts, chosenLam: lam0, varEp };
-
-    let lo = n0 < loCh ? 0.55 : lam0;
-    let hi = n0 < loCh ? lam0 : 2.5;
+    // Preserve natural topic changes near the middle of the density range.
+    // At the edges, the first acceptable bisection can jump from 4 to 10
+    // chapters with a tiny change in variance. Keep the closest solution.
+    const target = Math.round((loCh + hiCh) / 2);
+    if (n0 > loCh && n0 < hiCh) return { cuts, chosenLam: lam0, varEp };
+    let lo = n0 < target ? 0 : lam0;
+    let hi = n0 < target ? lam0 : Math.max(2.5, 2 * lam0);
     let chosenLam = lam0;
-    for (let iter = 0; iter < 10; iter++) {
+    let distance = Math.abs(n0 - target);
+    for (let iter = 0; iter < 12 && distance; iter++) {
         const mid = 0.5 * (lo + hi);
         const midCuts = solve(mid);
         const nc = midCuts.length + 1;
-        chosenLam = mid;
-        cuts = midCuts;
-        if (nc < loCh) hi = mid;
-        else if (nc > hiCh) lo = mid;
-        else break;
+        const delta = Math.abs(nc - target);
+        if (delta < distance || (delta === distance && midCuts.length > cuts.length)) {
+            distance = delta;
+            chosenLam = mid;
+            cuts = midCuts;
+        }
+        if (nc < target) hi = mid;
+        else lo = mid;
     }
     return { cuts, chosenLam, varEp };
 }

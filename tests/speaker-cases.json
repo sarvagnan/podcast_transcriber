@@ -1,5 +1,19 @@
 [
   {
+    "case": "a merged roll call cannot veto independent replies or justify a leftover name",
+    "notes": "Hosts: Alex Cole, Jamie Ross, Pat Green",
+    "turns": [[0, "We're your hosts. I'm Alex. I'm Jamie. And I'm Pat."], [1, "Pat, what do you got?"], [2, "My answer."], [1, "Take it away, Jamie."], [3, "Here goes."], [4, "Welcome."]],
+    "proposals": ["Speaker 0", "Speaker 1", "Speaker 2", "Speaker 3", "Alex Cole"],
+    "expected": ["Speaker 0", "Speaker 1", "Pat Green", "Jamie Ross", "Speaker 4"]
+  },
+  {
+    "case": "contradictory introductions in separate turns still block a weaker handoff",
+    "notes": "Hosts: Alex Cole, Jamie Ross",
+    "turns": [[0, "I'm Alex."], [0, "I'm Jamie."], [1, "Take it away, Alex."], [2, "Hello."]],
+    "proposals": ["Speaker 0", "Speaker 1", "Speaker 2"],
+    "expected": ["Speaker 0", "Speaker 1", "Speaker 2"]
+  },
+  {
     "case": "a network in the feed and transcript cannot return via a model host suggestion",
     "show": {"title": "The Dunker Spot", "author": "Yahoo Sports", "description": "From Yahoo Sports."},
     "notes": "Listen on Yahoo Sports.",

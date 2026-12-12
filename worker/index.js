@@ -1,6 +1,7 @@
 // Only this mount belongs to the player. Keep both routes in wrangler.toml in sync.
 const mount = "/apps/podcast_transcriber";
 const MiB = 1024 * 1024;
+const maxFeed = 64 * MiB;
 const headers = {
     "Cache-Control": "no-store",
     "Cross-Origin-Resource-Policy": "same-origin",
@@ -40,6 +41,50 @@ function limited(stream, max) {
     });
 }
 
+// Inspect only the opening bytes. In Workers readAtLeast coalesces network
+// packets in the runtime, keeping JS callbacks bounded even for long feeds.
+async function feedResponse(body, url) {
+    const byob = typeof globalThis.ReadableStreamBYOBReader?.prototype.readAtLeast === "function";
+    const reader = byob ? body.getReader({ mode: "byob" }) : body.getReader();
+    const read = bytes => byob ? reader.readAtLeast(bytes, new Uint8Array(bytes)) : reader.read();
+    const prefix = new Uint8Array(4096);
+    const initial = [];
+    let size = 0;
+    while (size < prefix.length) {
+        const { value, done } = await read(prefix.length - size);
+        if (done) break;
+        initial.push(value);
+        prefix.set(value.subarray(0, prefix.length - size), size);
+        size += value.byteLength;
+        if (size > maxFeed) {
+            await reader.cancel();
+            return error(413, "Feed exceeds 64 MiB.");
+        }
+    }
+    if (!/<rss\b/i.test(new TextDecoder().decode(prefix))) {
+        await reader.cancel();
+        return error(422, "Paste a podcast RSS feed URL.");
+    }
+    const stream = new ReadableStream({
+        start(controller) {
+            for (const chunk of initial) controller.enqueue(chunk);
+        },
+        async pull(controller) {
+            const { value, done } = await read(Math.min(512 * 1024, maxFeed + 1 - size));
+            if (done) return controller.close();
+            size += value.byteLength;
+            if (size > maxFeed) {
+                controller.error(new RangeError("Feed exceeds 64 MiB."));
+                await reader.cancel();
+            } else controller.enqueue(value);
+        },
+        cancel: reason => reader.cancel(reason),
+    });
+    return new Response(stream, { headers: {
+        ...headers, "Content-Type": "application/xml", "X-Feed-URL": encodeURIComponent(url.href),
+    } });
+}
+
 async function podcast(request, site, audio, env) {
     if (request.method !== "POST") return error(405, "POST required.");
     if (request.headers.get("Origin") !== site.origin ||
@@ -56,8 +101,8 @@ async function podcast(request, site, audio, env) {
     } catch {
         return error(400, "Enter a podcast URL.");
     }
-    const max = (audio ? 512 : 10) * MiB;
-    const signal = AbortSignal.timeout(audio ? 600000 : 30000);
+    const max = audio ? 512 * MiB : maxFeed;
+    const signal = AbortSignal.timeout(audio ? 600000 : 90000);
     for (let hop = 0; hop <= 8; hop++) {
         if (!allowed(target, site.hostname)) return error(400, "Use a public HTTPS podcast URL.");
         // Never forward cookies, credentials or arbitrary request headers.
@@ -76,7 +121,7 @@ async function podcast(request, site, audio, env) {
         }
         if (Number(res.headers.get("Content-Length")) > max) {
             await res.body.cancel();
-            return error(413, audio ? "Audio exceeds 512 MiB." : "Feed exceeds 10 MiB.");
+            return error(413, audio ? "Audio exceeds 512 MiB." : "Feed exceeds 64 MiB.");
         }
         if (audio) {
             const type = res.headers.get("Content-Type")?.split(";")[0].toLowerCase();
@@ -93,13 +138,7 @@ async function podcast(request, site, audio, env) {
             }
             return new Response(limited(res.body, max), { headers: reply });
         }
-        const xml = await new Response(limited(res.body, max)).arrayBuffer();
-        if (!/<rss\b/i.test(new TextDecoder().decode(xml.slice(0, 4096)))) {
-            return error(422, "Paste a podcast RSS feed URL.");
-        }
-        return new Response(xml, { headers: {
-            ...headers, "Content-Type": "application/xml", "X-Feed-URL": encodeURIComponent(target.href),
-        } });
+        return feedResponse(res.body, target);
     }
     return error(502, "Too many redirects from the publisher.");
 }
@@ -117,7 +156,6 @@ export default {
             try {
                 return await podcast(request, site, path === "/api/audio", env);
             } catch (err) {
-                if (err instanceof RangeError) return error(413, "Feed exceeds 10 MiB.");
                 if (err.name === "TimeoutError") return error(504, "The podcast host took too long to respond.");
                 return error(502, "Could not fetch the podcast. Check the link and try again.");
             }

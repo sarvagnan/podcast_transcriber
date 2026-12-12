@@ -108,7 +108,45 @@ test("audio with a declared length passes through untouched and keeps its length
     assert.equal(decoded.headers.has("Content-Length"), false);
 });
 
-test("the feed limit also applies without a Content-Length header", async t => {
-    upstream(t, () => new Response(new Uint8Array(10 * 1024 * 1024 + 1)));
-    assert.equal((await worker.fetch(post("rss", "https://pod.example/rss"), env)).status, 413);
+test("RSS validates split headers and returns the stream before the tail arrives", async t => {
+    const start = "<?xml version=\"1.0\"?><rs";
+    const middle = "s><channel>" + " ".repeat(4096);
+    let source;
+    upstream(t, () => new Response(new ReadableStream({
+        start(controller) {
+            source = controller;
+            controller.enqueue(new TextEncoder().encode(start));
+            controller.enqueue(new TextEncoder().encode(middle));
+        },
+    })));
+    const reply = await worker.fetch(post("rss", "https://pod.example/rss"), env);
+    assert.equal(reply.status, 200);
+    const tail = "</channel></rss>";
+    source.enqueue(new TextEncoder().encode(tail));
+    source.close();
+    assert.equal(await reply.text(), start + middle + tail);
+});
+
+test("RSS rejects HTML and declared sizes over 64 MiB before streaming", async t => {
+    const replies = [new Response("<html>oops</html>"),
+        new Response("<rss/>", { headers: { "Content-Length": String(64 * 1024 ** 2 + 1) } })];
+    upstream(t, () => replies.shift());
+    const send = () => worker.fetch(post("rss", "https://pod.example/rss"), env);
+    assert.equal((await send()).status, 422);
+    assert.equal((await send()).status, 413);
+});
+
+test("feeds above 10 MiB stream up to 64 MiB and abort on overflow without a length", async t => {
+    const chunk = new Uint8Array(1024 ** 2);
+    chunk.set(new TextEncoder().encode("<rss>"));
+    let cancelled = false;
+    upstream(t, () => new Response(new ReadableStream({
+        pull(controller) { controller.enqueue(chunk); },
+        cancel() { cancelled = true; },
+    })));
+    const reply = await worker.fetch(post("rss", "https://pod.example/rss"), env);
+    const reader = reply.body.getReader();
+    for (let i = 0; i < 64; i++) assert.equal((await reader.read()).value.length, chunk.length);
+    await assert.rejects(reader.read(), /64 MiB/);
+    assert.equal(cancelled, true);
 });

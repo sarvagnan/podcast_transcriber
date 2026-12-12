@@ -145,9 +145,13 @@ export function setupFeed({ setBusy, transcribe }) {
         status("Loading episodes…");
         setBusy(true);
         try {
-            const response = await request("rss", url.href, AbortSignal.timeout(45000));
+            const response = await request("rss", url.href, AbortSignal.timeout(95000));
             const base = response.headers.get("X-Feed-URL");
-            feed = parsePodcastFeed(await response.text(), base ? decodeURIComponent(base) : url.href);
+            const xml = await response.text().catch(err => {
+                if (err.name === "TimeoutError") throw err;
+                throw new Error("Feed download interrupted or too large. The limit is 64 MiB.");
+            });
+            feed = parsePodcastFeed(xml, base ? decodeURIComponent(base) : url.href);
             if (!feed.episodes.some(ep => ep.audio)) throw new Error("This feed has no episodes with downloadable audio.");
             const art = $("feed-art");
             art.hidden = !feed.art;
