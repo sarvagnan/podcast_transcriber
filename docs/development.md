@@ -1,0 +1,37 @@
+# Development
+
+Start with the [source map](architecture.md#source-map). The browser loads JavaScript modules directly. Run `python3 web/serve.py` from the project root for the [browser player](browser.md). No bundler is required. Use [Wrangler](cloudflare.md) to test the hosted path and download endpoints.
+
+## Automated checks
+
+Use Python 3.12 or later with [uv](https://docs.astral.sh/uv/) and a current Node.js release (22.18 or later). Run these commands from the repository root.
+
+```sh
+uv sync --locked
+uv run python -m unittest discover -s tests
+node --test tests/*.test.mjs
+```
+
+The unit tests run without downloading model weights or podcast files. When changing speaker labels, add examples to `tests/speaker-cases.json` and run both suites. Python and JavaScript have separate implementations. The tests also cover chapter precedence, retries after stalled speaker scores, prompt size and download restrictions. They cannot measure how often a voice is correctly named. Use the [listening and evaluation tools](evaluation.md) for that.
+
+## Browser smoke test
+
+Start the Python server or Wrangler first. The optional Playwright test uses a synthetic feed, selects one episode and checks how the player handles an unavailable recording. It also checks cross-origin isolation and the location of both API requests. It avoids publisher traffic and model downloads.
+
+```sh
+npm install --no-save --no-package-lock playwright
+npx playwright install chromium
+node tests/player-playwright.cjs http://127.0.0.1:8765/
+node tests/player-playwright.cjs http://127.0.0.1:8787/apps/podcast_transcriber/
+```
+
+Run the command for the server you started. If Playwright is installed elsewhere, set `PW` to the path of its package. The two review tests in `tests/*review-playwright.cjs` use existing [review data](evaluation.md) and additional browsers. They are separate from the player test.
+
+For a real run, use a short public episode with known chapter times. Check that speech appears while processing, click a word and a chapter to verify seeking, then open the Markdown and JSON downloads. Check a second episode without published chapters to exercise generation. A GPU-enabled browser and several gigabytes of free space are recommended.
+
+## Keep local data local
+
+- Store audio, feeds, generated transcripts, review labels and benchmark results under `runs/`. Use fictional examples in tests.
+- Keep credentials in your environment. Avoid copying private feed URLs into commands, logs or issues.
+- Model weights, native builds, local environments and Wrangler state are ignored. Review `git status` and `git diff --cached --stat` before committing. Check [third-party notices](third-party.md) when updating vendored code.
+- The loopback server can read local episodes and cached models. Keep it bound to loopback. The Worker serves only the browser files and its own two endpoints.

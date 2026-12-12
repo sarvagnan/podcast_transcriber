@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Speaker review · Podcast Transcriber</title>
+  <link rel="stylesheet" href="/player.css">
+  <link rel="stylesheet" href="/review.css">
+  <script type="module" src="/review.js"></script>
+</head>
+<body>
+  <header><div class="bar">
+    <div class="brand"><svg viewBox="0 0 32 32" aria-hidden="true"><path d="M4 13v6m6-12v18m6-22v26m6-20v14m6-10v6"/></svg>Podcast Transcriber</div>
+    <div class="progress"><span id="count"></span><progress id="completion" max="1" value="0"></progress></div>
+  </div></header>
+  <main>
+    <div class="row heading">
+      <h1>Speaker review</h1>
+      <div class="filters">
+        <select id="filter" aria-label="Clip group"><option value="">All clips</option></select>
+        <select id="episode" aria-label="Episode"><option value="">All episodes</option></select>
+      </div>
+    </div>
+    <p id="status" role="status">Loading clips…</p>
+    <article hidden>
+      <div class="row"><div><h2 id="show"></h2><span id="at"></span></div>
+        <div class="nav"><button id="back" aria-label="Previous clip">←</button><span id="position"></span><button id="next" aria-label="Next clip">→</button></div>
+      </div>
+      <p class="text"><span id="before"></span> <mark id="target"></mark> <span id="after"></span></p>
+      <div class="listen"><audio id="clip" controls preload="auto" aria-label="Context clip"></audio>
+        <button id="focus">Replay phrase</button>
+      </div>
+      <h3>Who said “<span id="word"></span>”?</h3>
+      <p class="hint">Compare the voices, then select the speaker. Choose Unsure if the samples sound too similar.</p>
+      <div id="voices"></div>
+      <div id="special"></div>
+      <label class="field">Speaker name <span>Optional, only if known</span><input id="name" maxlength="100" autocomplete="off" placeholder="Full name"></label>
+      <div class="row bottom"><span id="saved" role="status"></span><button id="save" disabled>Save &amp; next →</button></div>
+    </article>
+    <details>
+      <summary>Review results</summary>
+      <p>Correct assignments out of scored clips. Other voices, overlap and unsure answers are excluded. Random clips are sampled from each episode. Changed clips compare the two smoothing rules. Smoothed clips compare the confidence rule with raw assignments.</p>
+      <div class="results"><table><thead><tr><th>Group</th><th>Baseline</th><th>Confidence</th><th>Raw</th><th>Excluded</th></tr></thead><tbody id="scores"></tbody></table></div>
+    </details>
+    <footer>Keyboard shortcuts · Space to play · 1–8 to select a voice · Enter to save</footer>
+  </main>
+</body>
+</html>

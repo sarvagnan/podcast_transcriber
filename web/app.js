@@ -1,10 +1,13 @@
-import { Transcriber } from "./asr/asr.js";
+import { runSpeechTasks } from "./speech.js";
+import { decodeTo16kMono } from "./audio.js";
+import { setupFeed, dateLabel } from "./feed.js";
+import { createPlayer } from "./player.js";
+import { embeddedMetadata } from "./artwork.js";
 import { SAMPLE_RATE } from "./asr/features.js";
-import { Diarizer } from "./diarize.js";
-import { combineTranscript } from "./combine.js";
+import { combineTranscript, UNKNOWN } from "./combine.js";
 import { fmtTime, parseRssXml } from "./rss.js";
 import { runLlmTasksInBrowser } from "./speaker_id.js";
-import { buildChapterTitlePrompts, segmentChaptersInBrowser } from "./chapters.js";
+import { buildChapterTitlePrompts, chaptersFromNotes, segmentChaptersInBrowser } from "./chapters.js";
 import {
     buildAdVerifyPrompts,
     extractShowNotesSponsors,
@@ -20,6 +23,8 @@ const DEFAULT_HF_ASR_DIR = "https://huggingface.co/rjwittams/cohere-transcribe-2
 const DEFAULT_HF_DIAR_DIR = "https://huggingface.co/NealCaren/Nemotron-3-Diarization-ONNX/resolve/main/";
 
 const $ = (id) => document.getElementById(id);
+const localServer = ["localhost", "127.0.0.1"].includes(location.hostname)
+    && new URL(".", import.meta.url).pathname === "/";
 
 function ensureSlash(url) {
     return url.endsWith("/") ? url : `${url}/`;
@@ -35,49 +40,29 @@ async function urlExists(url) {
 }
 
 async function resolveModelDirs() {
-    const params = new URLSearchParams(location.search);
+    const params = new URLSearchParams(localServer ? location.search : "");
     const cfg = window.MODEL_CONFIG || {};
     const modelsBase = params.get("modelsBase") || cfg.modelsBase || "";
     let asrDir = params.get("asrBase") || cfg.asrBase || (modelsBase ? `${ensureSlash(modelsBase)}cohere-nano/` : "");
     let diarDir = params.get("diarBase") || cfg.diarBase || (modelsBase ? `${ensureSlash(modelsBase)}nemotron-diar/` : "");
 
-    const isLocal = location.hostname === "localhost" || location.hostname === "127.0.0.1";
     if (!asrDir) {
-        asrDir = isLocal && (await urlExists("/models/cohere-nano/manifest.json"))
+        asrDir = localServer && (await urlExists("/models/cohere-nano/manifest.json"))
             ? "/models/cohere-nano/"
             : DEFAULT_HF_ASR_DIR;
     }
     if (!diarDir) {
-        diarDir = isLocal && (await urlExists("/models/nemotron-diar/mel_filters.bin"))
+        diarDir = localServer && (await urlExists("/models/nemotron-diar/mel_filters.bin"))
             ? "/models/nemotron-diar/"
             : DEFAULT_HF_DIAR_DIR;
     }
     return { asrDir: ensureSlash(asrDir), diarDir: ensureSlash(diarDir) };
 }
 
-async function fetchRssFromUrl(rawUrl, episodeQuery = "") {
-    const url = rawUrl.trim();
-    if (!url) throw new Error("Enter an RSS feed URL first.");
-    const proxyUrl = `/api/rss?url=${encodeURIComponent(url)}`;
-    let resp = await fetch(proxyUrl).catch(() => null);
-    if (!resp || resp.status === 404) {
-        // Fallback for static hosts without Cloudflare Pages Functions (works on CORS-enabled feeds)
-        resp = await fetch(url);
-    }
-    if (!resp.ok) {
-        let detail = `HTTP ${resp.status}`;
-        try {
-            const j = await resp.json();
-            if (j?.error) detail = j.error;
-        } catch {}
-        throw new Error(detail);
-    }
-    const xml = await resp.text();
-    const ctx = parseRssXml(xml, episodeQuery);
-    state.context = ctx;
-    $("rss-label").textContent = `${ctx.show.title} — ${ctx.episode.title}`;
-    log(`Fetched RSS: ${ctx.show.title} — ${ctx.episode.title}`);
-    return ctx;
+function setBusy(busy) {
+    for (const area of document.querySelectorAll("#studio > .card")) area.inert = busy;
+    $("run-btn").disabled = busy;
+    $("return-player").disabled = busy;
 }
 
 const state = {
@@ -87,17 +72,110 @@ const state = {
     context: null,
     asrResult: null,
     diarResult: null,
+    diarProgress: 0,
     combined: null,
     speakerMap: new Map(), // id -> { name, role, evidence }
     llmResult: null,
     chapters: [],
+    chapterSource: null,
     ads: [],
     playCtx: null,
     playSrc: null,
 };
 
+let episodeUrl, artworkUrl;
+function episodePath(slug) {
+    const url = new URL(location.href);
+    if (slug) url.searchParams.set("episode", slug);
+    else url.searchParams.delete("episode");
+    history.replaceState(null, "", url);
+}
+
+async function episodeMedia(file) {
+    const { cover, chapters } = await embeddedMetadata(file).catch(() => ({ chapters: [] }));
+    artworkUrl = cover ? URL.createObjectURL(cover) : null;
+    episodeUrl = URL.createObjectURL(file);
+    return { src: episodeUrl, art: artworkUrl, ...(chapters.length ? { chapters } : {}) };
+}
+
+function inputMessage(message) {
+    $("input-message").hidden = !message;
+    $("input-message").textContent = message;
+}
+
+async function openSaved(slug) {
+    setBusy(true);
+    inputMessage("Opening episode…");
+    try {
+        const id = encodeURIComponent(slug);
+        const [meta, audio] = await Promise.all([
+            fetch(`/api/episodes/${id}`), fetch(`/samples/${id}/episode.mp3`),
+        ]);
+        if (!meta.ok || !audio.ok) throw new Error("Saved episode unavailable. Try generating a transcript.");
+        const [data, file] = await Promise.all([meta.json(), audio.blob()]);
+        resetEpisode();
+        state.audioFile = null;
+        state.context = null;
+        $("audio-label").textContent = "Choose audio";
+        $("rss-label").textContent = "none";
+        const media = await episodeMedia(file);
+        const published = media.chapters ?? chaptersFromNotes(data.notes);
+        player.load({ ...data, ...media, chapters: published.length ? published : data.chapters });
+        episodePath(slug);
+        openPlayer();
+    } catch (error) {
+        inputMessage(error.message);
+    } finally {
+        setBusy(false);
+    }
+}
+$("open-saved").onclick = () => openSaved($("sample-select").value);
+
+const player = createPlayer($("player"), () => {
+    player.pause();
+    $("player").hidden = true;
+    $("studio").hidden = false;
+    document.title = "Podcast Transcriber · Open episode";
+    $("return-player").focus();
+});
+
+function openPlayer() {
+    if (state.playSrc) state.playSrc.stop();
+    $("studio").hidden = true;
+    $("player").hidden = false;
+    $("return-player").hidden = false;
+    $("return-player").disabled = false;
+    document.title = $("player").querySelector("h1").textContent + " · Podcast Transcriber";
+    $("player").focus();
+    player.refresh();
+}
+$("return-player").onclick = openPlayer;
+
+function resetEpisode() {
+    player.pause();
+    inputMessage("");
+    episodePath(null);
+    if (artworkUrl) URL.revokeObjectURL(artworkUrl);
+    if (episodeUrl) URL.revokeObjectURL(episodeUrl);
+    episodeUrl = null;
+    if (state.playSrc) state.playSrc.stop();
+    Object.assign(state, { combined: null, audioBuffer16k: null, audioSeconds: 0,
+        asrResult: null, diarResult: null, speakerMap: new Map(), chapters: [], chapterSource: null, ads: [], llmResult: null });
+    for (const id of ["return-player", "results-card", "ads-card", "chapters-card"]) $(id).hidden = true;
+    $("search-box").value = "";
+    $("hide-ads").checked = false;
+    for (const stage of ["decode","asr","diar","llm","chapters","ads"]) setStage(stage, 0, "Idle");
+}
+
+function showTranscript() {
+    player.transcript(state.combined.turns.map(t => ({
+        ...t, speaker_name: state.speakerMap.get(t.speaker)?.name,
+    })), "No speech was detected.");
+}
+
 function log(msg) {
     const ts = new Date().toLocaleTimeString();
+    if (/error|please choose/i.test(msg)) $("diagnostics").open = true;
     const el = $("log-box");
     el.textContent += `[${ts}] ${msg}\n`;
     el.scrollTop = el.scrollHeight;
@@ -107,6 +185,11 @@ function log(msg) {
 function setStage(stage, pct, label) {
     $(`prog-${stage}`).style.width = `${Math.max(0, Math.min(100, pct * 100)).toFixed(1)}%`;
     $(`status-${stage}`).textContent = label;
+    if (stage === "diar") state.diarProgress = pct;
+    if (pct < 1 && episodeUrl && (stage !== "diar" || state.asrResult)) {
+        const prefix = state.asrResult ? "Transcript ready · " : "";
+        player.status(prefix + label);
+    }
 }
 
 function memSnapshot() {
@@ -135,28 +218,9 @@ async function detectEnv() {
         }
     }
     $("env-badge").textContent = info;
-    window.__podcastBench = { env: details, stages: {}, memory: {} };
+    window.__podcastBench ??= { stages: {}, memory: {} };
+    window.__podcastBench.env = details;
     log(info);
-}
-
-async function decodeTo16kMono(arrayBuffer) {
-    const t0 = performance.now();
-    const ctx = new AudioContext();
-    const decoded = await ctx.decodeAudioData(arrayBuffer.slice(0));
-    const targetLen = Math.ceil(decoded.duration * SAMPLE_RATE);
-    const offline = new OfflineAudioContext(1, targetLen, SAMPLE_RATE);
-    const src = offline.createBufferSource();
-    src.buffer = decoded;
-    src.connect(offline.destination);
-    src.start(0);
-    const rendered = await offline.startRendering();
-    await ctx.close();
-    const pcm = rendered.getChannelData(0);
-    return {
-        pcm: new Float32Array(pcm),
-        duration: decoded.duration,
-        ms: performance.now() - t0,
-    };
 }
 
 function playClipAt(startSec, maxDur = 5.0) {
@@ -170,7 +234,7 @@ function playClipAt(startSec, maxDur = 5.0) {
     if (i1 <= i0) return;
     if (!state.playCtx) state.playCtx = new AudioContext({ sampleRate: SAMPLE_RATE });
     const buf = state.playCtx.createBuffer(1, i1 - i0, SAMPLE_RATE);
-    buf.copyToChannel(state.audioBuffer16k.subarray(i0, i1), 0);
+    buf.getChannelData(0).set(state.audioBuffer16k.subarray(i0, i1));
     const src = state.playCtx.createBufferSource();
     src.buffer = buf;
     src.connect(state.playCtx.destination);
@@ -189,6 +253,7 @@ function playSpeakerClip(speakerId) {
 }
 
 function renderChapters() {
+    player.setChapters(state.chapters, $("enable-chapters").checked ? "Generating chapters…" : "Chapter generation is off.");
     const card = $("chapters-card");
     const list = $("chapters-list");
     if (!state.chapters || !state.chapters.length) {
@@ -203,17 +268,19 @@ function renderChapters() {
         row.className = "chapter-row";
         row.innerHTML = `
             <button type="button" class="ch-ts" data-jump="${ch.startTime}">${fmtTime(ch.startTime)}</button>
-            <input type="text" class="ch-title" data-ch="${i}" value="${(ch.title || "").replace(/"/g, "&quot;")}" />
+            <input type="text" class="ch-title" data-ch="${i}" />
             ${ch.is_ad ? `<span class="ad-badge">AD · ${(ch.ad_sponsor || "Sponsor").replace(/</g, "&lt;")}</span>` : ""}
             <button type="button" class="btn-mini" data-ch-play="${ch.startTime}">▶ 5s</button>
             <span class="ch-sum">${(ch.summary || "").replace(/</g, "&lt;")}</span>
         `;
+        row.querySelector(".ch-title").value = ch.title || "";
         list.appendChild(row);
     }
     list.querySelectorAll(".ch-title").forEach((inp) => {
         inp.addEventListener("input", (e) => {
             const idx = Number(e.target.dataset.ch);
             if (state.chapters[idx]) state.chapters[idx].title = e.target.value;
+            player.setChapters(state.chapters);
         });
     });
     list.querySelectorAll("[data-ch-play]").forEach((btn) => {
@@ -294,7 +361,8 @@ function exportChaptersJson() {
     if (!state.chapters?.length) return;
     const payload = {
         version: "1.2.0",
-        method: "local-dp (browser WebGPU/WASM)",
+        method: state.chapterSource === "embedded" ? "embedded (ID3 CHAP)"
+            : state.chapterSource === "show-notes" ? "show notes" : "local-dp (browser WebGPU/WASM)",
         duration: Math.round(state.audioSeconds * 100) / 100,
         chapters: state.chapters.map((c) => ({
             startTime: c.startTime,
@@ -314,11 +382,13 @@ function exportChaptersJson() {
 
 function renderSpeakersAndTranscript() {
     if (!state.combined) return;
+    showTranscript();
     const spIds = [...new Set(state.combined.turns.map((t) => t.speaker))].sort((a, b) => a - b);
     const spContainer = $("speakers-list");
     spContainer.innerHTML = "";
 
     for (const sp of spIds) {
+        if (sp === UNKNOWN) continue;
         const entry = state.speakerMap.get(sp) || { name: `Speaker ${sp}`, role: "unknown", evidence: "" };
         const talkSec = state.diarResult?.talkTime?.[sp] ?? 0;
         const row = document.createElement("div");
@@ -326,12 +396,15 @@ function renderSpeakersAndTranscript() {
         row.innerHTML = `
             <span class="dot" style="background:${COLORS[sp % COLORS.length]}"></span>
             <span class="sp-id">S${sp}</span>
-            <input type="text" class="sp-input" data-sp="${sp}" value="${entry.name.replace(/"/g, "&quot;")}" />
-            <span class="sp-role">${entry.role || "unknown"}</span>
+            <input type="text" class="sp-input" data-sp="${sp}" />
+            <span class="sp-role"></span>
             <span class="sp-time">${talkSec.toFixed(1)}s</span>
             <button type="button" class="btn-mini" data-play="${sp}">▶ 5s</button>
-            <span class="sp-ev">${entry.evidence || ""}</span>
+            <span class="sp-ev"></span>
         `;
+        row.querySelector(".sp-input").value = entry.name;
+        row.querySelector(".sp-role").textContent = entry.role || "unknown";
+        row.querySelector(".sp-ev").textContent = entry.evidence || "";
         spContainer.appendChild(row);
     }
 
@@ -341,6 +414,7 @@ function renderSpeakersAndTranscript() {
             const cur = state.speakerMap.get(sp) || { name: "", role: "unknown", evidence: "" };
             cur.name = e.target.value;
             state.speakerMap.set(sp, cur);
+            showTranscript();
             renderTranscriptOnly();
         });
     });
@@ -362,7 +436,7 @@ function renderTranscriptOnly() {
         if (hideAds && t.is_ad) continue;
         const name = state.speakerMap.get(t.speaker)?.name || `Speaker ${t.speaker}`;
         if (q && !t.text.toLowerCase().includes(q) && !name.toLowerCase().includes(q)) continue;
-        const color = COLORS[t.speaker % COLORS.length];
+        const color = t.speaker === UNKNOWN ? "inherit" : COLORS[t.speaker % COLORS.length];
         let adBadges = "";
         if (t.is_ad && t.ad) {
             adBadges = `<span class="ad-badge">AD · ${(t.ad.sponsor || "Sponsor").replace(/</g, "&lt;")}</span>`;
@@ -375,7 +449,7 @@ function renderTranscriptOnly() {
             `<div class="turn${t.is_ad ? " turn-ad" : ""}" data-start="${t.start}" data-end="${t.end}">
                 <div class="turn-head">
                     <span class="ts">${fmtTime(t.start)}</span>
-                    <span class="spk" style="color:${color}">${name}</span>
+                    <span class="spk" style="color:${color}">${name.replaceAll("&", "&amp;").replaceAll("<", "&lt;")}</span>
                     ${adBadges}
                 </div>
                 <div class="turn-text">${t.text.replace(/</g, "&lt;")}</div>
@@ -414,9 +488,12 @@ async function loadSample(slug) {
         fetch(`/samples/${slug}/feed.xml`),
     ]);
     if (!audioResp.ok) throw new Error(`Failed to fetch sample audio: ${audioResp.status}`);
-    const audioBuf = await audioResp.arrayBuffer();
-    state.audioFile = { name: `${slug}/episode.mp3`, arrayBuffer: async () => audioBuf };
-    $("audio-label").textContent = `${slug}/episode.mp3 (${(audioBuf.byteLength / 1e6).toFixed(1)} MB)`;
+    const audioBuf = await audioResp.blob();
+    resetEpisode();
+    state.context = null;
+    $("rss-label").textContent = "none";
+    state.audioFile = new File([audioBuf], `${slug}/episode.mp3`, { type: "audio/mpeg" });
+    $("audio-label").textContent = `${slug}/episode.mp3 (${(audioBuf.size / 1e6).toFixed(1)} MB)`;
 
     if (rssResp.ok) {
         const xml = await rssResp.text();
@@ -426,42 +503,18 @@ async function loadSample(slug) {
     }
 }
 
-async function runPipeline() {
-    if (!state.audioFile) {
-        log("Please choose an audio file or load a sample first.");
-        return;
-    }
-    $("run-btn").disabled = true;
-    const bench = window.__podcastBench;
-    bench.startedAt = new Date().toISOString();
-    bench.stages = {};
-    bench.memory = { start: memSnapshot() };
-    const tTotal0 = performance.now();
-
+async function transcribeAudio(dec, asrDir, bench, tTotal0) {
+    setStage("asr", 0.05, "Loading transcription model…");
+    const tAsrLoad0 = performance.now();
+    const { Transcriber } = await import("./asr/asr.js");
+    const transcriber = await Transcriber.load({
+        base: "./",
+        dir: asrDir,
+        onProgress: (loaded, total) => {
+            if (total > 0) setStage("asr", 0.05 + 0.15 * (loaded / total), `Loading Nano Q4: ${(loaded / 1e6).toFixed(0)}/${(total / 1e6).toFixed(0)} MB`);
+        },
+    });
     try {
-        // 0. Audio decode
-        setStage("decode", 0.2, "Decoding audio to 16 kHz mono...");
-        const rawBuf = await state.audioFile.arrayBuffer();
-        const dec = await decodeTo16kMono(rawBuf);
-        state.audioBuffer16k = dec.pcm;
-        state.audioSeconds = dec.duration;
-        setStage("decode", 1, `${fmtTime(dec.duration)} decoded in ${(dec.ms / 1000).toFixed(2)}s`);
-        bench.audioSeconds = Math.round(dec.duration * 100) / 100;
-        bench.stages.decode = { ms: Math.round(dec.ms) };
-        log(`Decoded ${fmtTime(dec.duration)} (${dec.pcm.length.toLocaleString()} samples) in ${(dec.ms / 1000).toFixed(2)}s`);
-
-        // 1. Transcription (Cohere Nano Q4 + align.onnx on WebGPU)
-        const { asrDir, diarDir } = await resolveModelDirs();
-        log(`Model sources: ASR=${asrDir} | Diarize=${diarDir}`);
-        setStage("asr", 0.05, "Loading Cohere Nano Q4 (WebGPU)...");
-        const tAsrLoad0 = performance.now();
-        const transcriber = await Transcriber.load({
-            base: "./",
-            dir: asrDir,
-            onProgress: (loaded, total) => {
-                if (total > 0) setStage("asr", 0.05 + 0.15 * (loaded / total), `Loading Nano Q4: ${(loaded / 1e6).toFixed(0)}/${(total / 1e6).toFixed(0)} MB`);
-            },
-        });
         const asrLoadMs = performance.now() - tAsrLoad0;
         log(`ASR loaded: device=${transcriber.device}, decoder=${transcriber.decoderDevice}, encoder=${transcriber.encoderFile}, source=${transcriber.source} (fetch ${(transcriber.loadMs / 1000).toFixed(1)}s, init ${(transcriber.initMs / 1000).toFixed(1)}s)`);
 
@@ -472,9 +525,16 @@ async function runPipeline() {
             mode: "verbatim",
             timestamps: true,
             onSegment: (seg) => {
+                if (seg.words?.length) player.append(seg);
                 doneSec = Math.max(doneSec, seg.end);
                 const frac = Math.min(1, doneSec / Math.max(1, dec.duration));
-                setStage("asr", 0.2 + 0.8 * frac, `Transcribing ${fmtTime(doneSec)} / ${fmtTime(dec.duration)}...`);
+                const elapsed = (performance.now() - tAsrRun0) / 1000;
+                const remaining = Math.ceil(elapsed * (1 - frac) / Math.max(frac, 0.001));
+                const eta = elapsed >= 5 && remaining > 0 ? ` · about ${fmtTime(remaining)} left for speech` : "";
+                const backend = transcriber.device === "wasm" ? " (CPU)" : "";
+                const speakers = state.diarProgress < 1
+                    ? `Separating speakers ${Math.floor(state.diarProgress * 100)}%` : "Speakers separated";
+                setStage("asr", 0.2 + 0.8 * frac, `Transcribing${backend} · ${fmtTime(doneSec)} / ${fmtTime(dec.duration)}${eta} · ${speakers}`);
             },
         });
         const asrRunMs = performance.now() - tAsrRun0;
@@ -483,6 +543,7 @@ async function runPipeline() {
         state.asrResult = { segments, words, device: transcriber.device, decoderDevice: transcriber.decoderDevice };
         setStage("asr", 1, `${words.length.toLocaleString()} words in ${(asrRunMs / 1000).toFixed(1)}s (${asrRtf.toFixed(1)}x RT)`);
         bench.stages.asr = {
+            runStartMs: Math.round(tAsrRun0 - tTotal0),
             device: transcriber.device,
             decoderDevice: transcriber.decoderDevice,
             encoderFile: transcriber.encoderFile,
@@ -493,32 +554,82 @@ async function runPipeline() {
         };
         bench.memory.afterAsr = memSnapshot();
         log(`ASR done: ${words.length} words in ${(asrRunMs / 1000).toFixed(1)}s (${asrRtf.toFixed(1)}x RT). Releasing ASR WebGPU buffers...`);
+        player.status(state.diarProgress < 1 ? "Transcript ready · Finishing speaker separation…" : "Transcript ready · Assigning speakers…");
+        return words;
+    } finally {
         await transcriber.dispose();
+    }
+}
 
-        // 2. Diarization (Nemotron-3 ONNX: WebGPU FP32 or WASM INT8)
+async function runPipeline(cover = "") {
+    if (!state.audioFile) {
+        inputMessage("Choose an audio file or a local episode first.");
+        return;
+    }
+    if ($("run-btn").disabled) return;
+    resetEpisode();
+    setBusy(true);
+    const bench = window.__podcastBench = { env: window.__podcastBench?.env };
+    bench.startedAt = new Date().toISOString();
+    bench.stages = {};
+    bench.memory = { start: memSnapshot() };
+    const tTotal0 = performance.now();
+
+    try {
+        const media = await episodeMedia(state.audioFile);
+        const ep = state.context?.episode;
+        player.load({
+            ...media, title: ep?.title || state.audioFile.name, show: state.context?.show?.title,
+            art: media.art || cover, date: dateLabel(ep?.pub_date), notes: ep?.show_notes,
+        });
+        openPlayer();
+        function usePublishedChapters(chapters, source) {
+            state.chapters = chapters;
+            state.chapterSource = source;
+            renderChapters();
+            const count = chapters.length;
+            const label = source === "embedded" ? "the MP3" : "show notes";
+            setStage("chapters", 1, `${count} chapters from ${label}`);
+            bench.stages.chapters = { source, count, chapters };
+            log(`Using ${count} chapters from ${label}. Skipping chapter generation.`);
+        }
+        if (media.chapters) usePublishedChapters(media.chapters, "embedded");
+        // 0. Audio decode
+        setStage("decode", 0.2, "Decoding audio to 16 kHz mono...");
+        const dec = await decodeTo16kMono(await state.audioFile.arrayBuffer());
+        state.audioBuffer16k = dec.pcm;
+        state.audioSeconds = dec.duration;
+        setStage("decode", 1, `${fmtTime(dec.duration)} decoded in ${(dec.ms / 1000).toFixed(2)}s`);
+        bench.audioSeconds = Math.round(dec.duration * 100) / 100;
+        bench.stages.decode = { ms: Math.round(dec.ms) };
+        log(`Decoded ${fmtTime(dec.duration)} (${dec.pcm.length.toLocaleString()} samples) in ${(dec.ms / 1000).toFixed(2)}s`);
+
+        if (!media.chapters) {
+            const chapters = chaptersFromNotes(ep?.show_notes, dec.duration);
+            if (chapters.length) usePublishedChapters(chapters, "show-notes");
+        }
+
+        // Speech recognition and speaker separation start together.
+        const { asrDir, diarDir } = await resolveModelDirs();
+        log(`Model sources: ASR=${asrDir} | Diarize=${diarDir}`);
         const diarBackend = $("diar-backend")?.value || "webgpu";
-        setStage("diar", 0.05, `Loading Nemotron-3 Diarization (${diarBackend})...`);
-        const tDiarLoad0 = performance.now();
-        const diarizer = await Diarizer.load({
-            dir: diarDir,
-            backend: diarBackend,
-            onProgress: (msg, frac) => setStage("diar", 0.2 * frac, msg),
-        });
-        const diarLoadMs = performance.now() - tDiarLoad0;
-        log(`Diarizer loaded: backend=${diarizer.backend}, file=${diarizer.stepFile}, source=${diarizer.source || "network"} (fetch ${(diarizer.loadMs / 1000).toFixed(1)}s, init ${(diarizer.initMs / 1000).toFixed(1)}s)`);
-
-        const tDiarRun0 = performance.now();
-        const diarRes = await diarizer.diarize(dec.pcm, {
-            onProgress: (msg, frac) => setStage("diar", 0.2 + 0.8 * frac, msg),
-        });
-        const diarRunMs = performance.now() - tDiarRun0;
+        setStage("diar", 0.01, "Loading speaker model…");
+        const result = await runSpeechTasks(
+            dec.pcm, { dir: diarDir, backend: diarBackend },
+            () => transcribeAudio(dec, asrDir, bench, tTotal0),
+            (msg, frac) => setStage("diar", frac, msg),
+            err => log(`Speaker worker unavailable (${err.message}). Retrying after transcription.`),
+        );
+        const { words, diarRes, loadMs: diarLoadMs, runMs: diarRunMs } = result;
         const diarRtf = dec.duration / Math.max(0.01, diarRunMs / 1000);
         state.diarResult = diarRes;
         const spkSummary = Object.entries(diarRes.talkTime).map(([k, v]) => `S${k}=${v}s`).join(", ");
         setStage("diar", 1, `${Object.keys(diarRes.talkTime).length} speakers (${diarRes.segments.length} segs) in ${(diarRunMs / 1000).toFixed(1)}s (${diarRtf.toFixed(1)}x RT)`);
         bench.stages.diarize = {
-            backend: diarizer.backend,
-            stepFile: diarizer.stepFile,
+            runStartMs: Math.round(result.runStart - performance.timeOrigin - tTotal0),
+            backend: result.backend,
+            stepFile: result.stepFile,
+            recovery: result.recovery,
             loadMs: Math.round(diarLoadMs),
             runMs: Math.round(diarRunMs),
             rtf: Math.round(diarRtf * 10) / 10,
@@ -526,8 +637,7 @@ async function runPipeline() {
             talkTime: diarRes.talkTime,
         };
         bench.memory.afterDiarize = memSnapshot();
-        log(`Diarization done: ${spkSummary} in ${(diarRunMs / 1000).toFixed(1)}s (${diarRtf.toFixed(1)}x RT). Releasing diarizer...`);
-        await diarizer.dispose();
+        log(`Diarization done: ${spkSummary} in ${(diarRunMs / 1000).toFixed(1)}s (${diarRtf.toFixed(1)}x RT).`);
 
         // 3. Combine (pure JS)
         const tComb0 = performance.now();
@@ -535,6 +645,9 @@ async function runPipeline() {
         const combMs = performance.now() - tComb0;
         state.combined = combined;
         state.speakerMap = new Map();
+        if (combined.turns.some(t => t.speaker === UNKNOWN)) {
+            state.speakerMap.set(UNKNOWN, { name: "Unknown speaker", role: "unknown", evidence: "" });
+        }
         for (const sp of Object.keys(diarRes.talkTime).map(Number)) {
             state.speakerMap.set(sp, { name: `Speaker ${sp}`, role: "unknown", evidence: "" });
         }
@@ -544,12 +657,10 @@ async function runPipeline() {
 
         // 4a. Optional Adaptive BGE-small DP Chapter Segmentation (dedicated 33 MB WASM worker)
         const wantSpeakerId = $("enable-llm").checked;
-        const wantChapters = $("enable-chapters")?.checked ?? false;
+        const wantChapters = !state.chapterSource && $("enable-chapters").checked;
         const wantAds = $("enable-ads")?.checked ?? false;
         let dpRes = null;
-        state.chapters = [];
-        state.ads = [];
-        renderChapters();
+        if (!state.chapterSource) renderChapters();
         renderAds();
 
         // Prepare fast Stage A external ad candidates (<50ms pure JS)
@@ -575,7 +686,12 @@ async function runPipeline() {
             setStage("ads", 1, "Skipped");
         }
 
-        if (wantChapters) {
+        // The CPU can find chapter boundaries while the GPU loads and identifies speakers.
+        async function prepareChapters() {
+            if (!wantChapters) {
+                if (!state.chapterSource) setStage("chapters", 1, "Skipped");
+                return [];
+            }
             setStage("chapters", 0.05, "Loading BGE-small embedder...");
             dpRes = await segmentChaptersInBrowser({
                 turns: combined.turns,
@@ -591,25 +707,18 @@ async function runPipeline() {
                 `(lam=${dpRes.chosenLam}, var=${dpRes.varEp}, ${dpRes.beatCount} beats, ` +
                 `embed ${(dpRes.embedRunMs / 1000).toFixed(1)}s, DP ${dpRes.dpMs.toFixed(0)}ms)`,
             );
-            if (!wantSpeakerId) {
-                setStage("chapters", 0.55, `${dpRes.chapters.length} boundaries found — titling...`);
-            } else {
-                setStage("chapters", 0.5, `${dpRes.chapters.length} boundaries found (waiting for LLM)...`);
-            }
-        } else {
-            setStage("chapters", 1, "Skipped");
+            setStage("chapters", 0.5, `${dpRes.chapters.length} chapters found · Preparing titles…`);
+            return buildChapterTitlePrompts(dpRes.chapters, dec.duration, state.context);
         }
+        const chapterPrompts = prepareChapters();
 
         // 4b. Single-load WebGPU LLM Worker for Speaker ID + per-chapter titling + external ad verification
         if (wantSpeakerId || wantChapters || (wantAds && adPrompts.length)) {
             const modelId = $("llm-model").value;
-            const chapterPrompts = wantChapters && dpRes
-                ? buildChapterTitlePrompts(dpRes.chapters, dec.duration, state.context)
-                : [];
             if (wantSpeakerId) setStage("llm", 0.05, `Loading ${modelId}...`);
             else setStage("llm", 1, "Skipped");
 
-            const llmRes = await runLlmTasksInBrowser({
+            const generation = runLlmTasksInBrowser({
                 turns: combined.turns,
                 context: state.context || { show: {}, episode: {} },
                 doSpeakerId: wantSpeakerId,
@@ -622,9 +731,17 @@ async function runPipeline() {
                     else if (wantAds) setStage("ads", 0.25 + 0.2 * frac, msg);
                 },
                 onChapterProgress: (msg, frac) => setStage("chapters", frac, msg),
+                onChapterTitle: (i, title) => {
+                    Object.assign(state.chapters[i], title);
+                    player.setChapters(state.chapters);
+                },
                 onAdProgress: (msg, frac) => setStage("ads", frac, msg),
                 onLog: log,
             });
+            // If generation fails early, let segmentation finish so clickable chapters survive.
+            const [outcome] = await Promise.allSettled([generation, chapterPrompts]);
+            if (outcome.status === "rejected") throw outcome.reason;
+            const llmRes = outcome.value;
             state.llmResult = llmRes;
 
             if (wantSpeakerId) {
@@ -635,9 +752,11 @@ async function runPipeline() {
                         evidence: s.evidence || "",
                     });
                 }
-                setStage("llm", 1, `Named ${llmRes.speakers.length} speakers in ${(llmRes.genMs / 1000).toFixed(1)}s (load ${(llmRes.loadMs / 1000).toFixed(1)}s)`);
+                setStage("llm", 1, llmRes.speakerError ? "Could not identify names · Kept speaker numbers" : `Labeled ${llmRes.speakers.length} speakers in ${(llmRes.genMs / 1000).toFixed(1)}s (load ${(llmRes.loadMs / 1000).toFixed(1)}s)`);
                 bench.stages.speakerId = {
                     modelId: llmRes.modelId,
+                    compact: llmRes.compact,
+                    error: llmRes.speakerError,
                     device: llmRes.device,
                     loadMs: Math.round(llmRes.loadMs),
                     genMs: Math.round(llmRes.genMs),
@@ -661,6 +780,7 @@ async function runPipeline() {
                 const chTotalMs = dpRes.embedLoadMs + dpRes.embedRunMs + dpRes.dpMs + (llmRes.chapterGenMs || 0);
                 setStage("chapters", 1, `${state.chapters.length} chapters in ${(chTotalMs / 1000).toFixed(1)}s (lam=${dpRes.chosenLam})`);
                 bench.stages.chapters = {
+                    source: "generated",
                     count: state.chapters.length,
                     chosenLam: dpRes.chosenLam,
                     varEp: dpRes.varEp,
@@ -677,7 +797,7 @@ async function runPipeline() {
 
             if (wantAds && adPrompts.length) {
                 state.ads = mergeVerifiedAds(llmRes.rawAds || [], adSents, adSponsors);
-                tagTurnsAndChaptersWithAds(combined.turns, state.chapters, state.ads);
+                tagTurnsAndChaptersWithAds(combined.turns, state.chapterSource ? [] : state.chapters, state.ads);
                 const adSec = state.ads.reduce((a, x) => a + x.duration, 0);
                 setStage("ads", 1, `${state.ads.length} external ad(s) (${Math.round(adSec)}s)`);
                 bench.stages.ads = {
@@ -699,6 +819,8 @@ async function runPipeline() {
 
         const totalMs = performance.now() - tTotal0;
         bench.totalMs = Math.round(totalMs);
+        player.status(result.recovery?.status === "unresolved"
+            ? "Speaker separation was incomplete. Uncertain passages are marked Unknown speaker." : "");
         bench.done = true;
         bench.transcriptPreview = combined.turns.slice(0, 5).map((t) => ({
             start: t.start,
@@ -707,11 +829,13 @@ async function runPipeline() {
         }));
         log(`ALL DONE in ${(totalMs / 1000).toFixed(1)}s!`);
     } catch (err) {
+        player.status(`Processing stopped. ${err.message || err} Use Open episode to try again.`);
+        if (!state.chapters.length) player.setChapters([], "Chapters unavailable.");
         bench.error = String(err?.stack || err);
         log(`ERROR: ${err?.message || err}`);
         console.error(err);
     } finally {
-        $("run-btn").disabled = false;
+        setBusy(false);
     }
 }
 
@@ -719,6 +843,11 @@ async function runPipeline() {
 $("audio-file").addEventListener("change", (e) => {
     const f = e.target.files?.[0];
     if (!f) return;
+    resetEpisode();
+    if (state.audioFile) {
+        state.context = null;
+        $("rss-label").textContent = "none";
+    }
     state.audioFile = f;
     $("audio-label").textContent = `${f.name} (${(f.size / 1e6).toFixed(1)} MB)`;
 });
@@ -728,32 +857,40 @@ $("rss-file").addEventListener("change", async (e) => {
     if (!f) return;
     const xml = await f.text();
     const epQuery = $("rss-episode")?.value || "";
-    state.context = parseRssXml(xml, epQuery);
+    let context;
+    try { context = parseRssXml(xml, epQuery); }
+    catch (err) { inputMessage(err.message); return; }
+    resetEpisode();
+    state.context = context;
     $("rss-label").textContent = `${state.context.show.title} — ${state.context.episode.title}`;
     log(`Loaded RSS file: ${state.context.show.title} — ${state.context.episode.title}`);
 });
 
-$("fetch-rss-btn")?.addEventListener("click", async () => {
-    const btn = $("fetch-rss-btn");
-    btn.disabled = true;
-    try {
-        await fetchRssFromUrl($("rss-url")?.value || "", $("rss-episode")?.value || "");
-    } catch (e) {
-        log(`RSS fetch error: ${e.message}`);
-    } finally {
-        btn.disabled = false;
-    }
+setupFeed({
+    setBusy,
+    transcribe(file, context, cover) {
+        state.audioFile = file;
+        state.context = context;
+        $("audio-label").textContent = file.name;
+        $("rss-label").textContent = context.show.title + " — " + context.episode.title;
+        return runPipeline(cover);
+    },
 });
 
 $("load-sample-btn").addEventListener("click", async () => {
     try {
+        setBusy(true);
         await loadSample($("sample-select").value);
+        $("new-episode").open = true;
+        $("new-episode").scrollIntoView({ block: "nearest" });
     } catch (e) {
-        log(`Sample load error: ${e.message}`);
+        inputMessage(e.message);
+    } finally {
+        setBusy(false);
     }
 });
 
-$("run-btn").addEventListener("click", runPipeline);
+$("run-btn").addEventListener("click", () => runPipeline());
 $("search-box").addEventListener("input", renderTranscriptOnly);
 $("hide-ads")?.addEventListener("change", renderTranscriptOnly);
 $("export-md-btn").addEventListener("click", exportMarkdown);
@@ -761,7 +898,7 @@ $("export-chapters-btn").addEventListener("click", exportChaptersJson);
 $("export-ads-btn")?.addEventListener("click", exportAdsJson);
 
 // Expose helper for automated browser testing
-window.__runSample = async (slug, { enableLlm = true, enableChapters = true, enableAds = true, modelId = "webllm:Qwen3-1.7B-q4f16_1-MLC", diarBackend = "webgpu" } = {}) => {
+if (localServer) window.__runSample = async (slug, { enableLlm = true, enableChapters = true, enableAds = true, modelId = "webllm:Qwen3-1.7B-q4f16_1-MLC", diarBackend = "webgpu" } = {}) => {
     $("enable-llm").checked = enableLlm;
     if ($("enable-chapters")) $("enable-chapters").checked = enableChapters;
     if ($("enable-ads")) $("enable-ads").checked = enableAds;
@@ -783,12 +920,23 @@ async function loadAvailableSamples() {
         for (const s of samples) {
             const opt = document.createElement("option");
             opt.value = s.slug;
-            opt.textContent = `Sample: ${s.label}`;
+            opt.textContent = s.label;
+            opt.dataset.ready = String(s.ready);
             sel.appendChild(opt);
         }
         $("sample-controls").hidden = false;
+        sel.onchange = () => {
+            $("open-saved").hidden = sel.selectedOptions[0]?.dataset.ready !== "true";
+        };
+        const selected = new URLSearchParams(location.search).get("episode");
+        if (!$("run-btn").disabled && selected && samples.some(s => s.slug === selected && s.ready)) {
+            sel.value = selected;
+            await openSaved(selected);
+        }
+        sel.onchange();
     } catch { /* static hosting without local samples */ }
 }
 
 detectEnv();
-loadAvailableSamples();
+if (localServer) loadAvailableSamples();
+else $("feed-hint").textContent = "Use a public HTTPS feed. This site retrieves the feed and selected audio. Transcription runs in your browser.";

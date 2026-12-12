@@ -1,0 +1,149 @@
+# Command-line guide
+
+Use this workflow for resumable runs, batch processing and files you can keep. Run commands from the repository root. The CLI reads an **audio file**. The optional RSS argument supplies metadata for that recording. To browse a feed and download an episode, use the [browser player](browser.md).
+
+## Requirements
+
+- macOS on Apple Silicon for the native Metal backends. For other platforms, check the Transformers backends.
+- Python 3.12+ and [`uv`](https://docs.astral.sh/uv/)
+- `ffmpeg` and `ffprobe` on `PATH`
+- Xcode Command Line Tools (`cc`, `make`) — native Metal binaries in `diarize_c/` and `vendor/cohere-asr.c/` compile automatically on first run
+- An LLM backend for naming, proofreading, chapter generation and ad verification. Supported adapters include `codex`, `claude`, `opencode`, `pi`, `ollama`, `openai` and `anthropic`.
+
+## Setup
+
+```bash
+uv sync --locked
+```
+
+Model weights (`CohereLabs/cohere-transcribe-2.0` and `nvidia/Nemotron-3-Diarization`) are downloaded automatically from Hugging Face into `~/.cache/huggingface/` on first run.
+
+## Usage
+
+### Start with local speech processing
+
+```bash
+uv run python pipeline/run.py episode.mp3 --transcribe --diarize --combine
+```
+
+Open `runs/episode/combined.md` for the transcript with numbered speakers. This selection downloads model files as needed and makes no language model calls. Use a separate output directory for each recording. Two audio files with the same stem otherwise share the same cache.
+
+### Full pipeline
+
+The default stages invoke the configured language model. By default the runner calls the Codex CLI with `gpt-6.1-terra`. Make sure your account can use that model or select a different adapter and model below. Depending on the adapter, transcript excerpts and show notes can leave your device. Use public feeds for URL examples. Command history and logs can contain command-line arguments.
+
+Replace the sample filenames and feed URL with your own.
+
+```bash
+# Using an RSS feed URL
+uv run python pipeline/run.py episode.mp3 \
+  --rss https://example.com/feed.xml \
+  --episode 42
+
+# Using a local RSS XML file (selects latest episode when --episode is omitted)
+uv run python pipeline/run.py episode.mp3 --rss path/to/feed.xml
+```
+
+### Selecting and resuming stages
+
+Already-completed stage outputs in `--out-dir` (default `runs/<audio_stem>/`) are automatically skipped unless `--force` is passed.
+
+```bash
+# Local GPU stages only (no LLM calls)
+uv run python pipeline/run.py episode.mp3 --transcribe --diarize --combine
+
+# Skip specific stages
+uv run python pipeline/run.py episode.mp3 --rss feed.xml --no-chapters --no-viewer
+
+# Explicit comma-separated stages
+uv run python pipeline/run.py episode.mp3 --stages transcribe,diarize,combine
+
+# Re-run correction + chapters on an existing directory and emit final Markdown
+uv run python pipeline/run.py --out-dir runs/episode --rss feed.xml \
+  --correct --chapters --force --stdout > episode.md
+
+# Or copy the final transcript to a specific file and mux chapters into an MP3 copy
+uv run python pipeline/run.py episode.mp3 --rss feed.xml \
+  --transcript-out episode.md --embed-chapters
+```
+
+### Choosing backends and models
+
+The local server examples assume an OpenAI-compatible endpoint on port 8080 with the specified model loaded. The optional Parakeet and Moondream backends need extra packages. Use `uv run python pipeline/run.py --help` for all options.
+
+```bash
+# Faster / lower-RAM transcription (Cohere Nano Q4 or Cohere 2B Q4)
+uv run python pipeline/run.py episode.mp3 \
+  --transcribe-model CohereLabs/cohere-transcribe-2.0-nano \
+  --transcribe-quant q4
+
+# Alternative ASR backends: cohere-metal | cohere-transformers | parakeet-mlx | moondream | whisper
+uv run python pipeline/run.py episode.mp3 --transcribe-backend parakeet-mlx
+
+# Diarization backends: metal | cpu | transformers
+uv run python pipeline/run.py episode.mp3 --diarize-backend cpu
+
+# LLM adapter & model overrides (defaults: --adapter codex --model gpt-6.1-terra --effort medium)
+uv run python pipeline/run.py episode.mp3 --rss feed.xml \
+  --adapter claude --model sonnet --effort medium
+
+# Separate model for chapterization
+uv run python pipeline/run.py episode.mp3 --rss feed.xml \
+  --chapter-adapter codex --chapter-model gpt-6.2-sol
+
+# Local / offline chapterization (adaptive BGE-small DP + small local LLM titler)
+uv run python pipeline/run.py episode.mp3 --rss feed.xml \
+  --adapter openai --model LFM3-1.7B --base-url http://127.0.0.1:8080/v1 \
+  --chapter-method local-dp
+# Or boundary detection only (zero LLM calls):
+uv run python pipeline/chapterize.py runs/episode/combined.json runs/episode/chapters.json --method local-dp --no-titles
+
+# External ad detection & non-destructive tagging (separate model or standalone)
+uv run python pipeline/run.py --out-dir runs/episode --rss feed.xml \
+  --ads --ads-adapter openai --ads-model LFM3-1.7B --base-url http://127.0.0.1:8080/v1
+```
+
+## Batch processing
+
+The batch runner keeps the Metal recognizer loaded across episodes. By default it uses one worker for the 2B model and two for Nano. While the GPU transcribes, the CPU can prepare audio, fetch metadata and separate speakers. Later stages can process a finished episode while the next one transcribes.
+
+```bash
+# Process multiple audio files
+uv run python pipeline/batch.py ep1.mp3 ep2.mp3 ep3.mp3 --out-root runs/batch
+
+# Scan a directory of audio files (local GPU/CPU stages only)
+uv run python pipeline/batch.py --dir ~/Downloads/podcasts --out-root runs/batch \
+  --transcribe --diarize --combine --summary-out runs/batch/summary.json
+
+# Process a JSON manifest ([{"audio", "slug"?, "out_dir"?, "rss"?, "episode"?, "context"?, "language"?}])
+uv run python pipeline/batch.py --manifest jobs.json --out-root runs/batch
+```
+
+## Output files (`runs/<episode>/`)
+
+| File | Description |
+|---|---|
+| `audio_16k.wav` | 16 kHz mono PCM WAV shared by transcription and diarization |
+| `context.json` | Extracted show metadata and episode show notes from RSS |
+| `transcript.json` | Canonical ASR words with start/end timestamps |
+| `diarization.json` + `diarization_probs.npy` | Speaker segments and 10 ms frame probabilities (8 speakers) |
+| `combined.json` / `combined.md` | Diarized speaker turns before LLM naming/correction |
+| `corrected.json` / `corrected.md` / `corrected_edits.json` | Named, proofread transcript + full edit audit log |
+| `chapters.json` / `chapters.md` / `chapters.ffmeta` | Podcasting 2.0 chapters, Markdown summary, and FFmpeg chapter file |
+| `ads.json` / `ads.md` | Detected external ads (also tagged non-destructively onto `combined.json`, `corrected.json`, and `chapters.json`) |
+| `viewer.html` | Self-contained interactive HTML viewer |
+
+## Utilities
+
+- `pipeline/compare_transcripts.py` — word-level disagreement (WER) comparison between two `transcript.json` outputs (`uv run --with jiwer python pipeline/compare_transcripts.py a.json b.json`).
+- `pipeline/eval_chapters.py` — evaluates generated `chapters.json` against ground-truth JSON or embedded MP3 chapters via `ffprobe`.
+
+## Standalone single-episode player
+
+To package a completed episode with its generated chapters and aligned transcript, run the following from the project root with FFmpeg installed.
+
+```bash
+uv run python pipeline/build_player.py runs/podcasts/example runs/podcast-transcriber --inline-audio
+```
+
+The source directory must contain `episode.mp3`, `base/corrected.json` and `base/chapters.json`. Open the resulting `index.html` with its companion files alongside it. The player needs no model downloads or server. Use a dedicated output folder and review the episode notes before sharing. For short episodes, `--inline-audio` embeds a 40 kbps mono MP3 so seeking works on hosts without byte ranges. Omit it to keep the original audio as a separate file.

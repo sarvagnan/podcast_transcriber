@@ -22,6 +22,7 @@ import json
 import time
 from pathlib import Path
 
+import speakers
 from adapters import ADAPTERS, run_agent
 from rss import format_context_block, parse_rss_context
 
@@ -33,28 +34,6 @@ def fmt_time(seconds: float) -> str:
 
 
 # ---- Strict JSON Schemas (compatible with Claude --json-schema & Codex --output-schema) ----
-
-SPEAKER_SCHEMA = {
-    "type": "object",
-    "additionalProperties": False,
-    "required": ["speakers"],
-    "properties": {
-        "speakers": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "additionalProperties": False,
-                "required": ["id", "name", "role", "evidence"],
-                "properties": {
-                    "id": {"type": "integer"},
-                    "name": {"type": "string"},
-                    "role": {"type": "string", "enum": ["host", "guest", "music", "clip", "unknown"]},
-                    "evidence": {"type": "string"},
-                },
-            },
-        }
-    },
-}
 
 CORRECTION_SCHEMA = {
     "type": "object",
@@ -77,58 +56,6 @@ CORRECTION_SCHEMA = {
         }
     },
 }
-
-
-# ---- Stage 1: Speaker Identification ----
-
-SPEAKER_SYSTEM_PROMPT = """You are identifying speakers in a diarized podcast transcript using the podcast's general information and episode show notes.
-
-Rules:
-- Map every numeric speaker ID present in the transcript to their real full name when clearly supported by the podcast info, show notes, self-introductions, or how other speakers address them.
-- If a speaker is clearly a theme-song vocalist, jingle, or pre-recorded clip rather than a host/guest, label them descriptively (e.g. "Theme Song" or "Clip") with role "music" or "clip".
-- If a speaker cannot be identified with high confidence, keep "Speaker N" with role "unknown".
-- Return ONLY JSON matching the provided schema."""
-
-
-def build_speaker_prompt(context_block: str, turns: list[dict]) -> str:
-    stats = {}
-    for idx, t in enumerate(turns):
-        spk = int(t["speaker"])
-        st = stats.setdefault(spk, {"turns": 0, "seconds": 0.0, "samples": []})
-        st["turns"] += 1
-        st["seconds"] += max(0.0, t["end"] - t["start"])
-        st["samples"].append((idx, t))
-
-    lines = [context_block, "\n## Speaker Summary"]
-    for spk in sorted(stats):
-        st = stats[spk]
-        lines.append(f"- Speaker {spk}: {st['turns']} turns, {st['seconds']:.1f}s talk time")
-
-    lines.append("\n## Opening Turns")
-    for idx, t in enumerate(turns[:20]):
-        lines.append(f"[turn {idx} | {fmt_time(t['start'])}] Speaker {t['speaker']}: {t['text'][:350]}")
-
-    lines.append("\n## Representative Turns Per Speaker (including direct-address clues & late speakers)")
-    for spk in sorted(stats):
-        samps = stats[spk]["samples"]
-        picked = []
-        seen = set()
-
-        def add(pair):
-            if pair[0] not in seen:
-                seen.add(pair[0])
-                picked.append(pair)
-
-        add(samps[0])
-        for pair in sorted(samps, key=lambda p: len(p[1]["text"]), reverse=True)[:3]:
-            add(pair)
-
-        lines.append(f"\n### Samples for Speaker {spk}")
-        for idx, t in sorted(picked, key=lambda p: p[0]):
-            prev = f" (after Speaker {turns[idx-1]['speaker']}: ...{turns[idx-1]['text'][-140:]})" if idx > 0 else ""
-            lines.append(f"[turn {idx} | {fmt_time(t['start'])}]{prev}\nSpeaker {spk}: {t['text'][:500]}")
-
-    return "\n".join(lines)
 
 
 # ---- Stage 2: Chunked Edit-List Correction ----
@@ -235,6 +162,7 @@ def main():
     parser.add_argument("--timeout", type=int, default=300, help="Per-call timeout in seconds (default: 300)")
     parser.add_argument("--retries", type=int, default=2, help="Retries per chunk on transient failure/timeout (default: 2)")
     parser.add_argument("--max-chunk-words", type=int, default=2000)
+    parser.add_argument("--speakers-only", action="store_true", help="Label speakers without proofreading the transcript")
     parser.add_argument("--max-chunks", type=int, help="Limit correction to first N chunks (for testing)")
     parser.add_argument("--dry-run", action="store_true", help="Build prompts & print stats without calling the agent")
     args = parser.parse_args()
@@ -245,13 +173,13 @@ def main():
 
     ctx = load_context(args)
     context_block = format_context_block(ctx)
-    chunks = chunk_turns(turns, max_words=args.max_chunk_words)
+    chunks = [] if args.speakers_only else chunk_turns(turns, max_words=args.max_chunk_words)
     if args.max_chunks:
         chunks = chunks[: args.max_chunks]
 
-    speaker_prompt = build_speaker_prompt(context_block, turns)
-
+    people = speakers.candidates(ctx)
     if args.dry_run:
+        speaker_prompt = speakers.build_prompt(ctx, turns, people)
         print(f"Adapter: {args.adapter} (model={args.model or 'default'}, effort={args.effort or 'default'})")
         print(f"Context: {len(context_block)} chars")
         print(f"Stage 1 (speaker ID) prompt: {len(speaker_prompt)} chars (~{len(speaker_prompt)//4} tokens)")
@@ -260,23 +188,24 @@ def main():
 
     started = time.time()
     print(f"Stage 1: identifying speakers via {args.adapter} ({args.model or 'default'})...", flush=True)
-    spk_resp, spk_usage = run_agent(
-        args.adapter,
-        system_prompt=SPEAKER_SYSTEM_PROMPT,
-        user_prompt=speaker_prompt,
-        schema=SPEAKER_SCHEMA,
-        model=args.model,
-        effort=args.effort,
-        base_url=args.base_url,
-        timeout=args.timeout,
+    raw, spk_usage = speakers.predict(
+        ctx, turns, adapter=args.adapter, model=args.model, effort=args.effort,
+        base_url=args.base_url, timeout=args.timeout,
     )
-    speaker_list = spk_resp.get("speakers", [])
+    if (spk_usage or {}).get("speaker_error"):
+        print(f"Keeping numbered labels: {spk_usage['speaker_error']}", flush=True)
+        speaker_list = [{**r, "evidence": ""} for r in raw]
+    else:
+        speaker_list = speakers.resolve(raw, people, turns, ctx)
+    if any(t["speaker"] == -1 for t in turns):
+        speaker_list.append({"id": -1, "name": "Unknown speaker", "role": "unknown", "evidence": ""})
     speaker_info = {str(s["id"]): s for s in speaker_list}
     speaker_names = {int(s["id"]): s["name"] for s in speaker_list}
     for s in sorted(speaker_list, key=lambda x: x["id"]):
         print(f"  Speaker {s['id']} -> {s['name']} ({s['role']}): {s['evidence']}", flush=True)
 
-    print(f"Stage 2: proofreading {len(chunks)} chunks (concurrency={args.concurrency})...", flush=True)
+    if chunks:
+        print(f"Stage 2: proofreading {len(chunks)} chunks (concurrency={args.concurrency})...", flush=True)
 
     def run_chunk(ci: int):
         t0 = time.time()
@@ -361,6 +290,7 @@ def main():
                 "effort": args.effort or "default",
                 "wall_seconds": round(time.time() - started, 2),
                 "speakers": speaker_info,
+                "speaker_proposals": raw,
                 "stage1_usage": spk_usage,
                 "applied_count": len(applied_edits),
                 "rejected_count": len(rejected_edits),

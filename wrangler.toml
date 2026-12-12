@@ -1,3 +1,19 @@
-name = "podcast-transcripts"
-compatibility_date = "2026-12-01"
-pages_build_output_dir = "web"
+name = "podcast-transcriber"
+main = "worker/index.js"
+compatibility_date = "2026-06-01"
+workers_dev = false
+preview_urls = false
+routes = [
+  { pattern = "https://sarvagnan.com/apps/podcast_transcriber", zone_name = "sarvagnan.com" },
+  { pattern = "https://sarvagnan.com/apps/podcast_transcriber/*", zone_name = "sarvagnan.com" },
+]
+
+[assets]
+directory = "./web"
+binding = "ASSETS"
+run_worker_first = true
+
+[[ratelimits]]
+name = "DOWNLOADS"
+namespace_id = "18765"
+simple = { limit = 20, period = 60 }

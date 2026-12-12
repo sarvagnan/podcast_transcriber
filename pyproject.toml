@@ -1,6 +1,9 @@
 [project]
-name = "podcast-transcripts"
+name = "podcast-transcriber"
 version = "0.1.0"
+description = "Turn a podcast episode into a searchable transcript and chapters"
+readme = "README.md"
+license = "MIT"
 requires-python = ">=3.12"
 dependencies = [
     "librosa>=1.0.1",

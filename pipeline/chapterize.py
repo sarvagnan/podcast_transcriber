@@ -21,6 +21,7 @@ import time
 from pathlib import Path
 
 from adapters import ADAPTERS, run_agent
+from published_chapters import published_chapters
 from rss import format_context_block, parse_rss_context
 
 
@@ -585,6 +586,7 @@ def main():
     parser = argparse.ArgumentParser(description="Automatic podcast chapterization with word-level timestamp snapping")
     parser.add_argument("transcript", help="Path to corrected.json or combined.json")
     parser.add_argument("out", help="Output JSON path (also writes .ffmeta and .md)")
+    parser.add_argument("--audio", help="Read embedded chapters and duration from the original audio")
     parser.add_argument("--context", help="Optional context.json (from rss.py)")
     parser.add_argument("--rss", help="Optional RSS feed path/URL")
     parser.add_argument("--episode", help="Episode number/title match for --rss")
@@ -612,25 +614,43 @@ def main():
     turns = data["turns"]
     total_duration = float(turns[-1]["end"]) if turns else 0.0
 
+    started = time.time()
     ctx = load_context(args)
+    if not args.blind and ctx is None:
+        ctx = data.get("context")
     context_block = format_context_block(ctx) if ctx else None
-    segments = build_segments(turns, target_words=args.target_words)
-    prompt = build_chapter_prompt(segments, total_duration, context_block=context_block)
+    source, cleaned = None, []
+    if not args.blind:
+        notes = (ctx or {}).get("episode", {}).get("show_notes")
+        source, cleaned, total_duration = published_chapters(args.audio, notes, total_duration)
+    if not source:
+        segments = build_segments(turns, target_words=args.target_words)
+        if args.method == "llm":
+            prompt = build_chapter_prompt(segments, total_duration, context_block=context_block)
 
     if args.dry_run:
+        if source:
+            print(f"Using {len(cleaned)} published chapters ({source})")
+            return
         mode = "blind (transcript-only)" if not context_block else "show-notes-assisted"
         print(f"Mode: {mode}")
         print(f"Adapter: {args.adapter} (model={args.model or 'default'}, effort={args.effort or 'default'})")
         print(f"Segments: {len(segments)} from {len(turns)} turns ({fmt_time(total_duration)})")
-        print(f"Prompt size: {len(prompt):,} chars (~{len(prompt)//4:,} tokens)")
+        if args.method == "llm":
+            print(f"Prompt size: {len(prompt):,} chars (~{len(prompt)//4:,} tokens)")
         return
 
-    started = time.time()
     mode = "blind" if not context_block else "with-context"
     usage = None
     extra_meta: dict = {}
 
-    if args.method == "local-dp":
+    if source:
+        mode = source
+        for ch in cleaned:
+            ch.update(timestamp=fmt_time(ch["startTime"]), summary="", snap_source=source)
+        extra_meta = {"method": source, "adapter": "none", "model": None, "effort": None}
+        elapsed = time.time() - started
+    elif args.method == "local-dp":
         titler = "no-titles" if args.no_titles else f"{args.adapter}/{args.model or 'default'}"
         print(
             f"Chapterizing {len(segments)} segments ({fmt_time(total_duration)}, {mode}, local-dp) "
@@ -725,7 +745,8 @@ def main():
     out_json.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
     write_ffmetadata(out_ffmeta, cleaned, total_duration)
 
-    md_lines = [f"# Chapters ({len(cleaned)}, {mode}, {args.model or args.adapter})\n"]
+    description = source or f"{mode}, {args.model or args.adapter}"
+    md_lines = [f"# Chapters ({len(cleaned)}, {description})\n"]
     for ch in cleaned:
         md_lines.append(f"- **{ch['timestamp']}** — **{ch['title']}**")
         if ch["summary"]:

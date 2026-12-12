@@ -202,7 +202,7 @@ function computeOrphanSpeakers(sentences, duration) {
     const spkBlocks = new Map();
     for (const s of sentences) {
         const spk = s.speaker;
-        if (Number.isNaN(spk)) continue;
+        if (Number.isNaN(spk) || spk < 0) continue;
         spkDur.set(spk, (spkDur.get(spk) || 0) + Math.max(0, s.end - s.start));
         let blocks = spkBlocks.get(spk);
         if (!blocks) { blocks = []; spkBlocks.set(spk, blocks); }

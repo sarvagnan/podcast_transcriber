@@ -1,10 +1,9 @@
-// One model call at a time. The speech model and the voice model are separate ONNX Runtime sessions on the same
-// WebGPU device; letting their run() calls overlap (live mode labels speakers while it transcribes) can stall
-// both, so every model call goes through this queue.
+// Adapted for Podcast Transcriber from rjwittams/earshot (Apache-2.0). See LICENSE.
+// Serialize ONNX calls that share one runtime and WebGPU device. The speaker
+// worker has an independent runtime and queue, so it can run alongside ASR.
 let tail = Promise.resolve();
 export function exclusive(fn) {
     const run = tail.then(fn, fn);
     tail = run.catch(() => { });
     return run;
 }
-//# sourceMappingURL=ortlock.js.map

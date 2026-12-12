@@ -1,0 +1,253 @@
+@font-face {
+  font-family: Inter;
+  src: url("./assets/fonts/inter-latin-wght-normal.woff2") format("woff2");
+  font-weight: 100 900;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Space Grotesk";
+  src: url("./assets/fonts/space-grotesk-latin-wght-normal.woff2") format("woff2");
+  font-weight: 300 700;
+  font-display: swap;
+}
+
+/* The library and reading area use PodList's light surface. Playback is always dark. */
+:root {
+  --body-font: Inter, system-ui, sans-serif;
+  --heading: "Space Grotesk", var(--body-font);
+  --paper: #f6f5f2;
+  --ink: #17181c;
+  --card: #fff;
+  --muted: #5c6070;
+  --line: #e4e2dc;
+  --soft: #ecebe6;
+  --primary: #2b50c8;
+  --wash: #e8edfb;
+  --speaker: #1d6b45;
+  --marked: #ffebac;
+  --player: #1b2a33;
+  --player-muted: #a9b6be;
+  --track: #2c3d47;
+  --progress: #7f9cf5;
+}
+.episode-player.dark {
+  color-scheme: dark;
+  --paper: #202124;
+  --ink: #f3f3f4;
+  --card: #2a2b30;
+  --muted: #bcbec9;
+  --line: #494b54;
+  --soft: #32343c;
+  --primary: #9db1ff;
+  --wash: #333b55;
+  --speaker: #85d5b1;
+  --marked: #745722;
+}
+body { margin: 0; background: var(--paper) }
+.episode-player, .episode-player * { box-sizing: border-box }
+.episode-player {
+  font: 15px/1.47 var(--body-font);
+  color: var(--ink);
+  background: var(--paper);
+  height: 100vh;
+  height: 100dvh;
+  display: grid;
+  grid-template-columns: clamp(278px, 24vw, 346px) minmax(0, 1fr);
+  grid-template-rows: auto auto minmax(0, 1fr) auto;
+  grid-template-areas: "mast info" "chapters status" "chapters transcript" "bar bar";
+  -webkit-font-smoothing: antialiased;
+}
+.episode-player[hidden], .episode-player [hidden] { display: none !important }
+.episode-player:focus { outline: none }
+.episode-player :is(h1,h2,p) { margin: 0 }
+.episode-player :is(h1,h2,.brand) { font-family: var(--heading); font-weight: 600; line-height: 1.22 }
+.episode-player svg { width: 20px; height: 20px; flex: none; stroke: currentColor; fill: none; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round }
+.episode-player svg text { font: bold 9px var(--body-font); fill: currentColor; stroke: none }
+.episode-player :is(button,input,select) { color: inherit; border: 0; padding: 0; margin: 0; background: none; min-width: 0; font: inherit }
+.episode-player button { display: inline-flex; align-items: center; justify-content: center; gap: 8px; cursor: pointer; border-radius: 9px; min-height: 36px; font-weight: 500 }
+.episode-player button:disabled { opacity: .4; cursor: default }
+.episode-player :focus-visible { outline: 2px solid var(--primary); outline-offset: -2px }
+.episode-player :is(.brand,.actions,.identity,.meta,.section-head,.find,.matches,.extras,.controls,.times,.volume,.notes>div) { display: flex; align-items: center }
+.episode-player .mast { grid-area: mast; padding: 24px 16px 14px; border-right: 1px solid var(--line) }
+.episode-player .brand { gap: 8px; font-size: 19px; letter-spacing: -.04em; margin: 0 6px 18px; white-space: nowrap }
+.episode-player .brand svg { color: var(--primary); width: 22px; height: 22px }
+.episode-player .actions { gap: 6px }
+.episode-player .actions button { min-height: 40px; padding: 0 11px; color: var(--muted) }
+.episode-player [data-id=tools] { flex: 1; justify-content: start; background: var(--soft); font-weight: 460; color: var(--ink) }
+.episode-player .actions button:hover { background: var(--wash); color: var(--primary) }
+.episode-player .identity, .episode-player .transcript, .episode-player .notice { width: min(100%,980px); margin: 0 auto; padding-inline: clamp(22px, 3.3vw, 46px); min-width: 0 }
+.episode-player .identity { grid-area: info; gap: 21px; padding-block: 28px 22px }
+.episode-player .art { position: relative; width: 96px; aspect-ratio: 1; flex: none; display: grid; place-items: center; background: var(--track); color: var(--progress); border-radius: 12px; overflow: hidden }
+.episode-player .art svg { width: 42%; height: 42% }
+.episode-player .art img { position: absolute; width: 100%; height: 100%; object-fit: cover; inset: 0 }
+.episode-player .episode-text { min-width: 0 }
+.episode-player .meta { flex-wrap: wrap; font-size: 13px; line-height: 20px; color: var(--muted) }
+.episode-player .meta span:first-child { font-weight: 600 }
+.episode-player .meta span+span::before { content: '·'; padding: 0 8px }
+.episode-player h1 { margin: 4px 0; font-size: clamp(25px,2.45vw,32px); letter-spacing: -.032em; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden }
+.episode-player [data-id=notes] { font-size: 14px; color: var(--primary); min-height: 29px; gap: 5px }
+.episode-player [data-id=notes] svg { width: 16px; height: 16px }
+.episode-player [data-id=notes]:hover { text-decoration: underline }
+.episode-player .notice { grid-area: status; padding-block: 5px 12px; font-size: 13px; color: var(--muted); max-height: 80px; overflow: auto; overflow-wrap: anywhere }
+.episode-player nav { display: none }
+.episode-player section { min-width: 0; min-height: 0; display: flex; flex-direction: column }
+.episode-player .chapters { grid-area: chapters; border-right: 1px solid var(--line); padding: 0 12px }
+.episode-player .chapters .section-head { padding: 7px 11px 10px; justify-content: space-between }
+.episode-player .chapters :is(h2,.count) { color: var(--muted); font: 600 12px/1.5 var(--body-font); letter-spacing: .08em; text-transform: uppercase }
+.episode-player .chapter-list, .episode-player .reader { overflow: auto; flex: 1; scrollbar-width: thin; scrollbar-color: var(--line) transparent; overscroll-behavior: contain; padding-bottom: 32px }
+.episode-player .chapter-list button { width: 100%; display: grid; grid-template-columns: auto 1fr; align-items: baseline; padding: 13px 11px; gap: 12px; text-align: left; font-weight: 400 }
+.episode-player .chapter-list button:hover { background: var(--soft) }
+.episode-player .chapter-list button[aria-current] { background: var(--wash) }
+.episode-player .chapter-list b { display: block; font-weight: 540; line-height: 1.42 }
+.episode-player .chapter-list button[aria-current] :is(b,time) { color: var(--primary); font-weight: 640 }
+.episode-player .chapter-list small { display: block; margin-top: 4px; font-size: 13px; line-height: 1.48; color: var(--muted) }
+.episode-player :is(time,article button) { color: var(--muted); font-size: 13px; font-weight: 460; font-variant-numeric: tabular-nums }
+.episode-player .transcript { grid-area: transcript }
+.episode-player .transcript .section-head { gap: 16px; border-block: 1px solid var(--line); padding-block: 13px }
+.episode-player h2 { font-size: 22px; letter-spacing: -.03em }
+.episode-player .find { gap: 8px; background: var(--soft); margin-left: auto; padding: 0 11px; height: 38px; border-radius: 9px; min-width: 0; font-size: 14px; color: var(--muted) }
+.episode-player .find input { width: clamp(130px,15vw,220px); outline: 0; color: var(--ink) }
+.episode-player .find input::placeholder { color: var(--muted) }
+.episode-player .find input::-webkit-search-cancel-button { display: none }
+.episode-player .find:focus-within { box-shadow: inset 0 0 0 2px var(--primary) }
+.episode-player .find svg { width: 17px; height: 17px }
+.episode-player .matches { font-size: 12px; white-space: nowrap; gap: 3px }
+.episode-player .matches button { width: 22px }
+.episode-player .matches button:hover { color: var(--primary) }
+.episode-player [data-id=follow] { font-size: 14px }
+.episode-player [data-id=follow] i { width: 34px; height: 20px; border-radius: 12px; background: var(--muted); padding: 3px }
+.episode-player [data-id=follow] i::before { content: ''; display: block; width: 14px; height: 14px; background: #fff; border-radius: 50% }
+.episode-player [data-id=follow][aria-pressed=true] i { background: var(--primary) }
+.episode-player [data-id=follow][aria-pressed=true] i::before { transform: translateX(14px) }
+.episode-player .reader { padding-top: 20px }
+.episode-player article { display: grid; grid-template-columns: minmax(60px,max-content) 1fr; column-gap: 12px; margin: 0 18px 20px 0; align-items: baseline; overflow-wrap: anywhere }
+.episode-player article button { min-height: 26px; justify-self: start; padding-inline: 3px }
+.episode-player article button:hover,.episode-player article:has(.current) button { color: var(--primary); background: var(--wash) }
+.episode-player .voice { font-size: 14px; color: var(--primary); font-weight: 620 }
+.episode-player .v1 { color: var(--speaker) }
+.episode-player .v2 { color: #a768b8 }
+.episode-player .v3 { color: var(--ink) }
+.episode-player article p { font-size: 16px; line-height: 1.68; margin-top: 2px }
+.episode-player .current { background: var(--wash); border-radius: 3px; box-decoration-break: clone; -webkit-box-decoration-break: clone }
+.episode-player .now { color: var(--primary); text-decoration: underline; text-underline-offset: 3px }
+.episode-player article span[data-at] { cursor: pointer; border-radius: 3px }
+.episode-player article span[data-at]:hover,.episode-player .selected { text-decoration: underline; text-underline-offset: 3px; background: var(--marked) }
+.episode-player .match { background: var(--marked) }
+.episode-player .empty { font-size: 14px; color: var(--muted); padding: 6px 10px }
+.episode-player dialog { color: var(--ink); background: var(--card); padding: 24px; width: min(540px,94%); max-height: 80dvh; border: 0; border-radius: 16px }
+.episode-player .notes>div { justify-content: space-between; margin-bottom: 16px }
+.episode-player .notes p { white-space: pre-line; overflow-wrap: anywhere; line-height: 1.65 }
+.episode-player dialog::backdrop { background: #10101477 }
+
+/* Persistent PodList-style transport, with one scrubber in both sizes. */
+.episode-player .bar-slot { grid-area: bar }
+.episode-player .deck { display: grid; grid-template-columns: minmax(0,1fr) minmax(280px,min(46vw,608px)) minmax(0,1fr); align-items: center; gap: 24px; background: var(--player); color: #fff; padding: 10px 20px }
+.episode-player .deck button { color: white; border-radius: 50%; width: 44px; height: 44px; flex: none }
+.episode-player .deck button:hover:not(:disabled),.episode-player .rate:hover { background: var(--track) }
+.episode-player .deck :focus-visible { outline-color: var(--progress) }
+.episode-player .deck .track { width: 100%; min-width: 0; height: auto; text-align: left; justify-content: start; gap: 12px; border-radius: 10px }
+.episode-player .track .art { width: 48px; border-radius: 8px }
+.episode-player .track-text { min-width: 0 }
+.episode-player .track-text :is(b,small) { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+.episode-player .track-text b { font-weight: 580 }
+.episode-player .track-text small { color: var(--player-muted); font-size: 13px; font-weight: 400; margin-top: 2px }
+.episode-player .controls { justify-content: center; gap: 6px }
+.episode-player .deck [data-id=play] { background: #fff; color: var(--player) }
+.episode-player .deck [data-id=play]:hover:not(:disabled) { background: #e6ecef }
+.episode-player :is([data-id=back],[data-id=ahead]) svg { height: 24px; width: 24px }
+.episode-player .times { gap: 10px; font-size: 13px; font-variant-numeric: tabular-nums; color: var(--player-muted) }
+.episode-player .times span { min-width: 52px }
+.episode-player .times span:first-child { text-align: right }
+.episode-player .timeline { flex: 1; position: relative; height: 24px; display: grid; align-items: center; cursor: pointer; --position: 0% }
+.episode-player .rail { width: 100%; height: 4px; background: linear-gradient(to right, var(--progress) var(--position),var(--track) var(--position)); border-radius: 6px }
+.episode-player .timeline input { position: absolute; width: 100%; height: 100%; inset: 0; opacity: 0; cursor: pointer }
+.episode-player .thumb,.episode-player .pins i { position: absolute; left: var(--position); width: 12px; height: 12px; border-radius: 50%; background: #fff; transform: translateX(-50%); pointer-events: none }
+.episode-player .pins { position: absolute; inset: 0; display: flex; align-items: center }
+.episode-player .pins i { background: var(--player-muted); height: 10px; width: 2px; border-radius: 3px }
+.episode-player .timeline:focus-within .thumb { outline: 2px solid white; outline-offset: 2px }
+.episode-player output { position: absolute; bottom: 100%; padding: 5px 10px; font-size: 12px; color: #fff; background: var(--track); border-radius: 6px; pointer-events: none; max-width: 100%; z-index: 2 }
+.episode-player .extras { justify-content: end; gap: 8px }
+.episode-player .rate { position: relative; text-align: center; font-size: 15px; font-weight: 600; min-width: 48px; padding: 9px 10px; border-radius: 22px }
+.episode-player .rate select { position: absolute; inset: 0; width: 100%; opacity: 0; cursor: pointer }
+.episode-player .rate:focus-within { outline: 2px solid var(--progress) }
+.episode-player .volume input { width: 78px; accent-color: #fff; cursor: pointer; height: 5px }
+.episode-player .expanded { padding: 12px 16px 26px; width: min(100%,540px); max-width: none; margin: auto auto 0; border-radius: 22px 22px 0 0; max-height: 96dvh; background: var(--player); color: white }
+.episode-player :is(.drawer-head,.grabber) { touch-action: none; user-select: none; cursor: grab }
+.episode-player .grabber { width: 40px; height: 4px; border-radius: 4px; background: var(--player-muted); margin: auto }
+.episode-player .drawer-head { display: grid; grid-template-columns: 44px 1fr 44px; align-items: center; text-align: center; padding-block: 8px }
+.episode-player .drawer-head h2 { font-size: 18px }
+.episode-player .expanded .deck { display: flex; flex-direction: column; gap: 16px; padding: 8px 0 0 }
+.episode-player .expanded .track { flex-direction: column; text-align: center; opacity: 1; gap: 20px }
+.episode-player .expanded .track .art { width: min(38dvh,78%,320px); border-radius: 16px; box-shadow: 0 12px 30px #10111455 }
+.episode-player .expanded .track-text { max-width: 100% }
+.episode-player .expanded .track-text b { white-space: normal; font: 600 21px/1.25 var(--heading) }
+.episode-player .expanded .transport { display: flex; flex-direction: column-reverse; gap: 16px; width: 100% }
+.episode-player .expanded [data-id=play] { width: 68px; height: 68px }
+.episode-player .expanded :is([data-id=play],[data-id=back],[data-id=ahead]) svg { width: 30px; height: 30px }
+.episode-player .expanded [data-id=enlarge] { display: none }
+@media (max-width: 1020px) {
+  .episode-player .bar-slot .volume input { display: none }
+  .episode-player .bar-slot .deck { gap: 12px; padding-inline: 14px }
+  .episode-player .transcript .section-head { gap: 10px }
+  .episode-player .section-head:has(.matches:not([hidden])) h2 { display: none }
+  .episode-player .find { flex: 1 }
+  .episode-player .find input { flex: 1 }
+  .episode-player article { grid-template-columns: minmax(50px,max-content) 1fr; gap: 7px; margin-right: 5px }
+}
+@media (max-width: 800px) {
+  .episode-player .bar-slot [data-id=enlarge] { display: none }
+  .episode-player { grid-template-columns: 250px minmax(0,1fr) }
+  .episode-player .brand { font-size: 18px }
+  .episode-player .timeline { min-width: 44px }
+}
+@media (max-width: 703px) {
+  .episode-player {
+    grid-template-columns: minmax(0,1fr);
+    grid-template-rows: auto auto auto auto minmax(0,1fr) auto;
+    grid-template-areas: "mast" "info" "status" "tabs" "content" "bar";
+  }
+  .episode-player .mast { display: flex; align-items: center; justify-content: space-between; padding: 8px 10px 6px 17px; border: 0 }
+  .episode-player .brand { font-size: 17px; margin: 0 }
+  .episode-player .actions button { background: none; padding: 0; justify-content: center; width: 40px }
+  .episode-player .actions span { display: none }
+  .episode-player .identity, .episode-player .transcript, .episode-player .notice { padding-inline: 17px }
+  .episode-player .identity { gap: 14px; padding-block: 10px 11px }
+  .episode-player .identity .art { width: 78px; border-radius: 10px }
+  .episode-player .meta { font-size: 12px }
+  .episode-player .meta span:nth-child(3) { display: none }
+  .episode-player h1 { font-size: 21px; margin: 3px 0 }
+  .episode-player [data-id=notes] { font-size: 13px; min-height: 23px }
+  .episode-player nav { grid-area: tabs; display: flex; border-bottom: 1px solid var(--line); padding: 0 17px; gap: 22px }
+  .episode-player nav button { border-radius: 0; color: var(--muted); height: 44px; font-weight: 550; border-bottom: 2px solid transparent }
+  .episode-player nav button[aria-pressed=true] { border-bottom-color: var(--primary); color: var(--primary) }
+  .episode-player :is(.chapters,.transcript) { grid-area: content; border: none }
+  .episode-player:not(.browsing) .chapters,.episode-player.browsing .transcript,.episode-player .section-head h2,.episode-player .chapters .section-head { display: none }
+  .episode-player .chapter-list { padding-top: 10px }
+  .episode-player .transcript .section-head { border: none; padding-bottom: 6px }
+  .episode-player .find { padding: 0 7px; gap: 5px }
+  .episode-player .find input { font-size: 16px; width: 65px }
+  .episode-player .reader { padding-top: 10px }
+  .episode-player article { margin: 0 0 16px; grid-template-columns: minmax(45px,max-content) 1fr }
+  .episode-player article p { font-size: 15px; line-height: 1.59 }
+  .episode-player article button { font-size: 12px }
+  .episode-player .bar-slot { padding: 6px 10px max(10px,env(safe-area-inset-bottom)) }
+  .episode-player .bar-slot .deck { display: flex; border-radius: 20px; padding: 10px 10px 15px; position: relative; gap: 4px }
+  .episode-player .bar-slot .track { flex: 1; gap: 9px; font-size: 13px }
+  .episode-player .bar-slot .track .art { width: 44px }
+  .episode-player .bar-slot .controls { gap: 0 }
+  .episode-player .bar-slot :is([data-id=next],[data-id=prev],.times span,.extras,.pins,.thumb) { display: none }
+  .episode-player .bar-slot .times { position: absolute; bottom: -6px; left: 15px; right: 15px }
+  .episode-player .bar-slot .rail { height: 3px }
+}
+@media (max-width: 360px) {
+  .episode-player .find:has(.matches:not([hidden]))>svg, .episode-player .bar-slot [data-id=back] { display: none }
+  .episode-player .expanded .controls { gap: 1px }
+}
+@media (max-height: 520px) {
+  .episode-player .identity { padding-block: 4px }
+  .episode-player .identity .art, .episode-player .meta, .episode-player .identity [data-id=notes] { display: none }
+  .episode-player .mast { padding-block: 4px }
+  .episode-player h1 { font-size: 18px; -webkit-line-clamp: 1 }
+  .episode-player .transcript .section-head { padding-block: 4px }
+  .episode-player nav button { height: 32px; min-height: 30px }
+}

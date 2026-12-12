@@ -167,6 +167,9 @@ def main():
     parser.add_argument("--base-url", help="Custom API base URL (for openai/ollama/anthropic)")
     parser.add_argument("--concurrency", type=int, default=4, help="Parallel chunk workers for correction (default: 4)")
     parser.add_argument("--timeout", type=int, default=300, help="Per-call LLM timeout in seconds (default: 300)")
+    parser.add_argument("--smoothing", choices=("baseline", "confidence", "none"), default="confidence",
+                        help="How to handle short speaker changes in the combine stage")
+    parser.add_argument("--speakers-only", action="store_true", help="Skip proofreading in the correction stage")
     parser.add_argument("--retries", type=int, default=2, help="Per-chunk correction retries (default: 2)")
 
     # Chapterization LLM
@@ -343,7 +346,8 @@ def main():
         for req in (tr_path, diar_path):
             if not req.is_file():
                 raise SystemExit(f"[combine] missing required input {req} (enable --transcribe/--diarize or run them first)")
-        _run([py, str(PIPELINE_DIR / "combine.py"), str(tr_path), str(diar_path), str(comb_path)], "combine", to_stderr=to_stderr)
+        _run([py, str(PIPELINE_DIR / "combine.py"), str(tr_path), str(diar_path), str(comb_path),
+              "--smoothing", args.smoothing, "--retry-audio", str(wav_path), "--retry-backend", args.diarize_backend], "combine", to_stderr=to_stderr)
 
     # Stage 4: Correct
     if "correct" in selected and _need(corr_path, args.force, "correct", to_stderr=to_stderr):
@@ -363,6 +367,8 @@ def main():
             "--retries",
             str(args.retries),
         ]
+        if args.speakers_only:
+            cmd.append("--speakers-only")
         if args.model:
             cmd += ["--model", args.model]
         if args.effort:
@@ -398,9 +404,11 @@ def main():
             cmd += ["--effort", ch_effort]
         if args.base_url:
             cmd += ["--base-url", args.base_url]
-        if args.blind_chapters or not has_context:
+        if audio_in and args.limit_seconds is None:
+            cmd += ["--audio", str(audio_in)]
+        if args.blind_chapters:
             cmd.append("--blind")
-        else:
+        elif has_context:
             cmd += ["--context", str(ctx_path)]
         _run(cmd, "chapters", to_stderr=to_stderr)
 

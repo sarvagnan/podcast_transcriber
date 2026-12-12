@@ -3,18 +3,17 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Browser Podcast Transcribe + Diarize + Speaker ID (WebGPU)</title>
+<title>Podcast Transcriber · Open episode</title>
+<link rel="icon" type="image/svg+xml" href="./assets/icon.svg">
+<link rel="stylesheet" href="./player.css">
 <style>
-  :root {
-    --bg: #fafafa; --card: #ffffff; --border: #e4e4e7; --text: #18181b; --muted: #71717a;
-    --accent: #18181b; --bar-bg: #e4e4e7; --bar-fill: #2563eb;
-  }
+  [hidden] { display:none!important }
+  body { font:15px/1.5 var(--body-font); color:var(--ink); }
+  .wrap {
+  --bg:var(--paper); --border:var(--line); --text:var(--ink); --accent:var(--primary); --bar-bg:var(--soft); --bar-fill:var(--primary);
+  max-width: 790px; margin: 0 auto; padding: clamp(16px,5vw,58px) 18px; display:flex; flex-direction:column; gap:18px; overflow-wrap:anywhere; box-sizing:border-box;
   * { box-sizing: border-box; }
-  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); font-size: 14px; line-height: 1.5; }
-  .wrap { max-width: 980px; margin: 0 auto; padding: 20px; display: flex; flex-direction: column; gap: 16px; }
   header { display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 8px; }
-  h1 { margin: 0; font-size: 18px; font-weight: 650; }
-  .pill { font-size: 12px; font-family: ui-monospace, monospace; background: #eff6ff; color: #1d4ed8; padding: 3px 9px; border-radius: 999px; border: 1px solid #bfdbfe; }
   .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 16px; display: flex; flex-direction: column; gap: 12px; }
   .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
   label.btn, button { appearance: none; border: 1px solid var(--border); background: #fff; color: var(--text); border-radius: 7px; padding: 7px 12px; font-size: 13px; font-weight: 500; cursor: pointer; }
@@ -50,34 +49,52 @@
   .ch-title { width: 260px; font-weight: 600; }
   .ch-sum { font-size: 12px; color: var(--muted); flex: 1; min-width: 200px; }
   #log-box { margin: 0; background: #18181b; color: #e4e4e7; padding: 10px 12px; border-radius: 8px; font-family: ui-monospace, monospace; font-size: 11.5px; max-height: 180px; overflow-y: auto; white-space: pre-wrap; }
+  header { align-items:center; margin-bottom:4px }
+  h1,h2 { margin:0; font:600 29px/1.2 var(--heading); letter-spacing:-.035em }
+  h2 { font-size:20px }
+  select, input, .row { min-width:0; max-width:100% }
+  .card { padding:clamp(14px,3vw,24px); border-radius:15px; gap:15px }
+  button, label.btn, input[type=text], select { min-height:40px; font:500 14px/1.5 var(--body-font); border-radius:9px }
+  button:hover:not(:disabled), label.btn:hover { background:var(--wash); color:var(--primary) }
+  button.primary:hover:not(:disabled) { background:#1f3ea7; color:white }
+  button.quiet { min-height:24px; border:0; padding:0; color:var(--primary); align-self:start }
+  #sample-select, #rss-url { flex:1 1 245px }
+  #drop-audio { position:relative; background:var(--paper); border:1px dashed #a7a59f; padding:25px 12px; border-radius:12px; display:flex; align-items:center; flex-direction:column; text-align:center; color:var(--primary); gap:4px }
+  #drop-audio:hover,#drop-audio:focus-within { background:var(--wash); border-color:var(--primary) }
+  #audio-file { position:absolute; inset:0; width:100%; height:100%; cursor:pointer; opacity:0 }
+  #audio-label { margin-top:5px; font-weight:600; max-width:100% }
+  summary { cursor:pointer; font-weight:550 }
+  summary .muted { margin-left:5px; font-weight:400 }
+  details[open] > :not(summary) { margin-top:12px }
+  #diagnostics summary,.muted { color:var(--muted); font-size:13px }
+  #env-badge { display:inline-block; max-width:100%; font:12px monospace; color:var(--muted) }
+  #run-btn { border-radius:22px; min-height:44px; padding-inline:18px }
+  #input-message { color:var(--muted); font-size:14px; margin:0 }
+  }
 </style>
+<link rel="stylesheet" href="./feed.css">
 </head>
 <body>
-<div class="wrap">
+<main id="player" hidden tabindex="-1"></main>
+<div class="wrap" id="studio">
   <header>
-    <h1>Client-Side Podcast Pipeline (WebGPU + ONNX)</h1>
-    <span class="pill" id="env-badge">Detecting WebGPU...</span>
+    <h1>Podcast Transcriber</h1>
+    <button type="button" id="return-player" hidden>Back to player</button>
   </header>
 
-  <section class="card">
-    <div class="row">
-      <span id="sample-controls" class="row" hidden>
-        <select id="sample-select"></select>
-        <button type="button" id="load-sample-btn">Load Sample</button>
-        <span class="muted">or</span>
-      </span>
-      <label class="btn">Choose Audio <input id="audio-file" type="file" accept="audio/*" hidden /></label>
-      <label class="btn">Choose RSS XML <input id="rss-file" type="file" accept=".xml,.rss,text/xml" hidden /></label>
-    </div>
-    <div class="row">
-      <input type="text" id="rss-url" placeholder="Or paste RSS feed URL (https://...)" style="flex:1;min-width:240px;" />
-      <input type="text" id="rss-episode" placeholder="Episode # or title (latest if blank)" style="width:210px;" />
-      <button type="button" id="fetch-rss-btn">Fetch RSS</button>
-    </div>
-    <div class="row">
-      <span class="muted">Audio: <strong id="audio-label">none</strong></span>
-      <span class="muted">· RSS: <strong id="rss-label">none</strong></span>
-    </div>
+  <section class="card" id="feed-card">
+    <form id="feed-form" novalidate>
+      <label for="rss-url">Podcast RSS feed</label>
+      <div class="row">
+        <input type="url" id="rss-url" placeholder="Paste a podcast RSS feed URL" autocomplete="off" spellcheck="false" required>
+        <button class="primary" id="fetch-rss-btn" type="submit">Load feed</button>
+      </div>
+    </form>
+    <p class="muted" id="feed-hint">Choose an episode to transcribe it in your browser.</p>
+    <div id="feed-message" role="status" hidden></div>
+  </section>
+
+  <details class="card" id="generation-settings"><summary>Generation settings</summary>
     <div class="row">
       <select id="diar-backend">
         <option value="webgpu">Diarize: Nemotron-3 FP32 (WebGPU, 396 MB)</option>
@@ -89,7 +106,7 @@
       </label>
       <label style="display:flex;align-items:center;gap:6px;">
         <input type="checkbox" id="enable-chapters" checked />
-        Chapters (BGE DP)
+        Generate missing chapters
       </label>
       <label style="display:flex;align-items:center;gap:6px;">
         <input type="checkbox" id="enable-ads" checked />
@@ -100,10 +117,61 @@
         <option value="onnx-community/LFM3-1.7B-ONNX">ONNX: LFM3-1.7B-ONNX (q4f16 external, WebGPU)</option>
         <option value="onnx-community/Qwen3-0.6B-ONNX">ONNX: Qwen3-0.6B-ONNX (q4f16, 570 MB, WebGPU)</option>
       </select>
-      <button type="button" class="primary" id="run-btn">Run Browser Pipeline</button>
     </div>
-  </section>
+    <span id="env-badge">Checking WebGPU…</span>
+    </details>
 
+  <section class="card" id="feed-results" aria-label="Podcast episodes" hidden>
+    <div class="show-header">
+      <img id="feed-art" alt="" referrerpolicy="no-referrer" hidden>
+      <div><h2 id="feed-title"></h2><p id="feed-meta" class="muted"></p></div>
+    </div>
+    <div class="episode-toolbar">
+      <strong id="episode-count" aria-live="polite"></strong>
+      <input type="search" id="episode-search" placeholder="Search episodes" aria-label="Search episodes by title or number">
+    </div>
+    <div id="episode-list"></div>
+    <button type="button" id="more-episodes" class="quiet" hidden>Show more episodes</button>
+  </section>
+  <div id="download-panel" hidden>
+    <div><strong id="download-title"></strong><span id="download-message" role="status"></span></div>
+    <button type="button" id="cancel-download">Cancel</button>
+  </div>
+  <p id="input-message" role="status" hidden></p>
+
+  <details class="card" id="sample-controls" hidden>
+    <summary>Saved local episodes</summary>
+    <div class="row">
+      <select id="sample-select" aria-label="Local episode"></select>
+      <button type="button" class="primary" id="open-saved">Open episode</button>
+    </div>
+    <button type="button" class="quiet" id="load-sample-btn">Use this audio for a new transcript</button>
+  </details>
+
+  <details class="card" id="new-episode">
+    <summary>Use an audio file</summary>
+    <label id="drop-audio">
+      <input id="audio-file" type="file" accept="audio/*">
+      <svg width="29" height="29" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+        <path d="M3 10v4m4-8v12m5-16v20m5-15v10m4-7v4"/>
+      </svg>
+      <strong id="audio-label">Choose audio</strong>
+      <span class="muted">or drop an audio file here</span>
+    </label>
+    <details>
+      <summary>Show notes from an RSS file <span class="muted">Optional</span></summary>
+      <div class="row">
+        <input type="text" id="rss-episode" placeholder="Episode number or title" aria-label="Episode number or title">
+        <label class="btn">Choose XML<input id="rss-file" type="file" accept=".xml,.rss,text/xml" hidden></label>
+      </div>
+      <div class="muted" id="rss-label">none</div>
+    </details>
+    <div class="row">
+      <button type="button" class="primary" id="run-btn">Open player &amp; transcribe</button>
+      <span class="muted">Audio stays on this device. Models download on first use.</span>
+    </div>
+  </details>
+  <details id="diagnostics"><summary>Processing details and exports</summary>
   <section class="stages">
     <div class="stage">
       <div class="stage-title">1. Audio Decode</div>
@@ -173,6 +241,7 @@
     <div class="stage-title">Live Log</div>
     <pre id="log-box"></pre>
   </section>
+  </details>
 </div>
 <script type="module" src="./app.js"></script>
 </body>

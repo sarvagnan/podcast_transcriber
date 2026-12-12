@@ -12,7 +12,8 @@ function stripHtml(raw) {
     );
     text = text.replace(/<br\s*\/?>/gi, "\n");
     text = text.replace(/<li[^>]*>/gi, "- ");
-    text = text.replace(/<\/(li|p|ul|ol|div|h[1-6])>/gi, "\n");
+    text = text.replace(/<\/(li|p|ul|ol|div|tr|h[1-6])>/gi, "\n");
+    text = text.replace(/<\/t[dh]>/gi, " ");
     text = text.replace(/<[^>]+>/g, "");
     const div = document.createElement("div");
     div.innerHTML = text;
@@ -34,60 +35,107 @@ function firstText(el, ...names) {
     return "";
 }
 
-export function parseRssXml(xmlString, episodeQuery = "") {
+function people(element) {
+    const result = [];
+    for (const child of element.children) {
+        if (child.localName !== "person") continue;
+        const role = (child.getAttribute("role") || "host").toLowerCase();
+        if (["host", "co-host", "cohost", "guest"].includes(role)) {
+            result.push({ name: child.textContent.trim(), role: role === "guest" ? "guest" : "host" });
+        }
+    }
+    return result;
+}
+
+function httpUrl(value, base) {
+    if (!value?.trim()) return "";
+    try {
+        const url = new URL(value.trim(), base || undefined);
+        if (["http:", "https:"].includes(url.protocol) && !url.username && !url.password) return url.href;
+    } catch {}
+    return "";
+}
+
+function artwork(el, base) {
+    const image = [...el.children].find(c => c.localName === "image" && c.hasAttribute("href"));
+    return httpUrl(image?.getAttribute("href") || el.querySelector("image > url")?.textContent, base);
+}
+
+function enclosure(item, base) {
+    const candidates = [...item.children].filter(el =>
+        el.localName === "enclosure" || (el.localName === "link" && el.getAttribute("rel") === "enclosure")
+        || (el.localName === "content" && el.hasAttribute("url")));
+    let fallback = "";
+    for (const el of candidates) {
+        const url = httpUrl(el.getAttribute("url") || el.getAttribute("href"), base);
+        if (!url) continue;
+        const type = (el.getAttribute("type") || "").toLowerCase();
+        if (type.startsWith("audio/") || el.getAttribute("medium") === "audio") return url;
+        if (!fallback && (!type || type.includes("octet-stream") || /\.(mp3|m4a|aac|ogg|opus|wav|flac)(?:[?#]|$)/i.test(url))) fallback = url;
+    }
+    return fallback;
+}
+
+export function publicTitle(title) {
+    return (title || "").replace(/\s*[—–-]\s*Private to\s+.*$/i, "")
+        .replace(/\s*\(private feed.*?\)$/i, "").trim();
+}
+
+export function parsePodcastFeed(xmlString, base = "") {
     const doc = new DOMParser().parseFromString(xmlString, "application/xml");
+    if (doc.querySelector("parsererror")) throw new Error("The podcast feed contains invalid XML.");
     const channel = doc.querySelector("channel");
-    if (!channel) throw new Error("Invalid RSS XML: missing <channel>");
-
-    let showTitle = firstText(channel, "title");
-    showTitle = showTitle
-        .replace(/\s*[—–-]\s*Private to\s+.*$/i, "")
-        .replace(/\s*\(private feed.*?\)$/i, "")
-        .trim();
-
+    if (!channel) throw new Error("This link isn’t a podcast RSS feed. Check the feed address.");
     const show = {
-        title: showTitle,
+        title: publicTitle(firstText(channel, "title")) || "Untitled podcast",
+        people: people(channel),
         author: firstText(channel, "itunes:author", "author", "managingEditor"),
         description: stripHtml(firstText(channel, "description", "itunes:summary")),
         link: firstText(channel, "link"),
     };
+    const items = [...channel.children].filter(el => el.localName === "item");
+    if (!items.length) throw new Error("This feed has no episodes.");
+    const episodes = items.map(item => {
+        const episode = {
+            episode: firstText(item, "itunes:episode"),
+            title: firstText(item, "title") || "Untitled episode",
+            pub_date: firstText(item, "pubDate"),
+            duration: firstText(item, "itunes:duration"),
+        };
+        const notes = firstText(item, "content:encoded", "encoded", "description", "itunes:summary");
+        return {
+            ...episode, audio: enclosure(item, base), art: artwork(item, base),
+            // Keep enclosure URLs out of model prompts. Only clean notes for the selected item.
+            context: () => ({ show, episode: {
+                ...episode, author: firstText(item, "itunes:author", "author"),
+                people: people(item), show_notes: stripHtml(notes),
+            } }),
+        };
+    });
+    return { show, art: artwork(channel, base), episodes };
+}
 
-    const items = [...channel.querySelectorAll(":scope > item")];
-    if (!items.length) throw new Error("RSS feed contains no <item> entries");
-
-    let chosen = items[0];
-    if (episodeQuery && episodeQuery.trim()) {
-        const q = episodeQuery.trim().toLowerCase();
-        chosen =
-            items.find((it) => firstText(it, "itunes:episode").toLowerCase() === q) ||
-            items.find((it) => {
-                const t = firstText(it, "title").toLowerCase();
-                return t.startsWith(`${q}:`) || t.startsWith(`${q} `);
-            }) ||
-            items.find((it) => firstText(it, "title").toLowerCase().includes(q)) ||
-            items[0];
-    }
-
-    const rawNotes = firstText(chosen, "content:encoded", "encoded", "description", "itunes:summary");
-    const episode = {
-        episode: firstText(chosen, "itunes:episode"),
-        title: firstText(chosen, "title"),
-        pub_date: firstText(chosen, "pubDate"),
-        duration: firstText(chosen, "itunes:duration"),
-        show_notes: stripHtml(rawNotes),
-    };
-    return { show, episode };
+export function parseRssXml(xmlString, episodeQuery = "") {
+    const { episodes } = parsePodcastFeed(xmlString);
+    const q = episodeQuery.trim().toLowerCase();
+    if (!q) return episodes[0].context();
+    const chosen = episodes.find(ep => ep.episode.toLowerCase() === q)
+        || episodes.find(ep => ep.title.toLowerCase().startsWith(q + ":") || ep.title.toLowerCase().startsWith(q + " "))
+        || episodes.find(ep => ep.title.toLowerCase().includes(q));
+    if (!chosen) throw new Error("No episode matches that title or number.");
+    return chosen.context();
 }
 
 export function formatContextBlock(ctx) {
     const show = ctx?.show || {};
     const ep = ctx?.episode || {};
     const parts = ["## Podcast General Information"];
-    if (show.title) parts.push(`Title: ${show.title}`);
+    if (show.title) parts.push(`Title: ${publicTitle(show.title)}`);
     if (show.author) parts.push(`Hosts / Author: ${show.author}`);
     if (show.description) parts.push(`Description: ${show.description}`);
     parts.push("\n## Episode Show Notes");
     if (ep.title) parts.push(`Episode Title: ${ep.title}`);
+    if (ep.author) parts.push(`Episode author: ${ep.author}`);
     if (ep.pub_date) parts.push(`Published: ${ep.pub_date}`);
     if (ep.show_notes) parts.push(ep.show_notes.slice(0, 3500));
     return parts.join("\n");
@@ -105,6 +153,7 @@ export function buildSpeakerPrompt(contextBlock, turns) {
     const stats = new Map();
     turns.forEach((t, idx) => {
         const sp = Number(t.speaker);
+        if (sp < 0) return;
         if (!stats.has(sp)) stats.set(sp, { turns: 0, seconds: 0, samples: [] });
         const st = stats.get(sp);
         st.turns++;
@@ -121,6 +170,7 @@ export function buildSpeakerPrompt(contextBlock, turns) {
     lines.push("\n## Opening Turns");
     for (let i = 0; i < Math.min(20, turns.length); i++) {
         const t = turns[i];
+        if (t.speaker < 0) continue;
         lines.push(`[turn ${i} | ${fmtTime(t.start)}] Speaker ${t.speaker}: ${t.text.slice(0, 350)}`);
     }
 
@@ -138,7 +188,7 @@ export function buildSpeakerPrompt(contextBlock, turns) {
         }
         lines.push(`\n### Samples for Speaker ${sp}`);
         for (const [idx, t] of picked.sort((a, b) => a[0] - b[0])) {
-            const prev = idx > 0 ? ` (after Speaker ${turns[idx - 1].speaker}: ...${turns[idx - 1].text.slice(-140)})` : "";
+            const prev = idx > 0 && turns[idx - 1].speaker >= 0 ? ` (after Speaker ${turns[idx - 1].speaker}: ...${turns[idx - 1].text.slice(-140)})` : "";
             lines.push(`[turn ${idx} | ${fmtTime(t.start)}]${prev}\nSpeaker ${sp}: ${t.text.slice(0, 500)}`);
         }
     }

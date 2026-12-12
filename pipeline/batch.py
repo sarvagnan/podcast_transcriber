@@ -371,7 +371,8 @@ def _run_post_stages(
             if not req.is_file():
                 raise RuntimeError(f"combine missing required input {req}")
         dt = _run_subprocess(
-            [py, str(PIPELINE_DIR / "combine.py"), str(job.tr_path), str(job.diar_path), str(job.comb_path)],
+            [py, str(PIPELINE_DIR / "combine.py"), str(job.tr_path), str(job.diar_path), str(job.comb_path),
+             "--smoothing", args.smoothing, "--retry-audio", str(job.wav_path), "--retry-backend", args.diarize_backend],
             f"{job.slug}/combine",
         )
         job.timings["combine"] = round(dt, 2)
@@ -393,6 +394,8 @@ def _run_post_stages(
             "--retries",
             str(args.retries),
         ]
+        if args.speakers_only:
+            cmd.append("--speakers-only")
         if args.model:
             cmd += ["--model", args.model]
         if args.effort:
@@ -429,13 +432,17 @@ def _run_post_stages(
             cmd += ["--effort", ch_effort]
         if args.base_url:
             cmd += ["--base-url", args.base_url]
-        if args.blind_chapters or not job.has_context:
+        if job.audio and args.limit_seconds is None:
+            cmd += ["--audio", str(job.audio)]
+        if args.blind_chapters:
             cmd.append("--blind")
-        else:
+        elif job.has_context:
             cmd += ["--context", str(job.ctx_path)]
         dt = _run_subprocess(cmd, f"{job.slug}/chapters")
         job.timings["chapters"] = round(dt, 2)
-        _log(f"[{job.slug}] chapters ({ch_adapter}/{ch_model}) done in {dt:.1f}s")
+        method = json.loads(job.ch_path.read_text()).get("method")
+        source = method if method in {"embedded", "show-notes"} else f"{ch_adapter}/{ch_model}"
+        _log(f"[{job.slug}] chapters ({source}) done in {dt:.1f}s")
 
     if "ads" in selected and _need(job.ads_path, args.force):
         ads_input = job.corr_path if job.corr_path.is_file() else job.comb_path
@@ -626,6 +633,9 @@ def main() -> None:
     parser.add_argument("--base-url", help="Custom API base URL")
     parser.add_argument("--concurrency", type=int, default=4, help="Per-episode LLM chunk workers for correct.py (default: 4)")
     parser.add_argument("--timeout", type=int, default=300, help="Per-call LLM timeout in seconds")
+    parser.add_argument("--smoothing", choices=("baseline", "confidence", "none"), default="confidence",
+                        help="How to handle short speaker changes in the combine stage")
+    parser.add_argument("--speakers-only", action="store_true", help="Skip proofreading in the correction stage")
     parser.add_argument("--retries", type=int, default=2, help="Per-chunk correction retries")
     parser.add_argument("--chapter-method", choices=["llm", "local-dp"], default="llm", help="Chapterization method ('llm' or 'local-dp')")
     parser.add_argument("--chapter-embed-model", default="BAAI/bge-small-en-v1.5", help="Embedding model for --chapter-method local-dp")
@@ -667,6 +677,7 @@ def main() -> None:
     else:
         diarize_backend = "transformers"
 
+    args.diarize_backend = diarize_backend
     ch_adapter = args.chapter_adapter or args.adapter
     ch_model = args.chapter_model or args.model
     ch_effort = args.chapter_effort or args.effort

@@ -31,7 +31,8 @@ def html_to_text(raw: str) -> str:
     )
     text = re.sub(r"<br\s*/?>", "\n", text, flags=re.I)
     text = re.sub(r"<li[^>]*>", "- ", text, flags=re.I)
-    text = re.sub(r"</(li|p|ul|ol|div|h[1-6])>", "\n", text, flags=re.I)
+    text = re.sub(r"</(li|p|ul|ol|div|tr|h[1-6])>", "\n", text, flags=re.I)
+    text = re.sub(r"</t[dh]>", " ", text, flags=re.I)
     text = re.sub(r"<[^>]+>", "", text)
     text = html.unescape(text)
     lines = [re.sub(r"[ \t]+", " ", line).strip() for line in text.splitlines()]
@@ -42,7 +43,7 @@ def html_to_text(raw: str) -> str:
 def load_rss_bytes(source: str) -> bytes:
     lower = source.lower()
     if lower.startswith(("http://", "https://")):
-        req = urllib.request.Request(source, headers={"User-Agent": "podcast-transcripts/0.1"})
+        req = urllib.request.Request(source, headers={"User-Agent": "podcast-transcriber/0.1"})
         with urllib.request.urlopen(req, timeout=30) as resp:
             return resp.read()
     if lower.startswith("file://"):
@@ -81,6 +82,21 @@ def select_episode(items: list[ET.Element], episode: str | None) -> ET.Element:
     raise ValueError(f"Could not find episode matching {episode!r} in RSS feed ({len(items)} items)")
 
 
+def public_title(title):
+    """Private feeds can put the subscriber's name directly in the title."""
+    title = re.sub(r"\s*[—–-]\s*Private to\s+.*$", "", title or "", flags=re.IGNORECASE)
+    return re.sub(r"\s*\(private feed.*?\)$", "", title, flags=re.IGNORECASE).strip()
+
+
+def people(element):
+    result = []
+    for child in element.findall("{*}person"):
+        role = child.get("role", "host").lower()
+        if role in {"host", "co-host", "cohost", "guest"} and child.text:
+            result.append({"name": child.text.strip(), "role": "guest" if role == "guest" else "host"})
+    return result
+
+
 def parse_rss_context(source: str, episode: str | None = None) -> dict:
     root = ET.fromstring(load_rss_bytes(source))
     channel = root.find("channel")
@@ -88,8 +104,9 @@ def parse_rss_context(source: str, episode: str | None = None) -> dict:
         raise ValueError("Invalid RSS feed: missing <channel>")
 
     show = {
-        "title": (channel.findtext("title") or "").strip(),
-        "author": (channel.findtext(f"{ITUNES_NS}author") or channel.findtext("managingEditor") or "").strip(),
+        "people": people(channel),
+        "title": public_title(channel.findtext("title")),
+        "author": (channel.findtext(f"{ITUNES_NS}author") or channel.findtext("author") or channel.findtext("managingEditor") or "").strip(),
         "description": html_to_text(
             channel.findtext("description") or channel.findtext(f"{ITUNES_NS}summary") or ""
         ),
@@ -104,6 +121,8 @@ def parse_rss_context(source: str, episode: str | None = None) -> dict:
         or ""
     )
     ep = {
+        "people": people(item),
+        "author": (item.findtext(f"{ITUNES_NS}author") or item.findtext("author") or "").strip(),
         "episode": (item.findtext(f"{ITUNES_NS}episode") or "").strip(),
         "title": (item.findtext("title") or "").strip(),
         "subtitle": html_to_text(item.findtext(f"{ITUNES_NS}subtitle") or ""),
@@ -120,7 +139,7 @@ def format_context_block(ctx: dict) -> str:
     ep = ctx.get("episode", {})
     parts = ["## Podcast General Information"]
     if show.get("title"):
-        parts.append(f"Title: {show['title']}")
+        parts.append(f"Title: {public_title(show['title'])}")
     if show.get("author"):
         parts.append(f"Hosts / Author: {show['author']}")
     if show.get("description"):

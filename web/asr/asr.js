@@ -1,3 +1,4 @@
+// Adapted for Podcast Transcriber from rjwittams/earshot (Apache-2.0). See LICENSE.
 // Cohere Transcribe 2 Nano in the browser with onnxruntime-web.
 import * as ort from "./ort.js";
 import { logMel, SAMPLE_RATE } from "./features.js";
@@ -6,7 +7,6 @@ import { CtcTokenizer, alignmentTargets, ctcFrames, timeWords } from "./align.js
 import { GpuDecoder } from "./gpu_decoder.js";
 import { exclusive } from "./ortlock.js";
 import { CACHE_NAME, fetchCached, pickFiles, pruneStore, storeName } from "./modelstore.js";
-ort.env.wasm.wasmPaths = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/";
 const DECODER_START = 13764; // "▁"
 const EOS = 3;
 const MAX_LENGTH = 512;
@@ -338,7 +338,7 @@ export class Transcriber {
             const r = await this.transcribeChunk(chunk.audio, {
                 // the partial text has no timings yet: give it the span it likely covers at the pace heard so far, so
                 // it doesn't spread over the whole chunk and then shrink back as tokens arrive
-                language, mode, timestamps, onToken: (text) => onToken?.(segments, { start, end: Math.min(end, start + text.length / rate), text }),
+                language, mode, timestamps, onToken: onToken && ((text) => onToken(segments, { start, end: Math.min(end, start + text.length / rate), text })),
             });
             const seg = { start, end, text: r.text, timing: r.timing, ...(r.language ? { language: r.language } : {}) };
             if (r.words)
@@ -359,4 +359,3 @@ export class Transcriber {
         this.encoder = this.decoder = this.align = this.gpuDecoder = null;
     }
 }
-//# sourceMappingURL=asr.js.map

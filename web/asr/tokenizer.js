@@ -1,3 +1,4 @@
+// Adapted for Podcast Transcriber from rjwittams/earshot (Apache-2.0). See LICENSE.
 // Minimal decode-only tokenizer: "▁" -> space, <0xXX> byte fallback, skip special tokens.
 export class Tokenizer {
     vocab;
@@ -35,4 +36,3 @@ export class Tokenizer {
         return text.startsWith(" ") ? text.slice(1) : text;
     }
 }
-//# sourceMappingURL=tokenizer.js.map

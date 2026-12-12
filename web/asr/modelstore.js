@@ -1,3 +1,4 @@
+// Adapted for Podcast Transcriber from rjwittams/earshot (Apache-2.0). See LICENSE.
 // Model files on this device: which files a model needs here, where they are stored, and fetching them.
 // No ONNX Runtime here, so the page can ask what's stored without loading it.
 export const LANGUAGES = ["ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh"];
@@ -226,4 +227,3 @@ export async function fetchCached(url, hash, onProgress) {
     }
     return { buf, source: "network" };
 }
-//# sourceMappingURL=modelstore.js.map

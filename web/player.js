@@ -1,0 +1,505 @@
+// Shared by the WebGPU app and the standalone, network-free episode export.
+const icons = {
+    play: '<path d="M6 4.7Q6 3 7.6 3.8L20 11q1.5 1 0 2L7.6 20.2Q6 21 6 19.3Z" fill="currentColor" stroke="none"/>',
+    pause: '<path d="M6 4h4v16H6zm8 0h4v16h-4z" fill="currentColor" stroke="none"/>',
+    next: '<path d="M5 5v14l10-7zM18 5v14" fill="currentColor"/>',
+    prev: '<path d="M19 5v14L9 12zM6 5v14" fill="currentColor"/>',
+    back: '<path d="M4 10a9 9 0 1 0 2-4L4 8m0-5v5h5"/><text x="12" y="15.8" text-anchor="middle">15</text>',
+    ahead: '<path d="M20 10a9 9 0 1 1-2-4l2 2m0-5v5h-5"/><text x="12" y="15.8" text-anchor="middle">30</text>',
+    notes: '<rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 8h8M8 12h8M8 16h4"/>',
+    moon: '<path d="M20.9 13A9 9 0 0 1 11 3a9 9 0 1 0 9.9 10Z"/>',
+    sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1 1m12 12 1 1M5 19l1-1M18 6l1-1"/>',
+    search: '<circle cx="10.5" cy="10.5" r="6.8"/><path d="m16 16 5 5"/>',
+    down: '<path d="m6 9 6 6 6-6"/>',
+    up: '<path d="m6 15 6-6 6 6"/>',
+    close: '<path d="m6 6 12 12M6 18 18 6"/>',
+    sound: '<path d="M3 9h4l5-4v14l-5-4H3zM16 8q4 4 0 8m3-11q7 7 0 14"/>',
+    mute: '<path d="M3 9h4l5-4v14l-5-4H3zM16 10l5 5m0-5-5 5"/>',
+    wave: '<path stroke-width="2.9" d="M2 10v4M7 6v12M12 2v20M17 7v10M22 10v4"/>',
+    folder: '<path d="M3 18V6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v1M3 19l3-7h16l-3 8H4z"/>',
+};
+const icon = name => `<svg viewBox="0 0 24 24" aria-hidden="true">${icons[name]}</svg>`;
+const button = (id, label, glyph = id) =>
+    `<button type="button" data-id="${id}" aria-label="${label}" title="${label}">${icon(glyph)}</button>`;
+const clock = seconds => {
+    const t = Math.max(0, Math.floor(seconds || 0));
+    const pad = n => String(n).padStart(2, '0');
+    return (t >= 3600 ? Math.floor(t / 3600) + ':' : '') + pad(Math.floor(t / 60) % 60) + ':' + pad(t % 60);
+};
+
+// Index of the last entry that has started, including seeks into gaps.
+function findTime(items, time) {
+    let lo = 0, hi = items.length;
+    while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (items[mid].start <= time) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo - 1;
+}
+
+export function createPlayer(root, onTools) {
+    root.classList.add('episode-player');
+    root.innerHTML = `
+    <audio preload="auto"></audio>
+    <header class="mast">
+        <div class="brand">${icon('wave')}Podcast Transcriber</div>
+        <div class="actions">
+            ${onTools ? '<button data-id="tools" title="Open episode and settings">' + icon('folder') + '<span>Open episode</span></button>' : ''}
+            ${button('theme', 'Switch theme', 'moon')}
+        </div>
+    </header>
+    <header class="identity">
+        <div class="art">${icon('wave')}<img alt="" hidden></div>
+        <div class="episode-text"><div class="meta"></div><h1></h1>
+        <button data-id="notes">${icon('notes')}Episode notes</button></div>
+    </header>
+    <div class="notice" role="status" hidden></div>
+    <nav aria-label="Episode sections">
+        <button data-id="read" aria-pressed="true">Transcript</button>
+        <button data-id="browse" aria-pressed="false">Chapters</button>
+    </nav>
+    <section class="chapters">
+        <div class="section-head"><h2>Chapters</h2><span class="count"></span></div>
+        <div class="chapter-list"></div>
+    </section>
+    <section class="transcript">
+        <div class="section-head">
+            <h2>Transcript</h2>
+            <div class="find">${icon('search')}<input type="search" placeholder="Search transcript" aria-label="Search transcript">
+                <div class="matches" hidden><span aria-live="polite"></span>${button('up','Previous match')}${button('down','Next match')}${button('clear','Clear search','close')}</div>
+            </div>
+            <button data-id="follow" aria-pressed="true" title="Keep the current passage in view">Follow <i></i></button>
+        </div>
+        <div class="reader" tabindex="0" aria-label="Episode transcript"></div>
+    </section>
+    <dialog class="notes" aria-label="Episode notes"><div><h2>Episode notes</h2>${button('close','Close notes')}</div><p></p></dialog>
+    <dialog class="expanded" aria-label="Now playing">
+        <div class="grabber"></div>
+        <div class="drawer-head">${button('collapse','Close Now Playing','down')}<h2>Now playing</h2></div>
+    </dialog>
+    <footer class="bar-slot">
+        <div class="deck" role="region" aria-label="Playback controls">
+            <button class="track" data-id="expand" aria-label="Open Now Playing" title="Open Now Playing">
+                <span class="art">${icon('wave')}<img alt="" hidden></span>
+                <span class="track-text"><b></b><small></small></span>
+            </button>
+            <div class="transport">
+                <div class="controls">
+                    ${button('prev', 'Previous chapter')}${button('back', 'Back 15 seconds')}
+                    ${button('play', 'Play')}${button('ahead', 'Forward 30 seconds')}${button('next', 'Next chapter')}
+                </div>
+                <div class="times">
+                    <span>00:00</span>
+                    <div class="timeline">
+                        <div class="rail"></div><div class="pins"></div><i class="thumb"></i>
+                        <input type="range" aria-label="Seek through episode" step="1" min="0" value="0">
+                        <output hidden></output>
+                    </div>
+                    <span>−00:00</span>
+                </div>
+            </div>
+            <div class="extras">
+                <label class="rate" title="Playback speed"><span>1×</span><select aria-label="Playback speed">
+                    ${[.5,.75,1,1.1,1.25,1.5,1.75,2,2.5,3].map(r => `<option ${r === 1 ? 'selected' : ''} value="${r}">${r}×</option>`).join('')}
+                </select></label>
+                <div class="volume">${button('sound', 'Mute')}<input aria-label="Volume" type="range" min="0" max="1" value="1" step=".01"></div>
+                ${button('enlarge','Expand player','up')}
+            </div>
+        </div>
+    </footer>`;
+    const $ = selector => root.querySelector(selector);
+    const btn = id => $(`[data-id="${id}"]`);
+    const audio = $('audio'), reader = $('.reader'), list = $('.chapter-list');
+    const seek = $('.timeline input'), hover = $('output');
+    const search = $('.find input'), matches = $('.matches');
+    let entries = [], chapters = [], show = '', duration = 0, resumeFollow = false;
+    let active = -1, chapter = -1, follow = true, hits = [], hit = -1, frame;
+    let dark = false;
+    function theme() {
+        root.classList.toggle('dark', dark);
+        btn('theme').innerHTML = icon(dark ? 'sun' : 'moon');
+    }
+    theme();
+    btn('theme').onclick = () => { dark = !dark; theme(); };
+    if (onTools) btn('tools').onclick = onTools;
+    btn('notes').onclick = () => $('.notes').showModal();
+    btn('close').onclick = () => $('.notes').close();
+    $('.notes').onclick = e => { if (e.target === $('.notes')) $('.notes').close(); };
+
+    function tab(browse) {
+        root.classList.toggle('browsing', browse);
+        btn('read').setAttribute('aria-pressed', !browse);
+        btn('browse').setAttribute('aria-pressed', browse);
+        if (!browse && follow) reveal(entries[active]?.el);
+        if (browse) reveal(chapters[chapter]?.el, list);
+    }
+    btn('read').onclick = () => tab(false);
+    btn('browse').onclick = () => tab(true);
+
+    // Both layouts use the same audio element, controls, and keyboard focus targets.
+    const drawer = $('.expanded'), deck = $('.deck');
+    function expand() {
+        drawer.append(deck);
+        btn('expand').disabled = true;
+        drawer.showModal();
+        btn('collapse').focus();
+    }
+    btn('expand').onclick = btn('enlarge').onclick = expand;
+    btn('collapse').onclick = () => drawer.close();
+    drawer.onclick = e => {
+        const bounds = drawer.getBoundingClientRect();
+        if (e.target === drawer && (e.clientY < bounds.top || e.clientX < bounds.left || e.clientX > bounds.right))
+            drawer.close();
+    };
+    let dragY = null;
+    drawer.onpointerdown = e => {
+        if (!e.isPrimary || e.button !== 0 || e.target.closest('button, input, select')) return;
+        if (!e.target.closest('.grabber, .drawer-head')) return;
+        dragY = e.clientY;
+        drawer.setPointerCapture(e.pointerId);
+    };
+    drawer.onpointermove = e => {
+        if (dragY !== null && e.isPrimary) drawer.style.translate = '0 ' + Math.max(0, e.clientY - dragY) + 'px';
+    };
+    drawer.onpointercancel = drawer.onpointerup = e => {
+        if (dragY === null || !e.isPrimary) return;
+        if (e.type === 'pointerup' && e.clientY - dragY > 65) drawer.close();
+        drawer.style.translate = '';
+        dragY = null;
+    };
+    drawer.onclose = () => {
+        dragY = null;
+        drawer.style.translate = '';
+        $('.bar-slot').append(deck);
+        btn('expand').disabled = false;
+        btn('expand').focus();
+    };
+
+    const track = $('.timeline'), elapsed = $('.times span'), remaining = $('.times span:last-child');
+    let preview = null;
+    function position(time) {
+        const percent = duration ? Math.min(100, time / duration * 100) : 0;
+        track.style.setProperty('--position', percent + '%');
+        if (elapsed.textContent !== clock(time)) elapsed.textContent = clock(time);
+        const left = '−' + clock(duration - time);
+        if (remaining.textContent !== left) remaining.textContent = left;
+        seek.setAttribute('aria-valuetext', clock(time) + ' of ' + clock(duration));
+    }
+    function timeline() {
+        seek.max = duration;
+        seek.disabled = !duration;
+        $('.pins').replaceChildren();
+        for (const c of chapters) {
+            if (!c.start || !duration) continue;
+            const pin = document.createElement('i');
+            if (c.start >= duration) continue;
+            pin.style.left = (100 * c.start / duration) + '%';
+            $('.pins').append(pin);
+        }
+        position(preview ?? audio.currentTime);
+    }
+    audio.onloadedmetadata = () => {
+        if (Number.isFinite(audio.duration)) duration = audio.duration;
+        timeline();
+        sync(true);
+    };
+    seek.oninput = () => { preview = Number(seek.value); position(preview); };
+    seek.onchange = () => {
+        hover.hidden = true;
+        const time = Number(seek.value);
+        preview = null;
+        jump(time, false);
+    };
+    seek.onpointercancel = seek.onblur = () => { preview = null; sync(); };
+    seek.onpointermove = e => {
+        const frac = Math.max(0, Math.min(1, e.offsetX / seek.clientWidth));
+        const time = duration * frac;
+        hover.textContent = clock(time) + (chapters.length ? ' · ' + (chapters[findTime(chapters, time)]?.title || '') : '');
+        hover.hidden = false;
+        hover.style.left = Math.max(0, Math.min(seek.clientWidth - hover.offsetWidth, frac * seek.clientWidth - hover.offsetWidth/2)) + 'px';
+    };
+    seek.onpointerleave = () => { hover.hidden = true; };
+    function reveal(el, pane = reader, center = false) {
+        if (!el || !pane.clientHeight) return;
+        const top = el.getBoundingClientRect().top - pane.getBoundingClientRect().top;
+        if (center || top < 18 || top + el.offsetHeight > pane.clientHeight - 30)
+            pane.scrollTop += top - pane.clientHeight * .32;
+    }
+    function following(value) {
+        follow = value;
+        btn('follow').setAttribute('aria-pressed', follow);
+        if (follow) reveal(entries[active]?.el, reader, true);
+    }
+    btn('follow').onclick = () => following(!follow);
+    for (const event of ['wheel','touchmove']) reader.addEventListener(event, () => following(false), { passive: true });
+    reader.onkeydown = e => {
+        if (['PageUp','PageDown','ArrowUp','ArrowDown','Home','End'].includes(e.key)) following(false);
+    };
+    function sync(force = false) {
+        const time = audio.currentTime;
+        if (preview === null) {
+            seek.value = time;
+            position(time);
+        }
+        const ci = findTime(chapters, time);
+        if (ci !== chapter || force) {
+            chapters[chapter]?.el.removeAttribute('aria-current');
+            chapter = ci;
+            $('.track-text small').textContent = [chapters[ci]?.title, show].filter(Boolean).join(' · ');
+            chapters[ci]?.el.setAttribute('aria-current','true');
+            reveal(chapters[ci]?.el, list);
+            btn('prev').hidden = btn('next').hidden = !chapters.length;
+            btn('next').disabled = ci >= chapters.length - 1;
+        }
+        const idx = findTime(entries, time);
+        if (idx !== active || force) {
+            entries[active]?.el.classList.remove('now');
+            entries[active]?.sentence.classList.remove('current');
+            active = idx;
+            const entry = entries[idx];
+            entry?.el.classList.add('now');
+            entry?.sentence.classList.add('current');
+            if (follow || force) reveal(entry?.el, reader, force);
+            if (force && idx < 0) reader.scrollTop = 0;
+        }
+    }
+    function status(message = '') {
+        $('.notice').hidden = !message;
+        $('.notice').textContent = message;
+    }
+    function play() {
+        audio.play().catch(err => {
+            if (err.name !== 'AbortError') status('Audio could not play. Try reloading the episode.');
+        });
+    }
+    function jump(seconds, start = true) {
+        audio.currentTime = Math.max(0, Math.min(seconds, duration));
+        sync(true);
+        if (start) play();
+    }
+    function playState() {
+        cancelAnimationFrame(frame);
+        const paused = audio.paused;
+        btn('play').innerHTML = icon(paused ? 'play' : 'pause');
+        btn('play').title = paused ? 'Play' : 'Pause';
+        btn('play').setAttribute('aria-label', btn('play').title);
+        root.classList.toggle('playing', !paused);
+        let last = 0;
+        function tick(now) {
+            if (now-last > 65) { sync(); last = now; }
+            if (!audio.paused) frame = requestAnimationFrame(tick);
+        }
+        if (!paused) frame = requestAnimationFrame(tick);
+        sync();
+    }
+    audio.onplay = audio.onpause = audio.onended = playState;
+    audio.onseeked = () => sync();
+    audio.onerror = () => status('This audio could not be loaded.');
+    btn('play').onclick = () => audio.paused ? play() : audio.pause();
+    btn('prev').onclick = () => {
+        const current = chapters[chapter]?.start ?? 0;
+        jump(audio.currentTime - current > 3 ? current : chapters[chapter-1]?.start ?? 0, false);
+    };
+    btn('next').onclick = () => jump(chapters[chapter+1]?.start ?? duration, false);
+    btn('back').onclick = () => jump(audio.currentTime - 15, false);
+    btn('ahead').onclick = () => jump(audio.currentTime + 30, false);
+    $('.rate select').onchange = e => {
+        audio.defaultPlaybackRate = audio.playbackRate = Number(e.target.value);
+        $('.rate span').textContent = e.target.value + '×';
+    };
+    btn('sound').onclick = () => {
+        if (!audio.volume) { audio.volume = 1; audio.muted = false; }
+        else audio.muted = !audio.muted;
+    };
+    $('.volume input').oninput = e => { audio.muted = false; audio.volume = Number(e.target.value); };
+    audio.onvolumechange = () => {
+        const off = audio.muted || !audio.volume;
+        btn('sound').innerHTML = icon(off ? 'mute' : 'sound');
+        btn('sound').title = off ? 'Unmute' : 'Mute';
+        btn('sound').setAttribute('aria-label', btn('sound').title);
+        $('.volume input').value = off ? 0 : audio.volume;
+    };
+    document.addEventListener('keydown', e => {
+        if (root.hidden || $('.notes').open || drawer.open) return;
+        if (e.target.closest('input,select,button,dialog') || e.ctrlKey || e.metaKey || e.altKey) return;
+        if (e.key === ' ') { e.preventDefault(); btn('play').click(); }
+    });
+
+    function showHit(step) {
+        if (hits.length) {
+            hits[hit]?.classList.remove('selected');
+            hit = (hit + step + hits.length) % hits.length;
+            hits[hit].classList.add('selected');
+            reveal(hits[hit], reader, true);
+        }
+        $('.matches span').textContent = hits.length ? (hit+1) + '/' + hits.length : 'No matches';
+        btn('up').disabled = btn('down').disabled = !hits.length;
+    }
+    function find() {
+        for (const el of reader.querySelectorAll('.match')) el.classList.remove('match','selected');
+        const q = search.value.trim().toLowerCase().replace(/\s+/g, ' ');
+        hits = [];
+        hit = -1;
+        if (q && matches.hidden) resumeFollow = follow;
+        if (!q && !matches.hidden && resumeFollow) following(true);
+        matches.hidden = !q;
+        if (!q) return;
+        following(false);
+        const text = entries.map(w => w.el.textContent.toLowerCase()).join(' ');
+        let offset = 0, i = 0;
+        for (let pos = text.indexOf(q); pos >= 0; pos = text.indexOf(q, pos+q.length)) {
+            while (i < entries.length && offset + entries[i].el.textContent.toLowerCase().length <= pos)
+                offset += entries[i++].el.textContent.toLowerCase().length + 1;
+            hits.push(entries[i].el);
+            let p = offset;
+            for (let j = i; j < entries.length && p < pos+q.length; j++) {
+                entries[j].el.classList.add('match');
+                p += entries[j].el.textContent.toLowerCase().length + 1;
+            }
+        }
+        showHit(1);
+    }
+    search.oninput = find;
+    search.onkeydown = e => {
+        if (e.key === 'Enter') showHit(e.shiftKey ? -1 : 1);
+        if (e.key === 'Escape') btn('clear').click();
+    };
+    btn('clear').onclick = () => { search.value = ''; find(); search.focus(); };
+    btn('up').onclick = () => showHit(-1);
+    btn('down').onclick = () => showHit(1);
+
+    function appendTurns(turns) {
+        const frag = document.createDocumentFragment();
+        for (const t of turns) {
+            if (!t.words?.length) continue;
+            let row, paragraph, sentence, count = 0;
+            const name = t.speaker_name || (t.speaker != null ? 'Speaker ' + t.speaker : '');
+            for (const w of t.words) {
+                if (!row || count >= 85 || (count >= 46 && !sentence)) {
+                    row = document.createElement('article');
+                    const ts = document.createElement('button');
+                    ts.textContent = clock(w.start);
+                    ts.dataset.at = w.start;
+                    ts.title = 'Play from ' + ts.textContent;
+                    const body = document.createElement('div');
+                    const speaker = document.createElement('strong');
+                    speaker.textContent = name;
+                    speaker.className = 'voice v' + (Number(t.speaker) % 4);
+                    if (name) body.append(speaker);
+                    paragraph = document.createElement('p');
+                    body.append(paragraph);
+                    row.append(ts, body);
+                    frag.append(row);
+                    count = 0;
+                    sentence = null;
+                }
+                if (!sentence) {
+                    sentence = document.createElement('span');
+                    paragraph.append(sentence);
+                }
+                const el = document.createElement('span');
+                el.textContent = w.text;
+                el.dataset.at = w.start;
+                el.title = 'Play from ' + clock(w.start);
+                if (count++) sentence.append(' ');
+                sentence.append(el);
+                entries.push({ start: w.start, el, sentence });
+                if (/[.!?]["'”’)]?$/.test(w.text)) sentence = null;
+            }
+        }
+        reader.append(frag);
+        if (search.value) find();
+        sync();
+    }
+    reader.onclick = e => {
+        const word = e.target.closest('[data-at]');
+        if (word && !window.getSelection()?.toString()) {
+            following(true);
+            jump(Number(word.dataset.at));
+        }
+    };
+    function transcript(turns = [], empty = 'Waiting for transcript…') {
+        entries = [];
+        active = -1;
+        reader.replaceChildren();
+        if (!turns.length) {
+            const msg = document.createElement('p');
+            msg.className = 'empty';
+            msg.textContent = empty;
+            reader.append(msg);
+        }
+        appendTurns(turns);
+    }
+    function setChapters(items, empty = 'Waiting for chapters…') {
+        chapter = -1;
+        list.replaceChildren();
+        $('.count').textContent = items.length || '';
+        chapters = items.map(item => {
+            const el = document.createElement('button');
+            const body = document.createElement('div');
+            const title = document.createElement('b');
+            title.textContent = item.title;
+            body.append(title);
+            if (item.summary) {
+                const summary = document.createElement('small');
+                summary.textContent = item.summary;
+                body.append(summary);
+            }
+            const time = document.createElement('time');
+            time.textContent = clock(Math.round(item.startTime));
+            el.append(time, body);
+            el.onclick = () => { tab(false); following(true); jump(item.startTime); };
+            list.append(el);
+            return { start: item.startTime, title: item.title, el };
+        });
+        if (!items.length) {
+            const msg = document.createElement('p');
+            msg.className = 'empty';
+            msg.textContent = empty;
+            list.append(msg);
+        }
+        timeline();
+        sync();
+    }
+    function load(data) {
+        audio.pause();
+        duration = data.duration || 0;
+        preview = null;
+        show = data.show || '';
+        $('.track-text b').textContent = data.title;
+        status();
+        search.value = '';
+        matches.hidden = true;
+        hits = [];
+        audio.src = data.src;
+        for (const image of root.querySelectorAll('.art img')) {
+            image.hidden = !data.art;
+            image.onerror = () => { image.hidden = true; };
+            if (data.art) image.src = data.art;
+            else image.removeAttribute('src');
+        }
+        $('h1').textContent = data.title;
+        document.title = data.title + ' · Podcast Transcriber';
+        $('.meta').replaceChildren();
+        for (const value of [data.show, data.number && 'Episode ' + data.number, data.date].filter(Boolean)) {
+            const part = document.createElement('span');
+            part.textContent = value;
+            $('.meta').append(part);
+        }
+        btn('notes').hidden = !data.notes;
+        $('.notes p').textContent = data.notes || '';
+        transcript(data.turns);
+        setChapters(data.chapters || []);
+        following(true);
+        reader.scrollTop = list.scrollTop = 0;
+        tab(false);
+        sync(true);
+    }
+    return {
+        load, transcript, setChapters, status,
+        append(turn) { reader.querySelector('.empty')?.remove(); appendTurns([turn]); },
+        pause() { audio.pause(); },
+        refresh() { sync(true); }
+    };
+}

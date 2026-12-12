@@ -557,7 +557,7 @@ document.getElementById("ep-meta").textContent = `${fmt(DATA.meta.audio_seconds)
 
 const stats = [
   { label: "1. Transcribe", val: `${Math.round(DATA.meta.transcribe_seconds / 60)}m ${Math.round(DATA.meta.transcribe_seconds % 60)}s`, meta: DATA.meta.transcribe_model },
-  { label: "2. Diarize (Metal)", val: `${DATA.meta.diarize_seconds.toFixed(1)}s`, meta: `${DATA.diarization.segments.length} segs · ${Object.keys(DATA.diarization.talk_time).length} speakers` },
+  { label: "2. Diarize", val: `${DATA.meta.diarize_seconds.toFixed(1)}s`, meta: `${DATA.diarization.segments.length} segs · ${Object.keys(DATA.diarization.talk_time).length} speakers` },
   { label: "3. Combine", val: `${DATA.turns.length} turns`, meta: `${DATA.meta.word_count.toLocaleString()} timed words` },
   { label: "4. Correct", val: `${DATA.edits.applied.length} edits`, meta: `${DATA.meta.correct_adapter} (${DATA.meta.correct_model}) · ${DATA.meta.correct_seconds.toFixed(0)}s` },
 ];
@@ -616,7 +616,7 @@ function speakerPills(named) {
   const ids = Object.keys(DATA.diarization.talk_time).sort((a, b) => Number(a) - Number(b));
   let html = `<button class="pill ${state.speaker === "all" ? "active" : ""}" data-spk="all">All</button>`;
   for (const id of ids) {
-    const label = named && DATA.speakers[id] ? DATA.speakers[id].name : `Speaker ${id}`;
+    const label = id === "-1" ? "Unknown speaker" : named && DATA.speakers[id] ? DATA.speakers[id].name : `Speaker ${id}`;
     html += `<button class="pill ${state.speaker === id ? "active" : ""}" data-spk="${id}"><span class="dot spk-${Number(id) % 6}"></span>${esc(label)}</button>`;
   }
   return html;
@@ -811,7 +811,7 @@ function render() {
       <div class="turn${t.isAd ? " turn-ad" : ""}">
         <div class="turn-head">
           <span class="dot spk-${t.speaker}"></span>
-          <span class="spk-name">Speaker ${t.speaker}</span>
+          <span class="spk-name">${t.speaker === -1 ? "Unknown speaker" : "Speaker " + t.speaker}</span>
           <span class="ts">[${fmt(t.start)} &ndash; ${fmt(t.end)}]</span>
           ${adBadgesHtml(t)}
           <span class="turn-id">#${t.idx}</span>
@@ -1027,8 +1027,12 @@ def main():
     args = parser.parse_args()
 
     tr = json.loads(Path(args.transcript).read_text())
-    diar = json.loads(Path(args.diarization).read_text())
     comb = json.loads(Path(args.combined).read_text())
+    diar_path = Path(args.diarization)
+    if comb.get("speaker_recovery", {}).get("status") == "recovered":
+        from speaker_recovery import recovered_path
+        diar_path = recovered_path(args.combined)
+    diar = json.loads(diar_path.read_text())
     corr = json.loads(Path(args.corrected).read_text())
     edits = json.loads(Path(args.edits).read_text())
     ch_data = json.loads(Path(args.chapters).read_text()) if args.chapters else None

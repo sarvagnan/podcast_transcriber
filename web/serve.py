@@ -11,20 +11,25 @@ alongside CDN/HuggingFace fetches.
 """
 
 import argparse
+import http.client
 import ipaddress
 import json
 import mimetypes
-import os
 import posixpath
 import re
 import socket
+import sys
 import urllib.parse
-import urllib.request
+import ssl
+from contextlib import contextmanager
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT))
+from pipeline.build_player import episode_data
+
 WEB_DIR = REPO_ROOT / "web"
 SAMPLES_DIR = REPO_ROOT / "runs" / "podcasts"
 
@@ -50,19 +55,71 @@ mimetypes.add_type("application/octet-stream", ".data")
 mimetypes.add_type("application/octet-stream", ".bin")
 
 
-def _is_private_host(hostname: str) -> bool:
-    h = (hostname or "").strip().lower().strip("[]")
-    if not h or h in ("localhost",) or h.endswith((".localhost", ".local", ".internal")):
-        return True
+MAX_FEED = 10 * 1024 * 1024
+MAX_AUDIO = 512 * 1024 * 1024
+
+
+class PodcastError(Exception):
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
+
+
+@contextmanager
+def _connect(url):
+    """Resolve once per hop and connect only to a checked public address."""
+    parsed = urlsplit(url)
+    host = parsed.hostname
+    if not host or parsed.scheme not in ("https", "http") or parsed.username is not None:
+        raise PodcastError(400, "Enter an HTTP or HTTPS podcast URL.")
+    if parsed.port not in (None, 80, 443):
+        raise PodcastError(400, "Only standard HTTP and HTTPS ports are supported.")
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    addresses = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    for *_, addr in addresses:
+        ip = ipaddress.ip_address(addr[0])
+        if not ip.is_global or ip.is_multicast:
+            raise PodcastError(403, "Only public podcast hosts are supported.")
+
+    # Keep the original host for the HTTP Host header and TLS verification.
+    cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+    conn = cls(host, port, timeout=30)
+    for *_, addr in addresses:
+        try:
+            conn.sock = socket.create_connection((addr[0], port), timeout=30)
+            break
+        except OSError:
+            continue
+    if not conn.sock:
+        raise PodcastError(502, "Could not reach the podcast host.")
     try:
-        infos = socket.getaddrinfo(h, None)
-    except OSError:
-        return False
-    for info in infos:
-        ip = ipaddress.ip_address(info[4][0])
-        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
-            return True
-    return False
+        if parsed.scheme == "https":
+            conn.sock = ssl.create_default_context().wrap_socket(conn.sock, server_hostname=host)
+        path = parsed.path or "/"
+        if parsed.query:
+            path += "?" + parsed.query
+        conn.request("GET", urllib.parse.quote(path, safe="/?%&=+;:@!$'()*,~-[]"), headers={
+            "User-Agent": "PodcastTranscriber/1.0",
+            "Accept-Encoding": "identity",
+        })
+        with conn.getresponse() as response:
+            yield response
+    finally:
+        conn.close()
+
+
+@contextmanager
+def _fetch(url):
+    for _ in range(9):
+        with _connect(url) as response:
+            if response.status == 200:
+                yield response, url
+                return
+            if response.status in (301, 302, 303, 307, 308) and response.getheader("Location"):
+                url = urllib.parse.urljoin(url, response.getheader("Location"))
+            else:
+                raise PodcastError(502, f"Podcast host returned HTTP {response.status}.")
+    raise PodcastError(502, "Too many redirects from the podcast host.")
 
 
 class Handler(SimpleHTTPRequestHandler):
@@ -81,48 +138,101 @@ class Handler(SimpleHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _handle_rss_proxy(self, query: str) -> None:
-        raw_url = (parse_qs(query).get("url") or [""])[0].strip()
-        if not raw_url:
-            return self._send_json(400, {"error": "Missing required query parameter: url"})
-        parsed = urllib.parse.urlparse(raw_url)
-        if parsed.scheme not in ("http", "https"):
-            return self._send_json(400, {"error": "Only http:// and https:// feed URLs are allowed"})
-        if parsed.port not in (None, 80, 443):
-            return self._send_json(400, {"error": "Non-standard ports are not allowed"})
-        if _is_private_host(parsed.hostname or ""):
-            return self._send_json(403, {"error": "Private or loopback hosts are not allowed"})
-        req = urllib.request.Request(
-            raw_url,
-            headers={
-                "User-Agent": "podcast-transcripts-web/1.0",
-                "Accept": "application/rss+xml, application/xml, text/xml;q=0.9, */*;q=0.1",
-            },
-        )
+    def _podcast(self, url, *, audio=False):
+        started = False
         try:
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                final_host = urllib.parse.urlparse(resp.geturl()).hostname or ""
-                if _is_private_host(final_host):
-                    return self._send_json(403, {"error": "Redirect to private host blocked"})
-                data = resp.read(10 * 1024 * 1024 + 1)
-        except Exception as exc:
-            return self._send_json(502, {"error": f"Failed to fetch RSS feed: {exc}"})
-        if len(data) > 10 * 1024 * 1024:
-            return self._send_json(413, {"error": "RSS feed exceeds 10 MB limit"})
-        head = data[:1024].decode("utf-8", errors="ignore")
-        if not re.search(r"<(?:rss|feed|\?xml)\b", head, re.I):
-            return self._send_json(422, {"error": "URL did not return an RSS or XML document"})
-        self.send_response(200)
-        self.send_header("Content-Type", "application/xml; charset=utf-8")
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
+            with _fetch(url) as (response, final_url):
+                kind = response.headers.get_content_type()
+                if audio:
+                    if (response.getheader("Content-Type") and kind.startswith("text/")) or kind in ("application/json", "application/xml", "application/rss+xml"):
+                        raise PodcastError(422, "The episode link did not return audio.")
+                    length = response.length
+                    if length is not None and length > MAX_AUDIO:
+                        raise PodcastError(413, "This episode exceeds the 512 MiB download limit.")
+                    chunk = response.read(65536)
+                    if not chunk or chunk.lstrip().lower().startswith((b"<!doctype", b"<html", b"<?xml")):
+                        raise PodcastError(422, "The episode link did not return audio.")
+                    # Frame streams without a size so an interrupted download isn't mistaken
+                    # for a complete episode by the browser.
+                    if length is None:
+                        self.protocol_version = "HTTP/1.1"
+                    self.send_response(200)
+                    self.send_header("Content-Type", kind if kind.startswith("audio/") else "application/octet-stream")
+                    if length is None:
+                        self.send_header("Transfer-Encoding", "chunked")
+                        self.send_header("Connection", "close")
+                    else:
+                        self.send_header("Content-Length", str(length))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    started = True
+                    sent = 0
+                    while chunk:
+                        sent += len(chunk)
+                        if sent > MAX_AUDIO:
+                            self.close_connection = True
+                            return
+                        if length is None:
+                            self.wfile.write(f"{len(chunk):X}\r\n".encode() + chunk + b"\r\n")
+                        else:
+                            self.wfile.write(chunk)
+                        chunk = response.read(65536)
+                    if length is None:
+                        self.wfile.write(b"0\r\n\r\n")
+                    return
+
+                data = response.read(MAX_FEED + 1)
+                if len(data) > MAX_FEED:
+                    raise PodcastError(413, "This feed exceeds the 10 MB limit.")
+                if not re.search(rb"<(?:rss|feed|\?xml)\b", data[:4096], re.I):
+                    raise PodcastError(422, "This link did not return RSS. Paste the podcast’s feed URL.")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/xml; charset=utf-8")
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("X-Feed-URL", urllib.parse.quote(final_url, safe=""))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                started = True
+                self.wfile.write(data)
+        except PodcastError as exc:
+            self._send_json(exc.status, {"error": str(exc)})
+        except (OSError, ValueError, http.client.HTTPException):
+            if started:
+                self.close_connection = True
+            else:
+                self._send_json(502, {"error": "Could not fetch the podcast. Check the link and try again."})
+
+    def do_POST(self):
+        path = urlsplit(self.path).path
+        if path not in ("/api/rss", "/api/audio"):
+            return self._send_json(404, {"error": "Unknown endpoint."})
+        if self.headers.get_content_type() != "application/json" or self.headers.get("Sec-Fetch-Site") == "cross-site":
+            return self._send_json(403, {"error": "Use the local podcast player."})
+        try:
+            length = int(self.headers.get("Content-Length", 0))
+            if not 0 < length <= 32768:
+                raise ValueError
+            url = json.loads(self.rfile.read(length))["url"]
+            if not isinstance(url, str) or not url.strip():
+                raise ValueError
+        except (ValueError, KeyError, TypeError):
+            return self._send_json(400, {"error": "Enter a podcast URL."})
+        self._podcast(url.strip(), audio=path == "/api/audio")
 
     def do_GET(self):
         parts = urlsplit(self.path)
         clean = unquote(parts.path)
         if clean == "/api/rss":
-            return self._handle_rss_proxy(parts.query)
+            return self._podcast((parse_qs(parts.query).get("url") or [""])[0].strip())
+        if clean.startswith("/api/episodes/"):
+            slug = clean.removeprefix("/api/episodes/")
+            source = (SAMPLES_DIR / slug).resolve()
+            if not slug or source.parent != SAMPLES_DIR.resolve() or source.name != slug:
+                return self._send_json(404, {"error": "Unknown episode"})
+            try:
+                return self._send_json(200, episode_data(source))
+            except (OSError, KeyError, TypeError, ValueError):
+                return self._send_json(404, {"error": "No saved transcript for this episode"})
         if clean == "/api/samples":
             samples = []
             if SAMPLES_DIR.is_dir():
@@ -143,7 +253,8 @@ class Handler(SimpleHTTPRequestHandler):
                             label = f"{title} ({dur_str})" if dur > 0 else title
                         except Exception:
                             pass
-                    samples.append({"slug": d.name, "label": label, "duration": dur})
+                    ready = all((d / "base" / file).is_file() for file in ("corrected.json", "chapters.json"))
+                    samples.append({"slug": d.name, "label": label, "duration": dur, "ready": ready})
                 samples.sort(key=lambda x: x["duration"])
             body = json.dumps(samples).encode("utf-8")
             self.send_response(200)
@@ -165,6 +276,8 @@ class Handler(SimpleHTTPRequestHandler):
         return str(WEB_DIR / (rel or "index.html"))
 
     def log_message(self, fmt, *args):
+        if urlsplit(getattr(self, "path", "")).path in ("/api/rss", "/api/audio"):
+            return  # Private feed and audio URLs can contain access tokens.
         print(f"[web] {self.address_string()} {fmt % args}", flush=True)
 
 
@@ -175,7 +288,7 @@ def main():
     for k, v in MOUNTS.items():
         print(f"mount {k:24s} -> {v}", flush=True)
     srv = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
-    print(f"Serving browser prototype at http://127.0.0.1:{args.port}/", flush=True)
+    print(f"Serving Podcast Transcriber at http://127.0.0.1:{args.port}/", flush=True)
     srv.serve_forever()
 
 

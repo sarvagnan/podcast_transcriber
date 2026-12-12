@@ -1,0 +1,42 @@
+# Browser player
+
+Start the server with `python3 web/serve.py --port 8765` and open [the player](http://127.0.0.1:8765/). The server listens on loopback. Opening the HTML file directly skips the download endpoints and the headers needed for browser workers.
+
+## Choose one episode
+
+Paste a feed URL or type it and press **Load feed**. Search by title or episode number. Selecting a result downloads that episode and starts processing. A feed can list episodes without playable audio.
+
+For a file on disk, expand **Use an audio file**. Optionally add a feed XML file under **Show notes from an RSS file** and enter an episode number or part of the title. Without a selector the first item supplies the notes. Choose **Open player & transcribe**.
+
+## Listen and export
+
+Words appear as speech recognition progresses. Click a word, timestamp or chapter to play from that point. Scroll to read ahead, then turn **Follow** back on to follow playback. Click the artwork in the bottom bar to open **Now playing**. The skip buttons move back 15 seconds or forward 30 seconds.
+
+The time estimate covers speech recognition. Speaker separation runs alongside it and can finish later. Naming, chapter titles and ad checks need additional time. For the final labels and chapters, let those stages finish before exporting.
+
+Choose **Open episode** to return to the start screen, then expand **Processing details and exports**. Download the transcript as Markdown, chapters as Podcasting 2.0 JSON and any ad results as JSON. Use **Back to player** to resume. A refresh, closing the tab or starting another episode can discard results.
+
+## Generation settings
+
+- **Speaker ID** matches voices to names. A speaker number is local to the episode. One voice can be split across IDs, or two people can share one ID. Unclear matches stay numbered. The transcript can misspell names, especially when the feed has no credits.
+- **Generate missing chapters** controls the fallback. The player prefers ID3v2.3 or ID3v2.4 CHAP frames, then a list of at least two increasing timestamps with titles in the notes. Published titles and start times are preserved.
+- **External Ads** checks for sponsor reads and inserted ads. Hiding a detected ad leaves the recording intact.
+- **Diarize** selects the speaker separation backend. WebAssembly uses a smaller quantized model. Other stages may still require WebGPU. If scores freeze, the player retries once and marks unresolved spans as unknown.
+- The default language model is Qwen3 1.7B via WebLLM. Long prompts use shorter excerpts from each voice. If naming fails, chapter titling can continue with numbered speakers.
+
+## Data and network access
+
+The tab downloads runtime code and model files from external providers. It reuses cached model files when browser storage permits. The local server checks the Hugging Face cache for the speech and speaker models first. Clearing site data may trigger a fresh download.
+
+The server receives the feed and selected audio URLs to fetch them from the publisher. Feed artwork may load directly from the publisher. A private feed link can contain an access token. Use the local server or open a file from disk for private material. The [hosted setup](cloudflare.md) uses a Cloudflare Worker for public feeds. Browser transcripts are not saved to the server.
+
+## Troubleshooting
+
+| Problem | What to try |
+| --- | --- |
+| Feed does not load | Use the RSS XML URL instead of a show page. The local proxy supports public HTTP and HTTPS addresses on standard ports. The Worker requires HTTPS. Feeds are limited to 10 MiB. |
+| Episode download fails | Check that the enclosure is accessible and no larger than 512 MiB. Some publishers block proxy downloads. Download the file separately and open it locally. |
+| Model fails to load | Check the WebGPU status in **Generation settings**, available storage and network access. Try a shorter episode or disable optional stages. |
+| No saved episodes appear | **Saved local episodes** is only available on the Python server with a populated `runs/podcasts/<slug>/` directory. Browser sessions do not populate it. |
+
+For a saved episode, put `episode.mp3`, `base/corrected.json` and `base/chapters.json` in its folder. Open `http://127.0.0.1:8765/?episode=<slug>` or select it from the list. See the [CLI guide](cli.md) to produce these files.

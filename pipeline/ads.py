@@ -355,7 +355,7 @@ def _compute_orphan_speakers(sentences: list[dict], duration: float) -> dict[int
     spk_blocks: dict[object, list[list[float]]] = {}
     for s in sentences:
         spk = s["speaker"]
-        if spk is None:
+        if spk is None or spk == -1:
             continue
         dt = max(0.0, s["end"] - s["start"])
         spk_dur[spk] = spk_dur.get(spk, 0.0) + dt

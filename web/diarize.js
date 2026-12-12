@@ -1,7 +1,8 @@
 // Nemotron-3-Diarization in the browser via ONNX Runtime Web (embed.onnx + step_int8.onnx).
 // 1:1 port of the offline chunking + Arrival-Order Speaker Cache (AOSC) from diarize_c/diarize.c.
 import * as ort from "./asr/ort.js";
-import { logMel, SAMPLE_RATE } from "./asr/features.js";
+import { SAMPLE_RATE } from "./asr/features.js";
+import { HOP_SAMPLES, logMelWindow } from "./diar_features.js";
 import { exclusive } from "./asr/ortlock.js";
 import { fetchCached } from "./asr/modelstore.js";
 
@@ -255,11 +256,9 @@ export class Diarizer {
 
     async diarize(audio, { threshold = 0.5, onProgress } = {}) {
         const t0 = performance.now();
-        onProgress?.("Computing 16 kHz log-mel features...", 0.05);
-        let { data: melData, frames: validMelFrames } = logMel(audio, this.melFilters, { normalize: false });
-
-        // Embed all frames via embed.onnx in 80s windows so memory stays bounded on long episodes
-        onProgress?.("Running embed.onnx...", 0.12);
+        // Compute features one embedding window at a time, including context at the edges.
+        const validMelFrames = Math.floor(audio.length / HOP_SAMPLES);
+        if (validMelFrames < 2) throw new Error("audio too short");
         const numEmbeds = Math.ceil(validMelFrames / SUBSAMPLING);
         const allEmbeds = new Float32Array(numEmbeds * D_MODEL);
 
@@ -268,7 +267,9 @@ export class Diarizer {
         for (let m0 = 0; m0 < validMelFrames; m0 += EMBED_WIN_MEL) {
             const m1 = Math.min(validMelFrames, m0 + EMBED_WIN_MEL);
             const sliceFrames = m1 - m0;
-            const featTensor = new ort.Tensor("float32", melData.subarray(m0 * 128, m1 * 128), [1, sliceFrames, 128]);
+            onProgress?.(`Analyzing voices · ${Math.floor(100 * m0 / validMelFrames)}%`, 0.3 * m0 / validMelFrames);
+            const mel = logMelWindow(audio, this.melFilters, m0, m1);
+            const featTensor = new ort.Tensor("float32", mel, [1, sliceFrames, 128]);
             const out = await exclusive(() => this.embedSess.run({ features: featTensor }));
             const emb = out.embeds.data instanceof Float32Array ? out.embeds.data : await out.embeds.getData();
             const nEmb = out.embeds.dims[1];
@@ -277,7 +278,6 @@ export class Diarizer {
             featTensor.dispose?.();
             out.embeds.dispose?.();
         }
-        melData = null; // free ~180 MB per hour before running transformer steps
 
         // Chunked encoding with AOSC speaker cache
         const totalChunks = Math.ceil(numEmbeds / CHUNK_LENGTH);
@@ -325,7 +325,7 @@ export class Diarizer {
             }
             embTensor.dispose?.();
             res.logits.dispose?.();
-            onProgress?.(`Diarizing chunk ${ci + 1}/${totalChunks} (${this.backend})...`, 0.15 + 0.85 * ((ci + 1) / totalChunks));
+            onProgress?.(`Separating speakers · ${ci + 1}/${totalChunks}`, 0.3 + 0.7 * ((ci + 1) / totalChunks));
         }
 
         // Extract speaker segments and talk time
@@ -370,5 +370,25 @@ export class Diarizer {
         await this.embedSess?.release?.().catch(() => {});
         await this.stepSess?.release?.().catch(() => {});
         this.embedSess = this.stepSess = null;
+    }
+}
+
+export async function runDiarization(pcm, options, onProgress) {
+    const start = performance.now();
+    const model = await Diarizer.load({
+        ...options, onProgress: (msg, frac) => onProgress(msg, 0.2 * frac),
+    });
+    try {
+        const loaded = performance.now();
+        const diarRes = await model.diarize(pcm, {
+            onProgress: (msg, frac) => onProgress(msg, 0.2 + 0.8 * frac),
+        });
+        return {
+            diarRes, backend: model.backend, stepFile: model.stepFile,
+            loadMs: loaded - start, runMs: performance.now() - loaded,
+            runStart: performance.timeOrigin + loaded,
+        };
+    } finally {
+        await model.dispose();
     }
 }

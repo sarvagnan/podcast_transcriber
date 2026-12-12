@@ -1,3 +1,4 @@
+// Adapted for Podcast Transcriber from rjwittams/earshot (Apache-2.0). See LICENSE.
 // Hand-written WebGPU decoder for Cohere Transcribe 2 Nano: one command buffer of ~60 dispatches per token.
 //
 // ONNX Runtime spends most of a decoder step on per-node CPU work (shape handling, allocation, bind groups),
@@ -447,4 +448,3 @@ export class GpuDecoder {
         return out;
     }
 }
-//# sourceMappingURL=gpu_decoder.js.map

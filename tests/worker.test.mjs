@@ -1,0 +1,95 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import worker from "../worker/index.js";
+
+const origin = "https://sarvagnan.com";
+const base = origin + "/apps/podcast_transcriber";
+const env = {
+    DOWNLOADS: { limit: async () => ({ success: true }) },
+    ASSETS: { fetch: async request => new Response(new URL(request.url).pathname) },
+};
+function post(path, target, overrides = {}) {
+    return new Request(base + "/api/" + path, {
+        method: "POST",
+        headers: { Origin: origin, "Content-Type": "application/json", Cookie: "local=1", ...overrides },
+        body: JSON.stringify({ url: target }),
+    });
+}
+function upstream(t, handler) {
+    const original = globalThis.fetch;
+    t.after(() => { globalThis.fetch = original; });
+    globalThis.fetch = handler;
+}
+
+test("only the mounted app redirects and resolves assets from the web directory", async () => {
+    const get = path => worker.fetch(new Request(path), env);
+    assert.equal((await get(base)).headers.get("Location"), base + "/");
+    assert.equal((await get(base + "/index.html")).headers.get("Location"), base + "/");
+    assert.equal(await (await get(base + "/asr/features.js")).text(), "/asr/features.js");
+    assert.equal((await get(origin + "/")).status, 404);
+    assert.equal((await get(base + "-other/")).status, 404);
+    assert.equal((await get(base + "/api/rss?url=ignored")).status, 405);
+});
+
+test("feed URLs survive redirects and credentials never go upstream", async t => {
+    const calls = [];
+    upstream(t, async (url, options) => {
+        calls.push([url.href, options]);
+        return calls.length === 1 ? new Response(null, { status: 302, headers: { Location: "/new/rss.xml" } })
+            : new Response("<rss><channel/></rss>");
+    });
+    const res = await worker.fetch(post("rss", "https://pod.example/show"), env);
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get("Cache-Control"), "no-store");
+    assert.equal(decodeURIComponent(res.headers.get("X-Feed-URL")), "https://pod.example/new/rss.xml");
+    assert.equal(calls.length, 2);
+    for (const [, options] of calls) {
+        assert.equal(options.redirect, "manual");
+        assert.deepEqual(Object.keys(options.headers).sort(), ["Accept", "User-Agent"]);
+    }
+});
+
+test("invalid sources, cross-origin requests and excess downloads stop before fetching", async t => {
+    let calls = 0;
+    upstream(t, () => { calls++; throw new Error(); });
+    for (const target of ["http://pod.example", "https://localhost", "https://127.0.0.1", "https://[::1]",
+        "https://u:p@pod.example", origin, "https://foo.local", "https://pod.example:8443"]) {
+        assert.equal((await worker.fetch(post("audio", target), env)).status, 400);
+    }
+    const url = "https://pod.example/audio";
+    assert.equal((await worker.fetch(post("audio", url, { Origin: "https://other.example" }), env)).status, 403);
+    const denied = { DOWNLOADS: { limit: async () => ({ success: false }) } };
+    assert.equal((await worker.fetch(post("audio", url), denied)).status, 429);
+    assert.equal(calls, 0);
+});
+
+test("a redirect is validated before following it", async t => {
+    let calls = 0;
+    upstream(t, () => {
+        calls++;
+        return Response.redirect("https://localhost/redirect");
+    });
+    assert.equal((await worker.fetch(post("rss", "https://pod.example/show"), env)).status, 400);
+    assert.equal(calls, 1);
+});
+
+test("audio streams without forwarding publisher cookies or active documents", async t => {
+    const request = () => worker.fetch(post("audio", "https://pod.example/audio"), env);
+    const replies = [
+        new Response("ID3", { headers: { "Content-Type": "audio/mpeg", "Set-Cookie": "x=y" } }),
+        new Response("<html>404</html>"),
+        new Response("oversize", { headers: { "Content-Length": String(513 * 1024 * 1024) } }),
+    ];
+    upstream(t, () => replies.shift());
+    const audio = await request();
+    assert.equal(audio.headers.get("Content-Type"), "audio/mpeg");
+    assert.equal(audio.headers.has("Set-Cookie"), false);
+    assert.equal(await audio.text(), "ID3");
+    assert.equal((await request()).status, 422);
+    assert.equal((await request()).status, 413);
+});
+
+test("the feed limit also applies without a Content-Length header", async t => {
+    upstream(t, () => new Response(new Uint8Array(10 * 1024 * 1024 + 1)));
+    assert.equal((await worker.fetch(post("rss", "https://pod.example/rss"), env)).status, 413);
+});

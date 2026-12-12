@@ -1,0 +1,16 @@
+*.py
+__pycache__/
+*.pyc
+.DS_Store
+.env*
+.dev.vars*
+*.mp3
+*.m4a
+*.flac
+*.wav
+*.ogg
+*.opus
+*.onnx
+*.onnx.data
+*.safetensors
+*.gguf

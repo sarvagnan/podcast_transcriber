@@ -1,3 +1,4 @@
+// Adapted for Podcast Transcriber from rjwittams/earshot (Apache-2.0). See LICENSE.
 // Log-mel features matching transformers' CohereAsrFeatureExtractor (without dither).
 // Input: 16 kHz mono Float32Array. Output: { data: Float32Array(frames * 128), frames }.
 export const SAMPLE_RATE = 16000;
@@ -162,4 +163,3 @@ export function logMel(audio, melFilters, { normalize = true } = {}) {
             out[f * N_MELS + m] = (out[f * N_MELS + m] - mean[m]) * inv[m];
     return { data: out, frames };
 }
-//# sourceMappingURL=features.js.map

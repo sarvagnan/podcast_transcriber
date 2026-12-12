@@ -1,3 +1,4 @@
+// Adapted for Podcast Transcriber from rjwittams/earshot (Apache-2.0). See LICENSE.
 // Word timestamps, ported from transformers' CohereAsrV2Processor.align_word_timestamps:
 // CTC forced alignment of each word's labels on the word timestamp head (80 ms frames), then a dynamic
 // program that refines every word's start/end to 10 ms frames with the word boundary head.
@@ -318,4 +319,3 @@ export function timeWords({ words, labels, repeats }, ctc, S, boundary, frames) 
         return { words: ctcTimed, error: "infeasible word boundary placement; kept CTC times" };
     return { words: wordSpans.map((w, i) => ({ text: w.text, start: placed[i][0] * HOP_S, end: placed[i][1] * HOP_S })), error: null };
 }
-//# sourceMappingURL=align.js.map

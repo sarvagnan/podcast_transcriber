@@ -1,0 +1,278 @@
+[
+  {
+    "case": "a network in the feed and transcript cannot return via a model host suggestion",
+    "show": {"title": "The Dunker Spot", "author": "Yahoo Sports", "description": "From Yahoo Sports."},
+    "notes": "Listen on Yahoo Sports.",
+    "turns": [[0, "Welcome."], [0, "This is Yahoo Sports."]],
+    "proposals": ["Yahoo Sports"],
+    "expected": ["Speaker 0"]
+  },
+  {
+    "case": "paired credits supply the host spelling even if the model picks a publisher",
+    "show": {"title": "The Dunker Spot", "author": "Yahoo Sports"},
+    "notes": "On the NBA side, Nekias Duncan and Steve Jones break down the trade.",
+    "turns": [[0, "I am your host, Nikaias Duncan."], [1, "Thank you."]],
+    "proposals": ["Yahoo Sports", "Steve Jones"],
+    "expected": ["Nekias Duncan", "Steve Jones"]
+  },
+  {
+    "case": "a vowel variant with two matching people stays numbered",
+    "notes": "Hosts: Nekias Duncan and Nikias Duncan",
+    "turns": [[0, "I am your host, Nikaias Duncan."]],
+    "proposals": ["Speaker 0"],
+    "expected": ["Speaker 0"]
+  },
+  {
+    "case": "host attribution in a closing credit and a guest list with job titles",
+    "notes": "Guests:\n- Jane Green , a reporter\n- Lee Brown, a writer\nFurther reading:\n- Red Shoes\nThis episode was hosted by Alex Smith.",
+    "turns": [[0, "I'm Alex Smith. Jane is here."], [1, "Thanks."], [2, "Welcome."]],
+    "proposals": ["Speaker 0", "Speaker 1", "Red Shoes"],
+    "unknown": [0, 1],
+    "expected": ["Alex Smith", "Jane Green", "Speaker 2"]
+  },
+  {
+    "case": "a show title requires a direct introduction and a guest must be introduced",
+    "show": {"title": "Pablo Torre Finds Out"},
+    "title": "A conversation, with Luke Thomas",
+    "notes": "",
+    "turns": [[0, "I am Pablo Torre. We're back with our old pal Luke Thomas."], [1, "Hello."]],
+    "proposals": ["Speaker 0", "Speaker 1"],
+    "unknown": [0, 1],
+    "expected": ["Pablo Torre", "Luke Thomas"]
+  },
+  {
+    "case": "an interview byline supports self-introduction and handoff with different honorifics",
+    "notes": "Brigadier Anil Raman (Retd.) speaks with Prof. Stephanie Anderson.",
+    "turns": [[0, "Welcome to the show."], [1, "I am Brigadier Anil Raman. My guest today is Dr. Stephanie Anderson."], [2, "Thank you."]],
+    "proposals": ["Speaker 0", "Speaker 1", "Speaker 2"],
+    "unknown": [0, 1, 2],
+    "expected": ["Speaker 0", "Anil Raman", "Stephanie Anderson"]
+  },
+  {
+    "case": "editor bylines supply the spellings for both introductions despite a publisher author",
+    "show": {"title": "Deep Drive | Autocar India", "author": "Autocar India"},
+    "notes": "In this episode, Hormazd Sorabjee - Editor, Autocar India - and Ketan Thakkar - Editor, Autocar Professional - discuss the launch.",
+    "turns": [[0, "Welcome to Deep Drive. I'm Horma Swarabji."], [1, "I am Ketan Thakur."]],
+    "proposals": ["Autocar India", "Ketan Thakur"],
+    "expected": ["Hormazd Sorabjee", "Ketan Thakkar"]
+  },
+  {
+    "case": "a publisher suffix cannot reenter as a metadata-backed model guess",
+    "show": {"title": "Deep Drive | Autocar India", "author": "Autocar India"},
+    "notes": "Deep Drive by Autocar India",
+    "turns": [[0, "Welcome."], [0, "Let’s begin."]],
+    "proposals": ["Autocar India"],
+    "expected": ["Speaker 0"]
+  },
+  {
+    "case": "a truncated introduction must have a unique matching credit",
+    "notes": "Hosts: Hormazd Sorabjee and Horman Sorabjee",
+    "turns": [[0, "I'm Horma Swarabji."]],
+    "proposals": ["Speaker 0"],
+    "expected": ["Speaker 0"]
+  },
+  {
+    "case": "a self-introduction beats copied host labels, including contradictory roles",
+    "notes": "Host Alex Cole (https://example.org) with Dr. Lee, Jamie Ross, and Pat Green.",
+    "turns": [[0, "Episode 47."], [1, "I'm your host, Alex Cole. Jamie Ross is here."], [2, "Thanks, Alex."], [1, "We also have Dr. Lee."], [3, "Nice to see you."]],
+    "proposals": ["Alex Cole", "Alex Cole", "Alex Cole", "Alex Cole"],
+    "expected": ["Speaker 0", "Alex Cole", "Jamie Ross", "Speaker 3"]
+  },
+  {
+    "case": "equally unsupported claims have no winner",
+    "notes": "Host Alex Cole",
+    "turns": [[0, "Welcome."], [1, "Thanks."]],
+    "proposals": ["Alex Cole", "Alex Cole"],
+    "expected": ["Speaker 0", "Speaker 1"]
+  },
+  {
+    "case": "two full self introductions cannot assign one name to two IDs",
+    "notes": "Host Alex Cole",
+    "turns": [[0, "I'm Alex Cole."], [1, "My name is Alex Cole."]],
+    "proposals": ["Alex Cole", "Alex Cole"],
+    "expected": ["Speaker 0", "Speaker 1"]
+  },
+  {
+    "case": "a direct question picks the respondent over another voice with the same proposed name",
+    "notes": "Hosts: Casey Liss and John Siracusa",
+    "turns": [[0, "I'm Casey Liss. How is the app doing, John?"], [1, "We just released the update."], [2, "The show is over."]],
+    "proposals": ["Casey Liss", "John Siracusa", "John Siracusa"],
+    "expected": ["Casey Liss", "John Siracusa", "Speaker 2"]
+  },
+  {
+    "case": "a shared first name cannot break a duplicate tie",
+    "notes": "Guests: Jo Lee and Jo Smith",
+    "turns": [[0, "How are you, Jo?"], [1, "Fine."], [2, "Thanks."]],
+    "proposals": ["Speaker 0", "Jo Smith", "Jo Smith"],
+    "expected": ["Speaker 0", "Speaker 1", "Speaker 2"]
+  },
+  {
+    "case": "conflicting replies cannot pick a winner by order or number of turns",
+    "notes": "Guest Alex Cole",
+    "turns": [[0, "Ready, Alex?"], [1, "Yes."], [0, "Any comments, Alex?"], [2, "No."], [2, "Thanks."]],
+    "proposals": ["Speaker 0", "Alex Cole", "Alex Cole"],
+    "expected": ["Speaker 0", "Speaker 1", "Speaker 2"]
+  },
+  {
+    "case": "clip and music labels cannot copy a participant name with different accents or punctuation",
+    "notes": "Host José Peña",
+    "turns": [[0, "I am José Peña."], [1, "Previously on the show."], [2, "La la la."]],
+    "proposals": ["José Peña", "JOSE PENA.", "Jose Peña"],
+    "roles": ["host", "clip", "music"],
+    "expected": ["José Peña", "Clip 1", "Music 2"]
+  },
+  {
+    "case": "mixed responses cannot be assigned to either guest",
+    "notes": "Host Alex Cole with Jamie Ross and Pat Green",
+    "turns": [[0, "I'm Alex Cole. Jamie Ross is here."], [1, "Thanks."], [0, "Pat Green joins us."], [1, "Good morning."]],
+    "proposals": ["Alex Cole", "Pat Green"],
+    "expected": ["Alex Cole", "Speaker 1"]
+  },
+  {
+    "case": "an uncredited model guess cannot supply its own evidence",
+    "notes": "",
+    "turns": [[0, "Let's start."]],
+    "proposals": ["Made Up"],
+    "expected": ["Speaker 0"]
+  },
+  {
+    "case": "a name spoken to someone else must not be assigned to the greeter",
+    "notes": "Hosts: Andy Ihnatko and Florence Ion",
+    "turns": [[0, "Joining us today is my co-host Florence Lyon."], [1, "Good morning, Andy."]],
+    "proposals": ["Andy Ihnatko", "Florence Zion"],
+    "expected": ["Andy Ihnatko", "Florence Ion"]
+  },
+  {
+    "case": "a quote copied into the name field cannot be used as a person's name",
+    "notes": "",
+    "turns": [[0, "I am just going to tell the entire story."]],
+    "proposals": ["just going to tell the entire story"],
+    "expected": ["Speaker 0"]
+  },
+  {
+    "case": "direct introductions in prose support the spelling of interviewer and guest",
+    "late": true,
+    "notes": "Matt Kosinski talks with computer security legend Bruce Schneier.",
+    "turns": [[0, "Tell us your name."], [1, "I'm Bruce Schneier."], [0, "My name is Matt Kaczynski."]],
+    "proposals": ["Speaker 0", "Speaker 1"],
+    "expected": ["Matt Kosinski", "Bruce Schneier"]
+  },
+  {
+    "case": "a credited full-name greeting identifies the respondent",
+    "late": true,
+    "notes": "Guest Jesse Eisenberg",
+    "turns": [[0, "Jesse Eisenberg, thanks for being here."], [1, "Thank you."]],
+    "proposals": ["Speaker 0", "Speaker 1"],
+    "expected": ["Speaker 0", "Jesse Eisenberg"]
+  },
+  {
+    "case": "a guest mentioned in passing does not identify the next speaker",
+    "notes": "Guest Jesse Eisenberg",
+    "turns": [[0, "Jesse Eisenberg, the actor, directed it."], [1, "He did."]],
+    "proposals": ["Speaker 0", "Speaker 1"],
+    "expected": ["Speaker 0", "Speaker 1"]
+  },
+  {
+    "case": "a panel introduction needs a confirming reply or second address",
+    "late": true,
+    "notes": "Scott is back.",
+    "turns": [[0, "Welcome back to our show. I'm Scott McNulty."], [0, "Now introduce Erica Ensign. Hello, Erica."], [1, "Hello, hello. Yes, Erica Ensign, playing Zita."], [0, "Last but not least, Mr. Jason Snell. Hello, Jason."], [2, "Hi, Scott."], [1, "I'm Zita Marestrin."], [2, "I'm Good Wife Anselm."]],
+    "proposals": ["Speaker 0", "Speaker 1", "Speaker 2"],
+    "expected": ["Scott McNulty", "Erica Ensign", "Jason Snell"]
+  },
+  {
+    "case": "unconfirmed character names, a different addressee and unrelated metadata stay numbered",
+    "notes": "Sam Joneson told us the story.",
+    "turns": [[0, "I'm Sam Jones."], [1, "I'm Good Wife Anselm."], [0, "Last but not least, Jamie Ross. Hello, Pat."], [2, "Hey!"]],
+    "proposals": ["Speaker 0", "Speaker 1", "Speaker 2"],
+    "expected": ["Speaker 0", "Speaker 1", "Speaker 2"]
+  },
+  {
+    "case": "consecutive co-host introductions with a show title anchor",
+    "notes": "",
+    "turns": [[0, "This is News Hour. I'm Kelly Hill."], [1, "I'm Mary Beth Jones."], [2, "And I'm Jane Doe."], [3, "We have headlines."], [4, "I'm New England."]],
+    "proposals": ["Speaker 0", "Speaker 1", "Speaker 2", "Speaker 3", "Speaker 4"],
+    "expected": ["Kelly Hill", "Mary Beth Jones", "Jane Doe", "Speaker 3", "Speaker 4"],
+    "show": {"title": "News Hour"}
+  },
+  {
+    "case": "a voice containing two host introductions cannot win either name",
+    "notes": "Hosts: Marques Brownlee, Andrew Manganelli, David Imel",
+    "turns": [[0, "We're your hosts. I'm Marquez. I'm Andrew."], [1, "And I'm David."]],
+    "proposals": ["Speaker 0", "Speaker 1"],
+    "expected": ["Speaker 0", "David Imel"]
+  },
+  {
+    "case": "a credited guest can introduce themselves with an honorific and a middle name",
+    "notes": "Our research features Mary Beth Howard, MD.",
+    "turns": [[0, "I'm Dr. Mary Beth Howard."]],
+    "proposals": ["Speaker 0"],
+    "expected": ["Mary Beth Howard"]
+  },
+  {
+    "case": "a single minor spelling error with a matching surname preserves the feed spelling",
+    "notes": "She interviews philosopher Bennet Helm.",
+    "turns": [[0, "I'm Bennett Helm."]],
+    "proposals": ["Speaker 0"],
+    "expected": ["Bennet Helm"]
+  },
+  {
+    "case": "a credited handoff can follow an intervening comment",
+    "notes": "Hosts: Alex Jones and Myke Hurley",
+    "turns": [[0, "I am joined by my good friend. Mike Hurley."], [1, "Hello."]],
+    "proposals": ["Speaker 0", "Speaker 1"],
+    "expected": ["Speaker 0", "Myke Hurley"]
+  },
+  {
+    "case": "a repeated set of initials must match the introduced name",
+    "notes": "",
+    "turns": [[0, "That is AU, Andrew Unterberger. What's up, AU?"], [1, "Thanks."], [0, "That is PL, Chris Jones. What's up, PL?"], [2, "Hello."]],
+    "proposals": ["Speaker 0", "Speaker 1", "Speaker 2"],
+    "expected": ["Speaker 0", "Andrew Unterberger", "Speaker 2"]
+  },
+  {
+    "case": "a first-name roster still requires a matching address",
+    "show": {"description": "Join Ana, Bert, and Sam every Friday."},
+    "notes": "This week Ana, Bert and Sam are back.",
+    "turns": [[0, "Bert, you were going to say something."], [1, "Yes."], [2, "Sure."]],
+    "proposals": ["Speaker 0", "Speaker 1", "Sam"],
+    "expected": ["Speaker 0", "Bert", "Speaker 2"]
+  },
+  {
+    "case": "uncredited promo hosts and single-name testimonials cannot confirm model guesses",
+    "notes": "",
+    "turns": [[0, "Hey, this is Dan Harris, host of another podcast."], [1, "I'm Chris from Madison."]],
+    "proposals": ["Dan Harris", "Chris"],
+    "expected": ["Speaker 0", "Speaker 1"]
+  },
+  {
+    "case": "an interview sign-off needs a confirming answer",
+    "late": true,
+    "notes": "",
+    "turns": [[0, "Um, Isaac Fitzgerald, thank you for talking with me."], [1, "Roman, thanks for having me on."], [0, "Ben Hill, thank you for the book."], [2, "Next up."]],
+    "proposals": ["Speaker 0", "Speaker 1", "Speaker 2"],
+    "expected": ["Speaker 0", "Isaac Fitzgerald", "Speaker 2"]
+  },
+  {
+    "case": "a byline and second person address require a matching name in the notes",
+    "notes": "Andy and Ben discuss the work of Rebecca Hersher.",
+    "turns": [[0, "And Ben, you were saying?"], [1, "What?"], [0, "Our correspondent Rebecca Hersher, earlier this year, you investigated."], [2, "Yes."]],
+    "proposals": ["Speaker 0", "Speaker 1", "Speaker 2"],
+    "expected": ["Speaker 0", "Speaker 1", "Rebecca Hersher"]
+  },
+  {
+    "case": "a unique shortened name needs repeated addresses and an episode mention",
+    "show": {"author": "Andrew Hunter Murray and James Harkin"},
+    "notes": "This week Andy and James return.",
+    "turns": [[0, "Tell us, Andy?"], [1, "All right."], [0, "Thanks, Andy."], [0, "First up, and that is James."], [2, "My turn."]],
+    "proposals": ["Speaker 0", "James Harkin", "Speaker 2"],
+    "expected": ["Speaker 0", "Andrew Hunter Murray", "James Harkin"]
+  },
+  {
+    "case": "an unconfirmed guest surname can be omitted after a feed-backed welcome and greeting",
+    "notes": "Kylie is our guest.",
+    "turns": [[0, "So welcome, Kylie Example."], [1, "Hello, everyone."]],
+    "proposals": ["Speaker 0", "Speaker 1"],
+    "expected": ["Speaker 0", "Kylie"]
+  }
+]

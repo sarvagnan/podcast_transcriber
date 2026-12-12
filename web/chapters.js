@@ -3,6 +3,35 @@
 
 import { fmtTime } from "./rss.js";
 
+// Match a list of topics, not time references scattered through a paragraph.
+const stamp = String.raw`(?:\d{1,2}:[0-5]\d|\d{1,3}):[0-5]\d(?:\.\d{1,3})?`;
+const timeFirst = new RegExp(String.raw`^[(\[]?(${stamp})(?!:\d)(?:[)\]]|\s+|[-–—:|])\s*(?:[-–—:|]\s*)?(.+)$`);
+const titleFirst = new RegExp(String.raw`^(.+?)\s+(?:[-–—|]\s+|(?=[(\[]))[(\[]?(${stamp})[)\]]?$`);
+
+export function chaptersFromNotes(notes, duration = Infinity) {
+    const chapters = [];
+    for (const raw of (notes || "").split(/\r?\n/)) {
+        // RSS link labels are kept with their destinations in the notes view.
+        const line = raw.replace(/\(https?:\/\/\S+\)/gi, "").trim()
+            .replace(/^(?:[-*•▪]|\d+[.)])\s+/, "");
+        const leading = timeFirst.exec(line);
+        const trailing = !leading && titleFirst.exec(line);
+        if (!leading && !trailing) continue;
+        const time = leading ? leading[1] : trailing[2];
+        const title = (leading ? leading[2] : trailing[1]).trim();
+        const startTime = time.split(":").reduce((n, part) => n * 60 + Number(part), 0);
+        if (!title || !/[\p{L}\p{N}]/u.test(title) || startTime >= duration) continue;
+        if (chapters.length && startTime <= chapters.at(-1).startTime) continue;
+        chapters.push({ startTime, title });
+    }
+    if (chapters.length < 2) return [];
+    for (let i = 0; i < chapters.length; i++) {
+        const end = chapters[i + 1]?.startTime ?? duration;
+        if (Number.isFinite(end)) chapters[i].endTime = end;
+    }
+    return chapters;
+}
+
 function splitSentences(text) {
     return (text || "")
         .trim()
@@ -49,11 +78,15 @@ export function buildBeats(turns, speakerMap = null, targetWords = 45) {
             continue;
         }
 
-        // Proportional sentence start timestamps across turn duration
+        // Seek to the actual first word, even after a long pause or a change in speaking rate.
+        // Retain proportional timing for external transcripts with no aligned words.
+        const aligned = turn.words?.length === words.length &&
+            turn.words.every((w, i) => w.text === words[i] && Number.isFinite(w.start));
         const totalChars = Math.max(1, sentences.reduce((acc, s) => acc + s.length, 0));
-        let charPos = 0;
+        let charPos = 0, wordPos = 0;
         const sentStarts = sentences.map((s) => {
-            const st = Number(turn.start) + dur * (charPos / totalChars);
+            const st = aligned ? turn.words[wordPos].start : Number(turn.start) + dur * (charPos / totalChars);
+            wordPos += s.split(/\s+/).length;
             charPos += s.length;
             return st;
         });
