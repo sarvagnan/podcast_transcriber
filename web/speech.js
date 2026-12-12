@@ -26,7 +26,7 @@ export async function runSpeechTasks(pcm, options, transcribe, onProgress, onFal
     }).catch(error => ({ error })).finally(stopWorker);
 
     try {
-        const words = await transcribe();
+        const words = await transcribe(speakers);
         let result = await speakers;
         if (result.error) {
             // Some browsers cannot run WebGPU in workers. Reuse the page's

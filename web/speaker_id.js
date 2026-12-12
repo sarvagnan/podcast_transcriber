@@ -5,20 +5,7 @@ import { compactSpeakerPrompt } from "./speaker_prompts.js";
 import { speakerCandidates, resolveSpeakers } from "./speaker_names.js";
 import { buildSpeakerPrompt, formatContextBlock } from "./rss.js";
 
-export function runLlmTasksInBrowser({
-    turns,
-    context,
-    doSpeakerId = true,
-    chapterPrompts = [],
-    adPrompts = [],
-    modelId = "webllm:Qwen3-1.7B-q4f16_1-MLC",
-    dtype = "q4f16",
-    onProgress,
-    onChapterProgress,
-    onChapterTitle,
-    onAdProgress,
-    onLog,
-}) {
+function speakerInputs(turns, context, doSpeakerId, modelId) {
     const candidates = doSpeakerId ? speakerCandidates(context) : [];
     let contextBlock = formatContextBlock(context);
     if (candidates.length) {
@@ -31,9 +18,33 @@ export function runLlmTasksInBrowser({
         ? [...new Set(turns.map((t) => Number(t.speaker)).filter(id => id >= 0))].sort((a, b) => a - b)
         : [];
 
+    return { userPrompt, alternatives, speakerIds, candidates };
+}
+
+export function runLlmTasksInBrowser({
+    turns,
+    context,
+    doSpeakerId = true,
+    chapterPrompts = [],
+    finalInputs,
+    signal,
+    adPrompts = [],
+    modelId = "webllm:Qwen3-1.7B-q4f16_1-MLC",
+    dtype = "q4f16",
+    onProgress,
+    onChapterProgress,
+    onChapterTitle,
+    onAdProgress,
+    onLog,
+}) {
+    const initial = speakerInputs(turns, context, doSpeakerId, modelId);
+    const { candidates } = initial;
     return new Promise((resolve, reject) => {
         const worker = new Worker(new URL("./llm_worker.js", import.meta.url), { type: "module" });
+        const abort = () => { cleanup(); reject(signal.reason); };
+        signal?.addEventListener("abort", abort, { once: true });
         const cleanup = () => {
+            signal?.removeEventListener("abort", abort);
             try { worker.terminate(); } catch {}
         };
         worker.onmessage = (ev) => {
@@ -59,7 +70,16 @@ export function runLlmTasksInBrowser({
             cleanup();
             reject(new Error(err.message || "LLM worker error"));
         };
-        worker.postMessage({ userPrompt, alternatives, speakerIds, candidates, adPrompts, modelId, dtype });
+        worker.postMessage({ ...initial, adPrompts, modelId, dtype, early: !!finalInputs });
+        if (finalInputs) {
+            finalInputs.then(final => {
+                turns = final.turns;
+                worker.postMessage({ final: {
+                    ...speakerInputs(turns, context, doSpeakerId, modelId),
+                    adPrompts: final.adPrompts, recovery: final.recovery,
+                } });
+            }).catch(err => { cleanup(); reject(err); });
+        }
         Promise.resolve(chapterPrompts)
             .then(prompts => worker.postMessage({ chapterPrompts: prompts }))
             .catch(err => { cleanup(); reject(err); });

@@ -1,0 +1,84 @@
+import { fmtTime } from "./rss.js";
+import { dateLabel } from "./feed.js";
+import { recentEpisodes, removeEpisode, saveEdits, savePosition } from "./library.js";
+
+const $ = id => document.getElementById(id);
+
+export function setupRecent({ audio, play, message, details }) {
+    const save = $("save-episode");
+    const preference = "podcast-transcriber.save-episodes";
+    try { save.checked = localStorage.getItem(preference) !== "false"; } catch {}
+    save.onchange = () => {
+        try { localStorage.setItem(preference, String(save.checked)); } catch {}
+    };
+    const list = $("recent-list");
+    const urls = [];
+    let rows = [], current, limit = 5;
+    function render() {
+        for (const url of urls.splice(0)) URL.revokeObjectURL(url);
+        list.replaceChildren();
+        $("recent").hidden = !rows.length;
+        $("more-recent").hidden = rows.length <= limit;
+        for (const row of rows.slice(0, limit)) {
+            const item = document.createElement("div");
+            item.innerHTML = `<button class="replay"><img alt=""><span><b></b><small></small></span>
+                <strong></strong></button><button class="remove">Remove</button>`;
+            const art = row.art && URL.createObjectURL(row.art);
+            if (art) urls.push(art);
+            item.querySelector("img").src = art || "./assets/icon.svg";
+            item.querySelector("b").textContent = row.title;
+            item.querySelector("small").textContent = [row.show, dateLabel(new Date(row.processedAt)),
+                fmtTime(row.duration), Math.ceil(row.size / 1e6) + " MB"].filter(Boolean).join(" · ");
+            item.querySelector("strong").textContent = row.position > 0 ? "Resume " + fmtTime(row.position) : "Play";
+            item.querySelector(".replay").onclick = () => play(row.id);
+            const remove = item.querySelector(".remove");
+            remove.setAttribute("aria-label", "Remove " + row.title);
+            remove.onclick = async () => {
+                if (!confirm(`Remove “${row.title}” and its audio and transcript from this browser?`)) return;
+                try {
+                    await removeEpisode(row.id);
+                    if (current?.id === row.id) current = null;
+                    await refresh();
+                } catch { message("Could not remove the saved episode."); }
+            };
+            list.append(item);
+        }
+        const saved = new Set(rows.map(r => r.id));
+        for (const button of document.querySelectorAll("#episode-list [data-id]")) {
+            button.querySelector(".transcribe").firstChild.data = saved.has(button.dataset.id) ? "Play" : "Transcribe";
+        }
+    }
+    async function refresh() {
+        rows = await recentEpisodes();
+        render();
+    }
+    $("more-recent").onclick = () => { limit += 5; render(); };
+    const ready = refresh().catch(() => message("Browser storage unavailable. Export your results before leaving."));
+    function failed() {
+        message("Could not update this saved episode. Export changes before leaving.");
+    }
+    function remember(force) {
+        if (!current || !audio.readyState) return;
+        const position = audio.ended ? 0 : Math.floor(audio.currentTime);
+        if (position === current.position || (!force && Math.abs(position - current.position) < 5)) return;
+        current.position = position;
+        savePosition(current).catch(failed);
+        const row = rows.find(r => r.id === current.id);
+        if (row?.processedAt === current.processedAt) row.position = position;
+        if (!$("studio").hidden && force) render();
+    }
+    for (const event of ["seeked", "pause", "ended"]) audio.addEventListener(event, () => remember(true));
+    audio.addEventListener("timeupdate", () => remember(false));
+    window.addEventListener("pagehide", () => remember(true));
+    document.addEventListener("visibilitychange", () => { if (document.hidden) remember(true); });
+    $("studio").addEventListener("change", event => {
+        if (current && event.target.matches(".sp-input, .ch-title")) saveEdits(current, details()).catch(failed);
+    });
+    return {
+        ready, refresh,
+        has: id => rows.some(r => r.id === id),
+        track(row) { current = row; },
+        leavePlayer() { remember(true); render(); },
+        reset() { remember(true); current = null; },
+    };
+}

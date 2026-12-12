@@ -54,3 +54,25 @@
     #episode-search, #rss-url { font-size: 16px }
   }
 }
+
+#studio {
+  .save-choice { display: flex; align-items: center; gap: 6px; font-size: 13px; cursor: pointer }
+  .save-choice input { margin: 0; accent-color: var(--primary) }
+  #recent { gap: 10px; padding-bottom: 8px }
+  #recent-list > div { display: flex; align-items: center; border-top: 1px solid var(--line); gap: 8px }
+  #recent-list button { padding: 12px 4px; border: 0; background: transparent; font: 500 13px var(--body-font) }
+  #recent-list button:hover { background: var(--wash) }
+  #recent-list .replay { display: flex; flex: 1; align-items: center; gap: 12px; min-width: 0; text-align: left }
+  .replay img { width: 46px; height: 46px; border-radius: 7px; object-fit: cover }
+  .replay span { flex: 1; min-width: 0; overflow-wrap: anywhere }
+  .replay b { font-size: 15px; font-weight: 550 }
+  .replay small { display: block; margin-top: 4px; font-size: 13px; font-weight: 400; color: var(--muted) }
+  .replay strong { color: var(--primary); font-weight: 550 }
+  #recent-list .remove { color: var(--muted); font-size: 12px }
+  #more-recent { align-self: center; margin-bottom: 8px }
+  @media(max-width: 530px) {
+    #recent-list .replay { display: grid; grid-template-columns: auto minmax(0,1fr); gap: 5px 10px }
+    .replay img { grid-row: span 2 }
+    .replay strong { grid-column: 2 }
+  }
+}

@@ -4,7 +4,7 @@ Start the server with `python3 web/serve.py --port 8765` and open [the player](h
 
 ## Choose one episode
 
-Paste a feed URL or type it and press **Load feed**. Search by title or episode number. Selecting a result downloads that episode and starts processing. A feed can list episodes without playable audio.
+Paste a feed URL or type it and press **Load feed**. Search by title or episode number. Selecting **Transcribe** downloads that episode and starts processing. **Play** opens an existing recording and transcript. A feed can list episodes without playable audio.
 
 For a file on disk, expand **Use an audio file**. Optionally add a feed XML file under **Show notes from an RSS file** and enter an episode number or part of the title. Without a selector the first item supplies the notes. Choose **Open player & transcribe**.
 
@@ -14,7 +14,15 @@ Words appear as speech recognition progresses. Click a word, timestamp or chapte
 
 The time estimate covers speech recognition. Speaker separation runs alongside it and can finish later. Naming, chapter titles and ad checks need additional time. For the final labels and chapters, let those stages finish before exporting.
 
-Choose **Open episode** to return to the start screen, then expand **Processing details and exports**. Download the transcript as Markdown, chapters as Podcasting 2.0 JSON and any ad results as JSON. Use **Back to player** to resume. A refresh, closing the tab or starting another episode can discard results.
+Choose **Open episode** to return to the start screen, then expand **Processing details and exports**. Download the transcript as Markdown, chapters as Podcasting 2.0 JSON and any ad results as JSON. Use **Back to player** to resume.
+
+## Recently transcribed
+
+By default the browser saves each completed transcription, including files opened from disk. Clear **Save audio and results in this browser** before starting to opt out. This preference is remembered when browser storage is available. Wait for processing to finish before closing the tab. A partial transcript cannot resume processing after a reload.
+
+Choose **Open episode**, then **Play** or **Resume** under **Recently transcribed**. The player restores the original recording, transcript, speaker labels, chapters, summaries, ad results and playback position. Reopening skips the download and model runs, so changed ads cannot shift the timestamps. Feed items match on feed URL and episode GUID, or on the audio URL if no GUID exists. **Remove** deletes the saved copy and lets you transcribe the feed item again.
+
+History belongs to this browser profile and site. Other devices, browsers and the local server have separate histories. Anyone using the same profile can open saved episodes. Browsers may clear data under storage pressure or when private browsing ends. If saving fails, the player shows a warning and you can still play and export your results. Export important transcripts for safekeeping.
 
 ## Generation settings
 
@@ -37,6 +45,6 @@ The server receives the feed and selected audio URLs to fetch them from the publ
 | Feed does not load | Use the RSS XML URL instead of a show page. The local proxy supports public HTTP and HTTPS addresses on standard ports. The Worker requires HTTPS. Feeds are limited to 64 MiB. |
 | Episode download fails | Check that the enclosure is accessible and no larger than 512 MiB. Some publishers block proxy downloads. Download the file separately and open it locally. |
 | Model fails to load | Check the WebGPU status in **Generation settings**, available storage and network access. Try a shorter episode or disable optional stages. |
-| No saved episodes appear | **Saved local episodes** is only available on the Python server with a populated `runs/podcasts/<slug>/` directory. Browser sessions do not populate it. |
+| No saved CLI episodes appear | **Saved local episodes** is only available on the Python server with a populated `runs/podcasts/<slug>/` directory. Browser sessions do not populate it. |
 
 For a saved episode, put `episode.mp3`, `base/corrected.json` and `base/chapters.json` in its folder. Open `http://127.0.0.1:8765/?episode=<slug>` or select it from the list. See the [CLI guide](cli.md) to produce these files.

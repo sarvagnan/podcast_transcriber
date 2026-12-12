@@ -91,6 +91,8 @@
       </div>
     </form>
     <p class="muted" id="feed-hint">Choose an episode to transcribe it in your browser.</p>
+    <label class="save-choice"><input type="checkbox" id="save-episode" checked>
+      Save audio and results in this browser</label>
     <div id="feed-message" role="status" hidden></div>
   </section>
 
@@ -138,6 +140,12 @@
     <button type="button" id="cancel-download">Cancel</button>
   </div>
   <p id="input-message" role="status" hidden></p>
+
+  <section class="card" id="recent" aria-labelledby="recent-heading" hidden>
+    <h2 id="recent-heading">Recently transcribed</h2>
+    <div id="recent-list"></div>
+    <button type="button" class="quiet" id="more-recent" hidden>Show more</button>
+  </section>
 
   <details class="card" id="sample-controls" hidden>
     <summary>Saved local episodes</summary>

@@ -1,3 +1,4 @@
+import { episodeId } from "./library.js";
 import { parsePodcastFeed } from "./rss.js";
 
 const $ = id => document.getElementById(id);
@@ -58,7 +59,7 @@ export function dateLabel(date) {
     }) : "";
 }
 
-export function setupFeed({ setBusy, transcribe }) {
+export function setupFeed({ setBusy, transcribe, recent, play }) {
     const input = $("rss-url"), search = $("episode-search"), results = $("feed-results");
     const list = $("episode-list"), more = $("more-episodes"), message = $("feed-message");
     let feed, matches, shown;
@@ -97,7 +98,7 @@ export function setupFeed({ setBusy, transcribe }) {
             row.focus({ preventScroll: true });
         }
         if (file && !controller.signal.aborted) {
-            await transcribe(file, item.context(), item.art || feed.art);
+            await transcribe(file, item.context(), item.art || feed.art, item.id);
         }
     }
 
@@ -111,7 +112,15 @@ export function setupFeed({ setBusy, transcribe }) {
                   <path d="M3 10v4m4-8v12m5-16v20m5-15v10m4-7v4"/></svg></span>`;
             row.querySelector("b").textContent = ep.title;
             row.querySelector("small").textContent = [dateLabel(ep.pub_date), duration(ep.duration)].filter(Boolean).join(" · ");
-            row.onclick = () => select(ep, row);
+            row.disabled = true;
+            ep.key ??= episodeId(feed.url, ep).catch(() => null);
+            Promise.all([recent.ready, ep.key]).then(([, id]) => {
+                ep.id = id;
+                if (id) row.dataset.id = id;
+                if (recent.has(id)) row.querySelector(".transcribe").firstChild.data = "Play";
+                row.disabled = false;
+            });
+            row.onclick = () => recent.has(ep.id) ? play(ep.id) : select(ep, row);
             fragment.append(row);
             shown++;
         }
@@ -152,6 +161,7 @@ export function setupFeed({ setBusy, transcribe }) {
                 throw new Error("Feed download interrupted or too large. The limit is 64 MiB.");
             });
             feed = parsePodcastFeed(xml, base ? decodeURIComponent(base) : url.href);
+            feed.url = url.href;
             if (!feed.episodes.some(ep => ep.audio)) throw new Error("This feed has no episodes with downloadable audio.");
             const art = $("feed-art");
             art.hidden = !feed.art;

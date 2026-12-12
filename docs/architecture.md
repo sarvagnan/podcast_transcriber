@@ -8,7 +8,11 @@ The [browser player](browser.md) decodes one episode to 16 kHz mono audio. Coher
 
 Chapter detection can run alongside speaker identification. The player prefers published chapters from the MP3 or show notes. Otherwise, it groups transcript passages by topic using BGE embeddings. A shared language model handles speaker proposals, chapter titles and ad checks. It receives selected excerpts to stay within its context window.
 
-The player keeps audio and results in the tab. It caches reusable model files in browser storage. The local Python server can also read previously saved runs. The [Cloudflare Worker](cloudflare.md) serves the browser files and fetches podcast media. It has no access to local runs or the native pipeline.
+For episodes at least 15 minutes long, the browser can begin work after separation finishes, once it has eight minutes of transcript and at least 90 seconds of audio left. A BGE worker embeds complete batches of 32 passages, leaving the unfinished turn out. Only a matching prefix of whole batches is reused. The worker receives the complete text and speaker labels before segmentation. Speaker recovery invalidates the early work. Published chapters bypass embedding.
+
+Early WebLLM speaker proposals use compact excerpts. The worker checks those excerpts against the preferred prompt for the completed transcript, allowing cumulative talk times to change. A new voice, changed evidence, recovery or a different preferred prompt triggers fresh inference. The final name resolver always checks the complete transcript. Chapter titles and ad checks also wait for the full transcript.
+
+The player uses IndexedDB for optional episode history. A single transaction saves the recent entry, results and original audio to separate stores. Listing episodes and updating playback position avoid reading the audio and transcript. Feed keys hash the feed URL and GUID or enclosure URL. Files opened from disk receive independent IDs. Model caches are separate from saved episodes. The local Python server can also read previously saved runs. The [Cloudflare Worker](cloudflare.md) serves the browser files and fetches podcast media. It has no access to local runs or the native pipeline.
 
 ## Native pipeline
 

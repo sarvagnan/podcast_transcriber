@@ -1,13 +1,15 @@
+import { readEpisode, saveEpisode } from "./library.js";
+import { setupRecent } from "./recent.js";
 import { runSpeechTasks } from "./speech.js";
 import { decodeTo16kMono } from "./audio.js";
 import { setupFeed, dateLabel } from "./feed.js";
 import { createPlayer } from "./player.js";
 import { embeddedMetadata } from "./artwork.js";
 import { SAMPLE_RATE } from "./asr/features.js";
-import { combineTranscript, UNKNOWN } from "./combine.js";
+import { combineTranscript, speakerStalls, UNKNOWN } from "./combine.js";
 import { fmtTime, parseRssXml } from "./rss.js";
 import { runLlmTasksInBrowser } from "./speaker_id.js";
-import { buildChapterTitlePrompts, chaptersFromNotes, segmentChaptersInBrowser } from "./chapters.js";
+import { buildChapterTitlePrompts, chaptersFromNotes, segmentChaptersInBrowser, startChapterEmbeddings } from "./chapters.js";
 import {
     buildAdVerifyPrompts,
     extractShowNotesSponsors,
@@ -95,7 +97,7 @@ async function episodeMedia(file) {
     const { cover, chapters } = await embeddedMetadata(file).catch(() => ({ chapters: [] }));
     artworkUrl = cover ? URL.createObjectURL(cover) : null;
     episodeUrl = URL.createObjectURL(file);
-    return { src: episodeUrl, art: artworkUrl, ...(chapters.length ? { chapters } : {}) };
+    return { src: episodeUrl, art: artworkUrl, cover, ...(chapters.length ? { chapters } : {}) };
 }
 
 function inputMessage(message) {
@@ -133,11 +135,65 @@ $("open-saved").onclick = () => openSaved($("sample-select").value);
 
 const player = createPlayer($("player"), () => {
     player.pause();
+    recent.leavePlayer();
     $("player").hidden = true;
     $("studio").hidden = false;
     document.title = "Podcast Transcriber · Open episode";
     $("return-player").focus();
 });
+
+const audio = $("player").querySelector("audio");
+const recent = setupRecent({ audio, play: playRecent, message: inputMessage, details: episodeDetails });
+
+function episodeDetails() {
+    const { context, speakerMap, chapters, chapterSource, ads, combined } = state;
+    return { context, speakerMap, chapters, chapterSource, ads, combined,
+        diarResult: { talkTime: state.diarResult.talkTime } };
+}
+
+async function playRecent(id) {
+    setBusy(true);
+    inputMessage("Opening saved episode…");
+    try {
+        const [row, data, file] = await readEpisode(id);
+        if (!row || !data || !file) {
+            await recent.refresh();
+            throw new Error("This recording is no longer saved. Choose the episode again to transcribe it.");
+        }
+        resetEpisode();
+        Object.assign(state, data, { audioSeconds: row.duration, audioFile: file });
+        $("audio-label").textContent = file.name;
+        $("rss-label").textContent = row.show || "none";
+        episodeUrl = URL.createObjectURL(file);
+        artworkUrl = row.art ? URL.createObjectURL(row.art) : null;
+        const ep = data.context?.episode;
+        player.load({ src: episodeUrl, art: artworkUrl, title: row.title, show: row.show,
+            duration: row.duration, date: dateLabel(ep?.pub_date), notes: ep?.show_notes });
+        renderSpeakersAndTranscript();
+        renderChapters("No saved chapters.");
+        renderAds();
+        player.status(row.warning);
+        if (row.position) audio.currentTime = row.position;
+        recent.track(row);
+        openPlayer();
+        audio.play().catch(() => player.status("Press Play to start the saved audio."));
+    } catch (error) {
+        inputMessage(error.message);
+    } finally {
+        setBusy(false);
+    }
+}
+
+async function saveCover(url) {
+    if (!url) return null;
+    try {
+        const r = await fetch(url, { credentials: "omit", referrerPolicy: "no-referrer", signal: AbortSignal.timeout(4000) });
+        if (!r.ok || !/^image\/(jpeg|png|webp)/i.test(r.headers.get("Content-Type"))) return null;
+        const size = Number(r.headers.get("Content-Length"));
+        if (!size || size > 4 * 1024 * 1024) return null;
+        return await r.blob();
+    } catch { return null; }
+}
 
 function openPlayer() {
     if (state.playSrc) state.playSrc.stop();
@@ -152,6 +208,7 @@ function openPlayer() {
 $("return-player").onclick = openPlayer;
 
 function resetEpisode() {
+    recent.reset();
     player.pause();
     inputMessage("");
     episodePath(null);
@@ -224,10 +281,18 @@ async function detectEnv() {
 }
 
 function playClipAt(startSec, maxDur = 5.0) {
-    if (!state.audioBuffer16k) return;
     if (state.playSrc) {
         try { state.playSrc.stop(); } catch {}
         state.playSrc = null;
+    }
+    if (!state.audioBuffer16k) {
+        if (!episodeUrl) return;
+        const clip = new Audio(episodeUrl);
+        clip.currentTime = startSec;
+        clip.ontimeupdate = () => { if (clip.currentTime >= startSec + maxDur) clip.pause(); };
+        state.playSrc = { stop: () => clip.pause() };
+        clip.play().catch(() => inputMessage("Could not play the preview."));
+        return;
     }
     const i0 = Math.max(0, Math.floor(startSec * SAMPLE_RATE));
     const i1 = Math.min(state.audioBuffer16k.length, Math.floor((startSec + maxDur) * SAMPLE_RATE));
@@ -243,7 +308,7 @@ function playClipAt(startSec, maxDur = 5.0) {
 }
 
 function playSpeakerClip(speakerId) {
-    if (!state.audioBuffer16k || !state.combined) return;
+    if (!state.combined) return;
     // Find longest turn for this speaker to give a clear 5-second preview
     const spTurns = state.combined.turns.filter((t) => t.speaker === speakerId);
     if (!spTurns.length) return;
@@ -252,8 +317,9 @@ function playSpeakerClip(speakerId) {
     playClipAt(best.start, durSec);
 }
 
-function renderChapters() {
-    player.setChapters(state.chapters, $("enable-chapters").checked ? "Generating chapters…" : "Chapter generation is off.");
+function renderChapters(emptyMessage) {
+    const empty = $("enable-chapters").checked ? "Generating chapters…" : "Chapter generation is off.";
+    player.setChapters(state.chapters, emptyMessage || empty);
     const card = $("chapters-card");
     const list = $("chapters-list");
     if (!state.chapters || !state.chapters.length) {
@@ -504,7 +570,7 @@ async function loadSample(slug) {
     }
 }
 
-async function transcribeAudio(dec, asrDir, bench, tTotal0) {
+async function transcribeAudio(dec, asrDir, bench, tTotal0, onPartial) {
     setStage("asr", 0.05, "Loading transcription model…");
     const tAsrLoad0 = performance.now();
     const { Transcriber } = await import("./asr/asr.js");
@@ -525,7 +591,8 @@ async function transcribeAudio(dec, asrDir, bench, tTotal0) {
             language: "en",
             mode: "verbatim",
             timestamps: true,
-            onSegment: (seg) => {
+            onSegment: (seg, segments) => {
+                onPartial(segments, seg.end);
                 if (seg.words?.length) player.append(seg);
                 doneSec = Math.max(doneSec, seg.end);
                 const frac = Math.min(1, doneSec / Math.max(1, dec.duration));
@@ -562,7 +629,7 @@ async function transcribeAudio(dec, asrDir, bench, tTotal0) {
     }
 }
 
-async function runPipeline(cover = "") {
+async function runPipeline(cover = "", id = null) {
     if (!state.audioFile) {
         inputMessage("Choose an audio file or a local episode first.");
         return;
@@ -575,10 +642,14 @@ async function runPipeline(cover = "") {
     bench.stages = {};
     bench.memory = { start: memSnapshot() };
     const tTotal0 = performance.now();
+    const controller = new AbortController();
+    let embeddings, naming;
 
     try {
         const media = await episodeMedia(state.audioFile);
         const ep = state.context?.episode;
+        const save = $("save-episode").checked;
+        const artwork = save && (media.cover || saveCover(cover));
         player.load({
             ...media, title: ep?.title || state.audioFile.name, show: state.context?.show?.title,
             art: media.art || cover, date: dateLabel(ep?.pub_date), notes: ep?.show_notes,
@@ -610,6 +681,59 @@ async function runPipeline(cover = "") {
             if (chapters.length) usePublishedChapters(chapters, "show-notes");
         }
 
+        const wantSpeakerId = $("enable-llm").checked;
+        const wantChapters = !state.chapterSource && $("enable-chapters").checked;
+        const wantAds = $("enable-ads")?.checked ?? false;
+        const modelId = $("llm-model").value;
+        const llmOptions = {
+            context: state.context || { show: {}, episode: {} },
+            signal: controller.signal,
+            modelId,
+            onProgress: (msg, frac) => {
+                if (!state.asrResult) return;
+                if (wantSpeakerId) setStage("llm", frac, msg);
+                else if (wantChapters) setStage("chapters", 0.5 + 0.15 * frac, msg);
+                else if (wantAds) setStage("ads", 0.25 + 0.2 * frac, msg);
+            },
+            onChapterProgress: (msg, frac) => setStage("chapters", frac, msg),
+            onChapterTitle: (i, title) => {
+                Object.assign(state.chapters[i], title);
+                player.setChapters(state.chapters);
+            },
+            onAdProgress: (msg, frac) => setStage("ads", frac, msg),
+            onLog: log,
+        };
+
+        // Speech separation may finish minutes before ASR. One immutable
+        // prefix is enough to start both workers without blocking new words.
+        let separated, started = false;
+        function onPartial(segments, seconds) {
+            if (started || !separated || dec.duration < 900 || seconds < 480 ||
+                seconds > dec.duration - 90 || !(wantChapters || wantSpeakerId)) return;
+            started = true;
+            try {
+                const words = segments.flatMap(s => s.words || []);
+                if (speakerStalls(words, separated).length) return;
+                const { turns } = combineTranscript(words, { ...separated, unresolved: [] });
+                bench.stages.overlap = { startMs: Math.round(performance.now() - tTotal0), seconds };
+                if (wantChapters) embeddings = startChapterEmbeddings(turns, log, new Map([[UNKNOWN, { name: "Unknown speaker" }]]));
+                if (wantSpeakerId && modelId.startsWith("webllm:") && turns.length > 20) {
+                    const final = Promise.withResolvers(), chapters = Promise.withResolvers();
+                    log("Starting speaker identification during transcription.");
+                    const result = runLlmTasksInBrowser({
+                        ...llmOptions, turns: turns.slice(0, -1),
+                        finalInputs: final.promise, chapterPrompts: chapters.promise,
+                    }).catch(error => {
+                        if (!controller.signal.aborted) log("Early speaker identification failed. Retrying after transcription. " + error.message);
+                        return null;
+                    });
+                    naming = { result, final, chapters };
+                }
+            } catch (error) {
+                log("Waiting for the complete transcript. " + error.message);
+            }
+        }
+
         // Speech recognition and speaker separation start together.
         const { asrDir, diarDir } = await resolveModelDirs();
         log(`Model sources: ASR=${asrDir} | Diarize=${diarDir}`);
@@ -617,7 +741,10 @@ async function runPipeline(cover = "") {
         setStage("diar", 0.01, "Loading speaker model…");
         const result = await runSpeechTasks(
             dec.pcm, { dir: diarDir, backend: diarBackend },
-            () => transcribeAudio(dec, asrDir, bench, tTotal0),
+            speakers => {
+                speakers.then(result => { separated = result.diarRes; });
+                return transcribeAudio(dec, asrDir, bench, tTotal0, onPartial);
+            },
             (msg, frac) => setStage("diar", frac, msg),
             err => log(`Speaker worker unavailable (${err.message}). Retrying after transcription.`),
         );
@@ -657,9 +784,6 @@ async function runPipeline(cover = "") {
         renderSpeakersAndTranscript();
 
         // 4a. Optional Adaptive BGE-small DP Chapter Segmentation (dedicated 33 MB WASM worker)
-        const wantSpeakerId = $("enable-llm").checked;
-        const wantChapters = !state.chapterSource && $("enable-chapters").checked;
-        const wantAds = $("enable-ads")?.checked ?? false;
         let dpRes = null;
         if (!state.chapterSource) renderChapters();
         renderAds();
@@ -697,6 +821,7 @@ async function runPipeline(cover = "") {
             dpRes = await segmentChaptersInBrowser({
                 turns: combined.turns,
                 totalDuration: dec.duration,
+                early: result.recovery ? null : embeddings,
                 speakerMap: state.speakerMap,
                 onProgress: (msg, frac) => setStage("chapters", 0.5 * frac, msg),
                 onLog: log,
@@ -715,30 +840,20 @@ async function runPipeline(cover = "") {
 
         // 4b. Single-load WebGPU LLM Worker for Speaker ID + per-chapter titling + external ad verification
         if (wantSpeakerId || wantChapters || (wantAds && adPrompts.length)) {
-            const modelId = $("llm-model").value;
-            if (wantSpeakerId) setStage("llm", 0.05, `Loading ${modelId}...`);
+            if (wantSpeakerId) setStage("llm", 0.05, naming ? "Checking speaker names…" : `Loading ${modelId}...`);
             else setStage("llm", 1, "Skipped");
 
-            const generation = runLlmTasksInBrowser({
-                turns: combined.turns,
-                context: state.context || { show: {}, episode: {} },
-                doSpeakerId: wantSpeakerId,
-                chapterPrompts,
-                adPrompts,
-                modelId,
-                onProgress: (msg, frac) => {
-                    if (wantSpeakerId) setStage("llm", frac, msg);
-                    else if (wantChapters) setStage("chapters", 0.5 + 0.15 * frac, msg);
-                    else if (wantAds) setStage("ads", 0.25 + 0.2 * frac, msg);
-                },
-                onChapterProgress: (msg, frac) => setStage("chapters", frac, msg),
-                onChapterTitle: (i, title) => {
-                    Object.assign(state.chapters[i], title);
-                    player.setChapters(state.chapters);
-                },
-                onAdProgress: (msg, frac) => setStage("ads", frac, msg),
-                onLog: log,
+            const generate = () => runLlmTasksInBrowser({
+                ...llmOptions, turns: combined.turns, doSpeakerId: wantSpeakerId, chapterPrompts, adPrompts,
             });
+            let generation;
+            if (naming) {
+                naming.final.resolve({ turns: combined.turns, recovery: result.recovery, adPrompts });
+                naming.chapters.resolve(chapterPrompts);
+                generation = naming.result.then(value => value || generate());
+            } else {
+                generation = generate();
+            }
             // If generation fails early, let segmentation finish so clickable chapters survive.
             const [outcome] = await Promise.allSettled([generation, chapterPrompts]);
             if (outcome.status === "rejected") throw outcome.reason;
@@ -759,6 +874,7 @@ async function runPipeline(cover = "") {
                 bench.stages.speakerId = {
                     modelId: llmRes.modelId,
                     compact: llmRes.compact,
+                    early: llmRes.early,
                     error: llmRes.speakerError,
                     device: llmRes.device,
                     loadMs: Math.round(llmRes.loadMs),
@@ -789,6 +905,7 @@ async function runPipeline(cover = "") {
                     chosenLam: dpRes.chosenLam,
                     varEp: dpRes.varEp,
                     beatCount: dpRes.beatCount,
+                    reusedBeats: dpRes.reusedBeats || 0,
                     embedLoadMs: Math.round(dpRes.embedLoadMs),
                     embedRunMs: Math.round(dpRes.embedRunMs),
                     dpMs: Math.round(dpRes.dpMs),
@@ -824,15 +941,31 @@ async function runPipeline(cover = "") {
             setStage("llm", 1, "Skipped");
         }
 
-        const totalMs = performance.now() - tTotal0;
-        bench.totalMs = Math.round(totalMs);
         const warnings = [];
         if (result.recovery?.status === "unresolved") {
             warnings.push("Speaker separation was incomplete. Uncertain passages are marked Unknown speaker.");
         }
         const missed = bench.stages.ads?.failedCandidates?.length;
         if (missed) warnings.push(`Ad detection incomplete. Could not check ${missed} of ${adPrompts.length} passages.`);
+        if (save) {
+            const start = performance.now();
+            try {
+                const row = { id: id || crypto.randomUUID(), title: ep?.title || state.audioFile.name,
+                    show: state.context?.show?.title, processedAt: Date.now(), size: state.audioFile.size,
+                    art: await artwork, duration: dec.duration, position: audio.ended ? 0 : Math.floor(audio.currentTime),
+                    warning: warnings.join(" ") };
+                await saveEpisode(row, episodeDetails(), state.audioFile);
+                recent.track(row);
+                await recent.refresh();
+                bench.stages.save = { ms: Math.round(performance.now() - start) };
+            } catch (error) {
+                log("Episode history unavailable: " + error.message);
+                warnings.push("Could not save this episode in your browser. Export the results before leaving.");
+            }
+        }
         player.status(warnings.join(" "));
+        const totalMs = performance.now() - tTotal0;
+        bench.totalMs = Math.round(totalMs);
         bench.done = true;
         bench.transcriptPreview = combined.turns.slice(0, 5).map((t) => ({
             start: t.start,
@@ -847,6 +980,8 @@ async function runPipeline(cover = "") {
         log(`ERROR: ${err?.message || err}`);
         console.error(err);
     } finally {
+        controller.abort();
+        embeddings?.cancel();
         setBusy(false);
     }
 }
@@ -880,12 +1015,13 @@ $("rss-file").addEventListener("change", async (e) => {
 
 setupFeed({
     setBusy,
-    transcribe(file, context, cover) {
+    recent, play: playRecent,
+    transcribe(file, context, cover, id) {
         state.audioFile = file;
         state.context = context;
         $("audio-label").textContent = file.name;
         $("rss-label").textContent = context.show.title + " — " + context.episode.title;
-        return runPipeline(cover);
+        return runPipeline(cover, id);
     },
 });
 

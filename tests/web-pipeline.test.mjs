@@ -111,3 +111,72 @@ test("transcription failure stops the speaker worker", async t => {
     }), /transcription failed/);
     assert.ok(stopped);
 });
+
+test("saved episode IDs use the feed and stable GUID, falling back to the enclosure", async () => {
+    const { episodeId } = await import("../web/library.js");
+    const a = { guid: "123", audio: "https://example.com/1" };
+    const b = { ...a, audio: "https://example.com/2" };
+    const id = await episodeId("feed?token=secret", a);
+    assert.match(id, /^[a-f0-9]{64}$/);
+    assert.equal(id, await episodeId("feed?token=secret", b));
+    assert.notEqual(id, await episodeId("other", a));
+    assert.notEqual(await episodeId("feed", { audio: a.audio }), await episodeId("feed", { audio: b.audio }));
+});
+
+test("early naming rejects new speakers, late introductions and changed excerpts", async () => {
+    const { compactSpeakerPrompt, sameSpeakerEvidence } = await import("../web/speaker_prompts.js");
+    const turns = Array.from({ length: 20 }, (_, i) => ({
+        speaker: i % 2, start: i, end: i + 1, text: "More news."
+    }));
+    const prompt = extra => compactSpeakerPrompt({}, [], [...turns, ...extra]);
+    const initial = prompt([]);
+    assert.ok(sameSpeakerEvidence(initial, prompt([turns[0]])));
+    assert.ok(!sameSpeakerEvidence(initial, prompt([{ ...turns[0], speaker: 3 }])));
+    assert.ok(!sameSpeakerEvidence(initial, prompt([{ ...turns[0], text: "I'm Sam Jones." }])));
+    assert.ok(!sameSpeakerEvidence(initial, initial.replace("More", "Less")));
+    assert.ok(!sameSpeakerEvidence(initial, undefined));
+});
+
+test("late speaker evidence, ads and chapters reach the same early model worker", async t => {
+    const messages = [];
+    const final = Promise.withResolvers(), chapters = Promise.withResolvers();
+    let worker;
+    t.after(() => { delete globalThis.Worker; });
+    globalThis.Worker = class {
+        constructor() { assert.ok(!worker); worker = this; }
+        postMessage(message) { messages.push(message); }
+        terminate() { this.closed = true; }
+    };
+    const turn = { speaker: 1, text: "Hi.", start: 0, end: 1 };
+    const job = runLlmTasksInBrowser({
+        turns: [turn], context: {}, finalInputs: final.promise, chapterPrompts: chapters.promise,
+    });
+    assert.equal(messages[0].early, true);
+    assert.deepEqual(messages[0].speakerIds, [1]);
+    final.resolve({ turns: [turn, { ...turn, speaker: 2 }], adPrompts: ["ad"], recovery: { status: "recovered" } });
+    chapters.resolve(["title"]);
+    await Promise.all([final.promise, chapters.promise]);
+    assert.deepEqual(messages[1].final.speakerIds, [1, 2]);
+    assert.deepEqual(messages[1].final.adPrompts, ["ad"]);
+    assert.equal(messages[1].final.recovery.status, "recovered");
+    assert.deepEqual(messages[2].chapterPrompts, ["title"]);
+    worker.onmessage({ data: { type: "done", result: { speakers: [] } } });
+    await job;
+    assert.ok(worker.closed);
+});
+
+test("cancelling the transcript stops early speaker identification", async t => {
+    let closed = false;
+    const controller = new AbortController();
+    t.after(() => { delete globalThis.Worker; });
+    globalThis.Worker = class {
+        postMessage() {}
+        terminate() { closed = true; }
+    };
+    const job = runLlmTasksInBrowser({
+        turns: [], context: {}, finalInputs: new Promise(() => {}), signal: controller.signal,
+    });
+    controller.abort();
+    await assert.rejects(job, { name: "AbortError" });
+    assert.ok(closed);
+});

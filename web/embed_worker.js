@@ -4,7 +4,10 @@
 import { loadTransformers } from "./runtimes.js";
 
 self.onmessage = async (ev) => {
-    const { texts = [], modelId = "Xenova/bge-small-en-v1.5", batchSize = 32 } = ev.data;
+    const { early, texts: initial, modelId = "Xenova/bge-small-en-v1.5", batchSize = 32 } = ev.data;
+    const final = early && new Promise(resolve => {
+        self.onmessage = ({ data }) => resolve(data.texts);
+    });
     try {
         const tLoad0 = performance.now();
         self.postMessage({ type: "progress", msg: `Loading ${modelId} (q8)...`, frac: 0.05 });
@@ -33,31 +36,41 @@ self.onmessage = async (ev) => {
         const loadMs = performance.now() - tLoad0;
         self.postMessage({ type: "log", msg: `BGE embedder loaded (${modelId}, q8/wasm) in ${(loadMs / 1000).toFixed(1)}s` });
 
-        const tRun0 = performance.now();
-        const n = texts.length;
-        let dim = 384;
-        let flat = null;
-
-        for (let i = 0; i < n; i += batchSize) {
-            const batch = texts.slice(i, i + batchSize);
-            const out = await extractor(batch, { pooling: "cls", normalize: true });
-            const data = out.data;
-            dim = out.dims[out.dims.length - 1] || 384;
-            if (!flat) flat = new Float32Array(n * dim);
-            flat.set(data, i * dim);
-            const done = Math.min(n, i + batchSize);
-            self.postMessage({
-                type: "progress",
-                msg: `Embedding beats ${done}/${n}...`,
-                frac: 0.4 + 0.55 * (done / Math.max(1, n)),
-            });
+        let runMs = 0;
+        async function embed(texts, offset, flat) {
+            const start = performance.now();
+            for (let i = offset; i < texts.length; i += batchSize) {
+                const batch = texts.slice(i, i + batchSize);
+                const out = await extractor(batch, { pooling: "cls", normalize: true });
+                const dim = out.dims.at(-1);
+                flat ??= new Float32Array(texts.length * dim);
+                flat.set(out.data, i * dim);
+                const done = Math.min(texts.length, i + batchSize);
+                self.postMessage({
+                    type: "progress",
+                    msg: `Embedding beats ${done}/${texts.length}...`,
+                    frac: 0.4 + 0.55 * (done / texts.length),
+                });
+            }
+            runMs += performance.now() - start;
+            return flat;
         }
 
-        const runMs = performance.now() - tRun0;
+        let flat = await embed(initial, 0);
+        const dim = flat.length / initial.length;
+        let texts = initial, reusedBeats = 0;
+        if (early) {
+            texts = await final;
+            while (reusedBeats < initial.length && texts[reusedBeats] === initial[reusedBeats]) reusedBeats++;
+            reusedBeats -= reusedBeats % batchSize;
+            const full = new Float32Array(texts.length * dim);
+            full.set(flat.subarray(0, reusedBeats * dim));
+            flat = await embed(texts, reusedBeats, full);
+        }
         await extractor.dispose?.().catch?.(() => {});
         const resultBuf = flat || new Float32Array(0);
         self.postMessage(
-            { type: "done", embeddings: resultBuf, count: n, dim, loadMs, runMs },
+            { type: "done", embeddings: resultBuf, count: texts.length, reusedBeats, dim, loadMs, runMs },
             [resultBuf.buffer],
         );
     } catch (err) {

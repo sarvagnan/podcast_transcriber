@@ -61,3 +61,10 @@ export async function fittingPrompts(engine, system, prompts) {
     }
     return choices;
 }
+
+// Check the exact excerpts and voice IDs used by the preferred final prompt.
+// Only the cumulative seconds for each voice may have changed.
+export function sameSpeakerEvidence(selected, preferred) {
+    const evidence = text => text.replace(/^Speaker (\d+): \d+s$/gm, "Speaker $1");
+    return !!selected && !!preferred && evidence(selected) === evidence(preferred);
+}

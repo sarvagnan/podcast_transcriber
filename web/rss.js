@@ -104,7 +104,7 @@ export function parsePodcastFeed(xmlString, base = "") {
         };
         const notes = firstText(item, "content:encoded", "encoded", "description", "itunes:summary");
         return {
-            ...episode, audio: enclosure(item, base), art: artwork(item, base),
+            ...episode, guid: firstText(item, "guid"), audio: enclosure(item, base), art: artwork(item, base),
             // Keep enclosure URLs out of model prompts. Only clean notes for the selected item.
             context: () => ({ show, episode: {
                 ...episode, author: firstText(item, "itunes:author", "author"),

@@ -1,0 +1,92 @@
+// The list and frequent playback writes never read or rewrite the audio.
+const stores = ["recent", "results", "audio", "positions", "edits"];
+let connection;
+function open() {
+    return connection ??= new Promise((resolve, reject) => {
+        const req = indexedDB.open("podcast-transcriber", 2);
+        req.onupgradeneeded = () => {
+            for (const name of stores) {
+                if (!req.result.objectStoreNames.contains(name)) req.result.createObjectStore(name);
+            }
+        };
+        req.onerror = () => reject(req.error);
+        req.onsuccess = () => {
+            const db = req.result;
+            db.onversionchange = db.onclose = () => { db.close(); connection = null; };
+            resolve(db);
+        };
+    }).catch(error => { connection = null; throw error; });
+}
+
+async function transaction(names, mode, run) {
+    const db = await open();
+    return new Promise((resolve, reject) => {
+        const tx = db.transaction(names, mode);
+        tx.onabort = () => reject(tx.error || new Error("Episode storage unavailable"));
+        try {
+            const requests = run(...names.map(name => tx.objectStore(name)));
+            tx.oncomplete = () => resolve(requests?.map(req => req.result));
+            if (mode === "readwrite") tx.commit?.();
+        } catch (error) {
+            tx.abort();
+            reject(error);
+        }
+    });
+}
+
+export async function episodeId(feed, episode) {
+    // An enclosure URL may rotate or contain an access token.
+    const bytes = new TextEncoder().encode(JSON.stringify([feed, episode.guid || episode.audio]));
+    const hash = await crypto.subtle.digest("SHA-256", bytes);
+    return Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, "0")).join("");
+}
+
+export async function recentEpisodes() {
+    const [rows, positions] = await transaction(["recent", "positions"], "readonly",
+        (recent, saved) => [recent.getAll(), saved.getAll()]);
+    const byId = new Map(positions.map(item => [item.id, item]));
+    for (const row of rows) {
+        const saved = byId.get(row.id);
+        if (saved?.processedAt === row.processedAt) row.position = saved.position;
+    }
+    return rows.sort((a, b) => b.processedAt - a.processedAt);
+}
+
+export function saveEpisode(row, data, file) {
+    return transaction(stores, "readwrite", (recent, results, audio, positions, edits) => {
+        recent.put(row, row.id);
+        results.put(data, row.id);
+        audio.put(file, row.id);
+        positions.delete(row.id);
+        edits.delete(row.id);
+    });
+}
+
+export async function readEpisode(id) {
+    const [row, data, file, saved, edits] = await transaction(stores, "readonly",
+        (...tables) => tables.map(table => table.get(id)));
+    if (row && saved?.processedAt === row.processedAt) row.position = saved.position;
+    if (row && data && edits?.processedAt === row.processedAt) {
+        data.speakerMap = edits.speakerMap;
+        data.chapters.forEach((chapter, i) => { chapter.title = edits.titles[i] ?? chapter.title; });
+    }
+    return [row, data, file];
+}
+
+export function removeEpisode(id) {
+    return transaction(stores, "readwrite", (...tables) => tables.forEach(table => table.delete(id)));
+}
+
+// Queue the write and commit together. A read-modify-write callback can
+// disappear on reload. Neither update can recreate a deleted episode.
+export function savePosition({ id, processedAt, position }) {
+    return transaction(["positions"], "readwrite", store => {
+        store.put({ id, processedAt, position }, id);
+    });
+}
+
+export function saveEdits({ id, processedAt }, { speakerMap, chapters }) {
+    return transaction(["edits"], "readwrite", store => {
+        store.put({ processedAt, speakerMap, titles: chapters.map(ch => ch.title) }, id);
+    });
+}

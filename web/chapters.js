@@ -297,16 +297,42 @@ export function buildChapterTitlePrompts(chapters, totalDuration, context = null
     ));
 }
 
+const batchSize = 32;
+function beatTexts(beats) {
+    return beats.map(b => `${b.speaker}: ${b.text}`);
+}
+
+// Start only complete batches. Rebatching can change padding and quantized
+// embeddings, so keep batch boundaries identical to a single full run.
+export function startChapterEmbeddings(turns, onLog, speakerMap) {
+    const texts = beatTexts(buildBeats(turns.slice(0, -1), speakerMap));
+    texts.length -= texts.length % batchSize;
+    if (!texts.length) return null;
+    const worker = new Worker(new URL("./embed_worker.js", import.meta.url), { type: "module" });
+    let failed = false;
+    const cancel = () => { failed = true; worker.terminate(); };
+    worker.onerror = cancel;
+    worker.onmessage = ({ data }) => {
+        if (data.type === "error") cancel();
+        if (data.type === "log") onLog?.(data.msg);
+    };
+    worker.postMessage({ texts, batchSize, early: true });
+    onLog?.(`Starting chapter embeddings for ${texts.length} beats during transcription.`);
+    return { cancel, take: () => failed ? null : worker };
+}
+
 export function segmentChaptersInBrowser({
     turns,
     totalDuration,
     speakerMap = null,
     modelId = "Xenova/bge-small-en-v1.5",
+    early,
     onProgress,
     onLog,
 }) {
     const beats = buildBeats(turns, speakerMap, 45);
     if (beats.length < 6) {
+        early?.cancel();
         return Promise.resolve({
             chapters: [
                 {
@@ -328,10 +354,11 @@ export function segmentChaptersInBrowser({
         });
     }
 
-    const texts = beats.map((b) => `${b.speaker}: ${b.text}`);
+    const texts = beatTexts(beats);
+    const started = early?.take();
 
     return new Promise((resolve, reject) => {
-        const worker = new Worker(new URL("./embed_worker.js", import.meta.url), { type: "module" });
+        const worker = started || new Worker(new URL("./embed_worker.js", import.meta.url), { type: "module" });
         const cleanup = () => {
             try { worker.terminate(); } catch {}
         };
@@ -373,6 +400,7 @@ export function segmentChaptersInBrowser({
                     beatCount: beats.length,
                     embedLoadMs: msg.loadMs,
                     embedRunMs: msg.runMs,
+                    reusedBeats: msg.reusedBeats || 0,
                     dpMs,
                 });
             } else if (msg.type === "error") {
@@ -384,6 +412,10 @@ export function segmentChaptersInBrowser({
             cleanup();
             reject(new Error(err.message || "Embed worker error"));
         };
-        worker.postMessage({ texts, modelId, batchSize: 32 });
+        worker.postMessage({ texts, modelId, batchSize });
+    }).catch(error => {
+        if (!started) throw error;
+        onLog?.("Retrying chapter embeddings with the complete transcript.");
+        return segmentChaptersInBrowser({ turns, totalDuration, speakerMap, modelId, onProgress, onLog });
     });
 }

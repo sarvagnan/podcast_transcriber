@@ -31,7 +31,9 @@ node tests/player-playwright.cjs http://127.0.0.1:8765/
 node tests/player-playwright.cjs http://127.0.0.1:8787/apps/podcast_transcriber/
 ```
 
-Run the command for the server you started. If Playwright is installed elsewhere, set `PW` to the path of its package. The two review tests in `tests/*review-playwright.cjs` use existing [review data](evaluation.md) and additional browsers. They are separate from the player test.
+Also run `node tests/history-playwright.cjs` and `node tests/embeddings-playwright.cjs` with the same server URL. The first uses browser storage and a synthetic recording to test replay, edits, removal and a failed save. The second checks batch reuse and invalidation with a deterministic extractor inside the real worker.
+
+Run the commands for the server you started. If Playwright is installed elsewhere, set `PW` to the path of its package. The two review tests in `tests/*review-playwright.cjs` use existing [review data](evaluation.md) and additional browsers. They are separate from the player test.
 
 For a real run, use a short public episode with known chapter times. Check that speech appears while processing, click a word and a chapter to verify seeking, then open the Markdown and JSON downloads. Check a second episode without published chapters to exercise generation. A GPU-enabled browser and several gigabytes of free space are recommended.
 
