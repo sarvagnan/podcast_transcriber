@@ -38,3 +38,10 @@ test-results/
 /diarize_c/diarize_portable
 /diarize_c/*.o
 /diarize_c/shaders.h
+
+# Beads / Dolt files (added by bd init)
+.dolt/
+*.db
+.beads-credential-key
+.beads/proxieddb/
+*.gate.lock*
