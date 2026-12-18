@@ -5,10 +5,10 @@ import re
 
 if __package__:
     from .adapters import ADAPTERS
-    from .transcribe import DEFAULT_MODELS, default_transcribe_backend
+    from .transcribe import COHERE_LANGUAGES, DEFAULT_MODELS, default_language, default_transcribe_backend
 else:
     from adapters import ADAPTERS
-    from transcribe import DEFAULT_MODELS, default_transcribe_backend
+    from transcribe import COHERE_LANGUAGES, DEFAULT_MODELS, default_language, default_transcribe_backend
 
 
 COHERE = default_transcribe_backend()
@@ -46,7 +46,7 @@ def list_models():
 
 def player_models(options):
     """Accept only built-in speech models and provider IDs, never paths, keys or URLs."""
-    allowed = {"speech", "precision", "diarization", "proofread", "allowExternal", *TEXT_STAGES}
+    allowed = {"speech", "language", "precision", "diarization", "proofread", "allowExternal", *TEXT_STAGES}
     if not isinstance(options, dict) or options.keys() - allowed:
         raise ValueError("Unknown native model settings.")
     speech = options.get("speech", "cohere")
@@ -55,7 +55,11 @@ def player_models(options):
     if (not isinstance(speech, str) or speech not in SPEECH
             or precision not in PRECISIONS or diarization not in DIARIZATION):
         raise ValueError("Select a supported speech model and speaker backend.")
-    result = dict(speech=speech, precision=precision, diarization=diarization)
+    backend = SPEECH[speech][1]
+    language = options.get("language", default_language(backend))
+    if "language" in options and (backend != COHERE or language not in ("auto", *COHERE_LANGUAGES)):
+        raise ValueError("Choose automatic detection or a supported Cohere language.")
+    result = dict(speech=speech, language=language, precision=precision, diarization=diarization)
     external = speech == "deepgram"
     for stage in TEXT_STAGES:
         if stage not in options:

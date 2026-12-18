@@ -133,6 +133,10 @@ class NativePlayer(unittest.TestCase):
         self.check_result({})
 
     @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "requires ffmpeg")
+    def test_native_language_override(self):
+        self.check_result({"speech": "nano", "language": "es"})
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "requires ffmpeg")
     def test_optional_provider_failure_preserves_playable_result(self):
         self.check_result({"correct": {"adapter": "ollama", "model": "unavailable"}, "allowExternal": True})
 
@@ -165,11 +169,14 @@ class NativePlayer(unittest.TestCase):
             self.jobs.current.thread.join(10)
         self.assertEqual(self.jobs.status()["state"], "complete")
         self.assertEqual(commands[0][-2:], ["--stages", "transcribe,diarize,combine"])
+        language = models.get("language", "auto")
+        self.assertEqual(commands[0][commands[0].index("--language") + 1], language)
         self.assertEqual(commands[-1][-3:], ["--method", "local-dp", "--no-titles"])
         slug = result["id"]
         self.assertTrue(self.call(path="/api/samples")[1][0]["ready"])
         data = self.call(path="/api/episodes/" + slug)[1]
-        if models:
+        self.assertEqual(data["models"]["language"], language)
+        if "correct" in models:
             self.assertEqual(commands[1][-5:], ["--adapter", "ollama", "--model", "unavailable", "--speakers-only"])
             self.assertIn("Speaker identification failed", data["warnings"][0])
         else:

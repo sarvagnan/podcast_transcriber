@@ -44,10 +44,21 @@ function wav() {
             }
             if (path === "artwork.js") return route.fulfill({ contentType: "text/javascript", body:
                 'export async function embeddedMetadata(){return {chapters:[{title:"Intro",startTime:0},{title:"Story",startTime:9}]}}' });
+            if (path === "asr/asr.js") return route.fulfill({ contentType: "text/javascript", body: `
+                export class Transcriber {
+                    static async load() { return new Transcriber(); }
+                    async transcribe(pcm, { language }) {
+                        window.requestedLanguage = language;
+                        return [{ language: language ?? "en", words: [
+                            { text:"Hello", start:0, end:1 }, { text:"again.", start:8, end:9 }
+                        ] }];
+                    }
+                    dispose() {}
+                }` });
             if (path === "speech.js") return route.fulfill({ contentType: "text/javascript", body: `
-                export async function runSpeechTasks() {
+                export async function runSpeechTasks(pcm, options, transcribe) {
                     window.runs = (window.runs || 0) + 1;
-                    return { words: [{ text:"Hello", start:0, end:1 }, { text:"again.", start:8, end:9 }],
+                    return { words: await transcribe(Promise.resolve({})),
                         diarRes:{ frames:2000, probs:new Float32Array(16000).fill(1), talkTime:{0:10}, segments:[] },
                         loadMs:1, runMs:1 };
                 }` });
@@ -66,8 +77,11 @@ function wav() {
             assert.equal(await page.evaluate(() => window.__podcastBench.error), undefined);
         }
         await page.goto(base.href);
+        assert.equal(await page.inputValue("#speech-language"), "auto");
         await selectFeed();
         await processEpisode();
+        assert.equal(await page.evaluate(() => window.requestedLanguage), null);
+        assert.deepEqual(await page.evaluate(() => window.__podcastBench.stages.asr.languages), ["en"]);
         await page.locator('.reader span[data-at="8"]').click();
         await page.waitForFunction(() => document.querySelector("audio").currentTime >= 8);
         await page.click('[data-id="tools"]');
@@ -111,8 +125,10 @@ function wav() {
         await page.uncheck("#save-episode");
         await page.reload();
         assert.ok(!await page.isChecked("#save-episode"));
+        await page.selectOption("#speech-language", "fr");
         await selectFeed();
         await processEpisode();
+        assert.equal(await page.evaluate(() => window.requestedLanguage), "fr");
         assert.ok(await page.isHidden("#recent"));
         assert.ok(await page.isHidden(".notice"));
 

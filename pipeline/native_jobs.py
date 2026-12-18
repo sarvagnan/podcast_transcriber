@@ -227,6 +227,7 @@ class Job:
         command = [sys.executable, "pipeline/run.py", str(audio), "--out-dir", str(self.base)]
         label, backend, model = SPEECH[self.models["speech"]]
         self.command([*command, "--transcribe-backend", backend, "--transcribe-model", model,
+                      "--language", self.models["language"],
                       "--transcribe-quant", self.models["precision"], "--diarize-backend", self.models["diarization"],
                       "--stages", "transcribe,diarize,combine"],
                      f"Speech processing failed with {label}. Check the server log, dependencies and model access.")

@@ -20,6 +20,7 @@ class ModelChoices(unittest.TestCase):
     def test_catalog_and_defaults(self):
         settings = player_models({})
         self.assertEqual(settings["speech"], "cohere")
+        self.assertEqual(settings["language"], "auto")
         self.assertEqual(settings["precision"], "q8")
         self.assertFalse({"correct", "chapters", "ads"} & settings.keys())
         for script in ("run", "batch"):
@@ -27,6 +28,31 @@ class ModelChoices(unittest.TestCase):
             for item in catalog()["speech"]:
                 self.assertIn(item["model"], output)
             self.assertIn("compatible", output)
+
+    def test_native_language_override(self):
+        self.assertEqual(player_models({"speech": "nano", "language": "ja"})["language"], "ja")
+        self.assertEqual(player_models({"speech": "whisper"})["language"], "en")
+        for lang in ("hi", "--help", "en\tclean", None, []):
+            with self.assertRaisesRegex(ValueError, "language"):
+                player_models({"language": lang})
+
+    def test_cli_language_defaults_and_manifest_overrides(self):
+        with tempfile.TemporaryDirectory() as folder:
+            audio = Path(folder) / "episode.wav"
+            audio.touch()
+            for backend, expected in [("metal", "auto"), ("transformers", "auto"), ("whisper", "en")]:
+                cmd = [sys.executable, "pipeline/run.py", str(audio), "--out-dir", folder,
+                       "--transcribe", "--transcribe-backend", backend, "--dry-run"]
+                self.assertIn("language=" + expected, subprocess.check_output(cmd, text=True))
+                self.assertIn("language=fr", subprocess.check_output([*cmd, "--language", "fr"], text=True))
+            manifest = Path(folder) / "jobs.json"
+            manifest.write_text(json.dumps([{"audio": str(audio)}, {"audio": str(audio), "language": "ja"}]))
+            cmd = [sys.executable, "pipeline/batch.py", "--manifest", str(manifest),
+                   "--out-root", folder, "--transcribe", "--dry-run"]
+            for flags, expected in [([], "auto"), (["--language", "de"], "de")]:
+                output = subprocess.check_output([*cmd, *flags], text=True)
+                self.assertIn("language=" + expected, output)
+                self.assertIn("language=ja", output)
 
     def test_provider_changes_clear_incompatible_defaults(self):
         options = SimpleNamespace(adapter="codex", model=None, effort=None,

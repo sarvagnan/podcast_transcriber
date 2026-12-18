@@ -46,6 +46,8 @@ from model_choices import list_models
 from transcribe import (
     DEFAULT_MODELS as DEFAULT_TRANSCRIBE_MODELS,
     TRANSCRIBE_BACKEND_CHOICES,
+    add_language_argument,
+    default_language,
     default_transcribe_backend,
     normalize_backend as normalize_transcribe_backend,
 )
@@ -155,7 +157,7 @@ def main():
     parser.add_argument("--transcribe-model", help="ASR model repo ID or local path (defaults to the chosen backend's default)")
     parser.add_argument("--transcribe-quant", choices=["fp16", "q8", "q4"], default="q8", help="Weight precision for cohere-metal (default: q8)")
     parser.add_argument("--transcribe-device", help="Optional device override for transcription backend (e.g. mps, cpu, cuda)")
-    parser.add_argument("--language", default="en")
+    add_language_argument(parser)
     parser.add_argument("--batch-size", type=int, default=None, help="ASR chunk batch size (default: 4 for cohere-metal, 8 for transformers/whisper)")
     parser.add_argument("--diarize-backend", choices=["metal", "cpu", "transformers"], default=default_diar)
     parser.add_argument("--limit-seconds", type=float, help="Optional duration cap for quick tests")
@@ -233,6 +235,7 @@ def main():
     viewer_path = out_dir / "viewer.html"
 
     tr_backend = normalize_transcribe_backend(args.transcribe_backend)
+    args.language = args.language or default_language(tr_backend)
     tr_model = args.transcribe_model or DEFAULT_TRANSCRIBE_MODELS[tr_backend]
     correction, chapters, ads = resolve_models(args)
     args.adapter, args.model, args.effort = correction
@@ -251,7 +254,7 @@ def main():
             _log(f"  rss context:  {ctx_path} ({'exists' if ctx_path.exists() else 'will fetch'})", to_stderr=to_stderr)
         if "transcribe" in selected:
             extra = f"/{args.transcribe_quant}" if tr_backend == "cohere-metal" else (f"/{args.transcribe_device}" if args.transcribe_device else "")
-            _log(f"  transcribe:   {tr_path} ({tr_model}, backend={tr_backend}{extra})", to_stderr=to_stderr)
+            _log(f"  transcribe:   {tr_path} ({tr_model}, backend={tr_backend}{extra}, language={args.language})", to_stderr=to_stderr)
         if "diarize" in selected:
             _log(f"  diarize:      {diar_path} (backend={args.diarize_backend})", to_stderr=to_stderr)
         if "combine" in selected:

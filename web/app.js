@@ -6,6 +6,7 @@ import { setupFeed, dateLabel } from "./feed.js";
 import { createPlayer } from "./player.js";
 import { embeddedMetadata } from "./artwork.js";
 import { SAMPLE_RATE } from "./asr/features.js";
+import { LANGUAGES } from "./asr/modelstore.js";
 import { combineTranscript, speakerStalls, UNKNOWN } from "./combine.js";
 import { fmtTime, parseRssXml } from "./rss.js";
 import { runLlmTasksInBrowser } from "./speaker_id.js";
@@ -22,6 +23,11 @@ const DEFAULT_HF_ASR_DIR = "https://huggingface.co/rjwittams/cohere-transcribe-2
 const DEFAULT_HF_DIAR_DIR = "https://huggingface.co/NealCaren/Nemotron-3-Diarization-ONNX/resolve/main/";
 
 const $ = (id) => document.getElementById(id);
+const languageNames = new Intl.DisplayNames(["en"], { type: "language" });
+for (const code of [...LANGUAGES].sort((a, b) => languageNames.of(a).localeCompare(languageNames.of(b), "en"))) {
+    $("speech-language").add(new Option(languageNames.of(code), code));
+}
+
 const localServer = ["localhost", "127.0.0.1"].includes(location.hostname)
     && new URL(".", import.meta.url).pathname === "/";
 
@@ -611,8 +617,9 @@ async function transcribeAudio(dec, asrDir, bench, tTotal0, onPartial) {
 
         const tAsrRun0 = performance.now();
         let doneSec = 0;
+        const language = $("speech-language").value;
         const segments = await transcriber.transcribe(dec.pcm, {
-            language: "en",
+            language: language === "auto" ? null : language,
             mode: "verbatim",
             timestamps: true,
             onSegment: (seg, segments) => {
@@ -633,8 +640,11 @@ async function transcribeAudio(dec, asrDir, bench, tTotal0, onPartial) {
         const words = segments.flatMap((s) => s.words || []);
         const asrRtf = dec.duration / Math.max(0.01, asrRunMs / 1000);
         state.asrResult = { segments, words, device: transcriber.device, decoderDevice: transcriber.decoderDevice };
-        setStage("asr", 1, `${words.length.toLocaleString()} words in ${(asrRunMs / 1000).toFixed(1)}s (${asrRtf.toFixed(1)}x RT)`);
+        const languages = [...new Set(segments.map(s => s.language).filter(Boolean))];
+        const summary = languages.length ? " · " + languages.map(code => languageNames.of(code)).join(", ") : "";
+        setStage("asr", 1, `${words.length.toLocaleString()} words in ${(asrRunMs / 1000).toFixed(1)}s (${asrRtf.toFixed(1)}x RT)${summary}`);
         bench.stages.asr = {
+            language, languages,
             runStartMs: Math.round(tAsrRun0 - tTotal0),
             device: transcriber.device,
             decoderDevice: transcriber.decoderDevice,

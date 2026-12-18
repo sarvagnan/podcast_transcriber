@@ -45,6 +45,15 @@ DEFAULT_MODELS = {
 
 TRANSCRIBE_BACKENDS = tuple(DEFAULT_MODELS.keys())
 TRANSCRIBE_BACKEND_CHOICES = TRANSCRIBE_BACKENDS + tuple(BACKEND_ALIASES.keys())
+COHERE_LANGUAGES = ("ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh")
+
+
+def add_language_argument(parser):
+    parser.add_argument("--language", help="Speech language code (e.g. fr) or auto. Defaults to auto for Cohere, en otherwise.")
+
+
+def default_language(backend: str) -> str:
+    return "auto" if backend in ("cohere-metal", "cohere-transformers") else "en"
 
 
 def default_transcribe_backend() -> str:
@@ -216,17 +225,19 @@ def run_cohere_transformers(wav_in: str, duration: float, args) -> dict:
         start += chunk.shape[0]
     print(f"{audio_s:.0f}s of audio in {len(chunks)} chunks", flush=True)
 
+    # Cohere v2 uses None for automatic decoding and script-aware word alignment.
+    language = None if args.language == "auto" else args.language
     words, texts = [], []
     started = time.time()
     for b in range(0, len(chunks), args.batch_size):
         batch = [c.numpy() for c in chunks[b : b + args.batch_size]]
-        inputs = processor.apply_transcription_request(batch, language=args.language)
+        inputs = processor.apply_transcription_request(batch, language=language)
         inputs = inputs.to(model.device, dtype=model.dtype)
         with torch.inference_mode():
             outputs = model.generate(**inputs, return_alignment_logits=True)
         transcripts = processor.decode(outputs.sequences, skip_special_tokens=True)
         aligned = processor.align_word_timestamps(
-            transcripts, outputs.alignment_logits, inputs["attention_mask"], language=args.language
+            transcripts, outputs.alignment_logits, inputs["attention_mask"], language=language
         )
         for i, chunk_result in enumerate(aligned):
             offset = offsets[b + i]
@@ -428,7 +439,7 @@ def main():
     parser.add_argument("--model", help="Model repo ID or local path (defaults to the backend's recommended model)")
     parser.add_argument("--quant", choices=["fp16", "q8", "q4"], default="q8", help="Weight precision for cohere-metal (default: q8)")
     parser.add_argument("--device", help="Optional device override (e.g. mps, cpu, cuda)")
-    parser.add_argument("--language", default="en")
+    add_language_argument(parser)
     parser.add_argument("--clean", action="store_true", help="Enable Cohere disfluency-removal mode (cohere-metal)")
     parser.add_argument("--batch-size", type=int, default=None, help="Chunk batch size (default: 4 for cohere-metal, 8 for transformers/whisper)")
     parser.add_argument("--limit-seconds", type=float, help="Only transcribe the first N seconds")
@@ -436,6 +447,7 @@ def main():
 
     backend = normalize_backend(args.backend)
     args.backend = backend
+    args.language = args.language or default_language(backend)
     if args.batch_size is None:
         args.batch_size = 4 if backend == "cohere-metal" else 8
     if not args.model:

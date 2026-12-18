@@ -4,6 +4,10 @@ Start the server with `python3 web/serve.py --port 8765` and open [the player](h
 
 ## Choose one episode
 
+Leave **Audio language** on **Detect automatically** for Cohere to identify speech during transcription. This applies to both uploads and RSS episodes, even when the feed declares a language. Choose a language before starting to use it for the whole recording. A manual choice can help when an intro or ad uses a different language from the show.
+
+Browser processing detects the language of each audio chunk and lists the languages in the transcription diagnostics. Native Cohere selects the language internally and saves the requested setting. Neither mode needs a separate detector. Cohere can misidentify speech outside the 14 languages in the menu. The language setting applies to transcription only.
+
 Paste a feed URL or type it and press **Load feed**. Search by title or episode number. Selecting **Transcribe** downloads that episode and starts processing. **Play** opens an existing recording and transcript. A feed can list episodes without playable audio.
 
 For a file on disk, expand **Use an audio file**. Optionally add a feed XML file under **Show notes from an RSS file** and enter an episode number or part of the title. Without a selector the first item supplies the notes. Choose **Open player & transcribe**.
@@ -21,7 +25,7 @@ uv run --locked python web/serve.py --native
 3. Keep the server running. It processes one episode at a time and shows the active stages. Reloading the page reconnects to an active job once the upload finishes. **Cancel** discards the unfinished run. If processing fails, check the message in the player and the terminal running the server.
 4. The player opens when the transcript and chapters are ready. To reopen the episode later, use **Saved local episodes** or bookmark its player URL. Either local launch command can open completed episodes.
 
-Native mode defaults to Cohere 2B Q8 for English transcription and Nemotron for numbered speakers. It keeps published MP3 chapters or timestamped show notes when available. Otherwise it uses BGE to find topic boundaries and numbers the chapters. The default settings keep the recording and transcript on this computer.
+Native mode defaults to Cohere 2B Q8 with automatic language detection and Nemotron for numbered speakers. It keeps published MP3 chapters or timestamped show notes when available. Otherwise it uses BGE to find topic boundaries and numbers the chapters. The default settings keep the recording and transcript on this computer.
 
 - **Transcription** offers local Cohere 2B, Cohere Nano, Whisper, Parakeet and Moondream models. Cohere on Metal supports Q4, Q8 and FP16. Selecting Deepgram Nova-3 sends the recording to Deepgram. Speaker separation always runs locally.
 - **Speaker names**, **Missing chapter titles** and **Ad verification** each have their own provider and editable model ID. Choose a speaker model to enable optional proofreading with that model. Only missing chapter titles and candidate ad passages need model calls. If an optional provider fails, the player reports the issue and keeps the available results.

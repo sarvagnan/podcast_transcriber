@@ -46,6 +46,8 @@ from run import ALL_STAGES, resolve_stages
 from transcribe import (
     DEFAULT_MODELS as DEFAULT_TRANSCRIBE_MODELS,
     TRANSCRIBE_BACKEND_CHOICES,
+    add_language_argument,
+    default_language,
     default_transcribe_backend,
     ensure_cohere_c_binary,
     normalize_backend as normalize_transcribe_backend,
@@ -72,7 +74,7 @@ class EpisodeJob:
     rss: str | None = None
     episode: str | None = None
     context: Path | None = None
-    language: str = "en"
+    language: str = "auto"
     # Runtime state
     wav_path: Path = field(init=False)
     ctx_path: Path = field(init=False)
@@ -613,7 +615,7 @@ def main() -> None:
     parser.add_argument("--transcribe-model", help="ASR model repo ID or local path")
     parser.add_argument("--transcribe-quant", choices=["fp16", "q8", "q4"], default="q8", help="Precision for cohere-metal (default: q8)")
     parser.add_argument("--transcribe-device", help="Optional device override for transcription backend")
-    parser.add_argument("--language", default="en")
+    add_language_argument(parser)
     parser.add_argument("--clean", action="store_true", help="Enable Cohere disfluency-removal mode")
     parser.add_argument("--batch-size", type=int, default=None, help="ASR chunk batch size (default: 4 for cohere-metal, 8 otherwise)")
     parser.add_argument(
@@ -667,8 +669,9 @@ def main() -> None:
     if not selected:
         raise SystemExit("No stages selected.")
 
-    jobs = _load_jobs(args)
     tr_backend = normalize_transcribe_backend(args.transcribe_backend)
+    args.language = args.language or default_language(tr_backend)
+    jobs = _load_jobs(args)
     tr_model = args.transcribe_model or DEFAULT_TRANSCRIBE_MODELS[tr_backend]
     batch_size = args.batch_size if args.batch_size is not None else (4 if tr_backend == "cohere-metal" else 8)
 
@@ -704,7 +707,7 @@ def main() -> None:
     )
     if args.dry_run:
         for j in jobs:
-            _log(f"  - {j.slug:32s} audio={j.audio} -> {j.out_dir}")
+            _log(f"  - {j.slug:32s} audio={j.audio} language={j.language} -> {j.out_dir}")
         return
 
     # Only spawn persistent Metal workers if at least one episode actually needs transcription.

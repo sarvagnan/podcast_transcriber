@@ -18,14 +18,18 @@ const { chromium } = require(process.env.PW || "playwright");
         await page.goto(base.href);
         await page.selectOption("#processor", "browser");
         assert.ok(await page.isVisible("#generation-settings"));
+        assert.equal(await page.inputValue("#speech-language"), "auto");
+        await page.selectOption("#speech-language", "es");
         await page.selectOption("#processor", "native");
         assert.ok(await page.isHidden("#generation-settings"));
+        assert.equal(await page.inputValue("#speech-language"), "es");
 
         await page.setInputFiles("#audio-file", {
             name: "invalid.wav", mimeType: "audio/wav", buffer: Buffer.from("invalid audio"),
         });
         await page.click("#native-models summary");
         await page.selectOption("#speech-model", "deepgram");
+        assert.ok(await page.isHidden("#speech-language"));
         assert.match(await page.textContent("#provider-notice"), /recording to Deepgram/);
         await page.selectOption("#provider-ads", "openai");
         assert.match(await page.textContent("#provider-notice"), /transcript text and show notes to OpenAI/);
@@ -33,6 +37,9 @@ const { chromium } = require(process.env.PW || "playwright");
         await page.getByText(/Confirm which data/).waitFor();
         await page.check("#allow-external");
         await page.selectOption("#speech-model", "cohere");
+        assert.ok(await page.isVisible("#speech-language"));
+        assert.equal(await page.inputValue("#speech-language"), "es");
+        await page.selectOption("#speech-language", "auto");
         assert.equal(await page.isChecked("#allow-external"), false);
         await page.selectOption("#provider-ads", "");
         assert.ok(await page.isHidden("#provider-consent"));
@@ -51,7 +58,8 @@ const { chromium } = require(process.env.PW || "playwright");
         const id = new URL(page.url()).searchParams.get("episode");
         assert.match(id, /^native-[0-9a-f]{32}$/);
         const result = await page.request.get(new URL("api/episodes/" + id, base).href);
-        const { turns, chapters } = await result.json();
+        const { turns, chapters, models } = await result.json();
+        assert.equal(models.language, "auto");
         const words = turns.reduce((n, turn) => n + turn.words.length, 0);
         assert.ok(words > 0 && chapters.length > 0);
         await page.reload();

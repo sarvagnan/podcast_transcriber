@@ -103,6 +103,7 @@ function modelSettings(catalog) {
     function update() {
         consent.checked = false;
         const item = catalog.speech.find(s => s.id === speech.value);
+        $("language-choice").hidden = !item.backend.startsWith("cohere-");
         precision.hidden = item.backend !== "cohere-metal";
         $("speech-note").textContent = ["moondream", "parakeet"].includes(item.id)
             ? "This model needs additional Python packages on the server." : item.model;
@@ -126,6 +127,7 @@ function modelSettings(catalog) {
 
     function read() {
         const options = { speech: speech.value, precision: precision.value, diarization: diar.value };
+        if (!$("language-choice").hidden) options.language = $("speech-language").value;
         for (const [stage, label] of tasks) {
             const adapter = $("provider-" + stage).value;
             if (!adapter) continue;
@@ -169,6 +171,7 @@ export function setupNative({ setBusy, message, open, current, catalog }) {
           <p class="muted">Keep the local server running. Models may download on first use.</p>
         </section>`);
     const selector = $("processor"), panel = $("native-progress"), cancel = $("native-cancel");
+    $("mode-description").after($("language-choice"));
     const enabled = () => selector.value === "native";
     const browserLabel = $("run-btn").textContent;
     const settings = modelSettings(catalog);
@@ -177,6 +180,7 @@ export function setupNative({ setBusy, message, open, current, catalog }) {
         $("native-models").hidden = !native;
         if (native) settings.update();
         else {
+            $("language-choice").hidden = false;
             $("provider-consent").hidden = true;
             $("mode-description").textContent = "Cohere Nano runs in this tab. Choose speaker naming, chapter titles and ad checks in Generation settings.";
             $("run-btn").textContent = browserLabel;
