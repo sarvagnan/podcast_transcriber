@@ -41,7 +41,8 @@ import sys
 import time
 from pathlib import Path
 
-from adapters import ADAPTERS
+from adapters import ADAPTERS, resolve_models
+from model_choices import list_models
 from transcribe import (
     DEFAULT_MODELS as DEFAULT_TRANSCRIBE_MODELS,
     TRANSCRIBE_BACKEND_CHOICES,
@@ -149,7 +150,7 @@ def main():
         "--transcribe-backend",
         choices=TRANSCRIBE_BACKEND_CHOICES,
         default=default_tr_backend,
-        help="ASR backend (default: cohere-metal on Apple Silicon)",
+        help="ASR backend (Deepgram sends the recording to an external API)",
     )
     parser.add_argument("--transcribe-model", help="ASR model repo ID or local path (defaults to the chosen backend's default)")
     parser.add_argument("--transcribe-quant", choices=["fp16", "q8", "q4"], default="q8", help="Weight precision for cohere-metal (default: q8)")
@@ -162,8 +163,8 @@ def main():
 
     # Correction LLM
     parser.add_argument("--adapter", choices=ADAPTERS, default="codex", help="Correction LLM adapter (default: codex)")
-    parser.add_argument("--model", default="gpt-6.1-terra", help="Correction model (default: gpt-6.1-terra)")
-    parser.add_argument("--effort", default="medium", help="Correction reasoning effort (default: medium)")
+    parser.add_argument("--model", help="Correction model (Codex default: gpt-6.1-terra)")
+    parser.add_argument("--effort", help="Correction reasoning effort (Codex default: medium)")
     parser.add_argument("--base-url", help="Custom API base URL (for openai/ollama/anthropic)")
     parser.add_argument("--concurrency", type=int, default=4, help="Parallel chunk workers for correction (default: 4)")
     parser.add_argument("--timeout", type=int, default=300, help="Per-call LLM timeout in seconds (default: 300)")
@@ -190,7 +191,15 @@ def main():
     parser.add_argument("--embed-chapters", action="store_true", help="Mux chapters.ffmeta into a copy of the input audio")
     parser.add_argument("--force", action="store_true", help="Re-run selected stages even if outputs already exist")
     parser.add_argument("--dry-run", action="store_true", help="Print planned stages and output paths without executing")
+    parser.add_argument("--list-models", action="store_true", help="List speech models and text providers, then exit")
+    parser.add_argument("--no-chapter-titles", action="store_true",
+                        help="Use local chapter boundaries with numbered titles when published chapters are missing")
     args = parser.parse_args()
+    if args.list_models:
+        list_models()
+        return
+    if args.no_chapter_titles:
+        args.chapter_method = "local-dp"
 
     selected = resolve_stages(args)
     if not selected and not args.embed_chapters:
@@ -225,12 +234,10 @@ def main():
 
     tr_backend = normalize_transcribe_backend(args.transcribe_backend)
     tr_model = args.transcribe_model or DEFAULT_TRANSCRIBE_MODELS[tr_backend]
-    ch_adapter = args.chapter_adapter or args.adapter
-    ch_model = args.chapter_model or args.model
-    ch_effort = args.chapter_effort or args.effort
-    ads_adapter = args.ads_adapter or ch_adapter
-    ads_model = args.ads_model or ch_model
-    ads_effort = args.ads_effort or ch_effort
+    correction, chapters, ads = resolve_models(args)
+    args.adapter, args.model, args.effort = correction
+    ch_adapter, ch_model, ch_effort = chapters
+    ads_adapter, ads_model, ads_effort = ads
 
     ordered = [s for s in ALL_STAGES if s in selected]
 
@@ -253,6 +260,9 @@ def main():
             _log(f"  correct:      {corr_path} + {out_dir / 'corrected.md'} ({args.adapter}/{args.model}, effort={args.effort})", to_stderr=to_stderr)
         if "chapters" in selected:
             mode = "blind" if args.blind_chapters else "with-context"
+            if args.no_chapter_titles:
+                mode += ", no LLM"
+                ch_adapter, ch_model = "local", args.chapter_embed_model
             _log(f"  chapters:     {ch_path} + {out_dir / 'chapters.md'} ({args.chapter_method}, {ch_adapter}/{ch_model}, {mode})", to_stderr=to_stderr)
         if "ads" in selected:
             ads_mode = "heuristic-only" if args.ads_heuristic_only else f"{ads_adapter}/{ads_model}"
@@ -398,6 +408,8 @@ def main():
             "--timeout",
             str(args.timeout),
         ]
+        if args.no_chapter_titles:
+            cmd.append("--no-titles")
         if ch_model:
             cmd += ["--model", ch_model]
         if ch_effort:

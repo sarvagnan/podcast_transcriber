@@ -40,7 +40,8 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from adapters import ADAPTERS
+from adapters import ADAPTERS, resolve_models
+from model_choices import list_models
 from run import ALL_STAGES, resolve_stages
 from transcribe import (
     DEFAULT_MODELS as DEFAULT_TRANSCRIBE_MODELS,
@@ -426,6 +427,8 @@ def _run_post_stages(
             "--timeout",
             str(args.timeout),
         ]
+        if args.no_chapter_titles:
+            cmd.append("--no-titles")
         if ch_model:
             cmd += ["--model", ch_model]
         if ch_effort:
@@ -605,7 +608,7 @@ def main() -> None:
         "--transcribe-backend",
         choices=TRANSCRIBE_BACKEND_CHOICES,
         default=default_tr_backend,
-        help="ASR backend (default: cohere-metal on Apple Silicon)",
+        help="ASR backend (Deepgram sends the recording to an external API)",
     )
     parser.add_argument("--transcribe-model", help="ASR model repo ID or local path")
     parser.add_argument("--transcribe-quant", choices=["fp16", "q8", "q4"], default="q8", help="Precision for cohere-metal (default: q8)")
@@ -628,8 +631,8 @@ def main() -> None:
 
     # Correction & Chapterization LLM
     parser.add_argument("--adapter", choices=ADAPTERS, default="codex", help="Correction LLM adapter (default: codex)")
-    parser.add_argument("--model", default="gpt-6.1-terra", help="Correction model (default: gpt-6.1-terra)")
-    parser.add_argument("--effort", default="medium", help="Correction reasoning effort (default: medium)")
+    parser.add_argument("--model", help="Correction model (Codex default: gpt-6.1-terra)")
+    parser.add_argument("--effort", help="Correction reasoning effort (Codex default: medium)")
     parser.add_argument("--base-url", help="Custom API base URL")
     parser.add_argument("--concurrency", type=int, default=4, help="Per-episode LLM chunk workers for correct.py (default: 4)")
     parser.add_argument("--timeout", type=int, default=300, help="Per-call LLM timeout in seconds")
@@ -650,7 +653,15 @@ def main() -> None:
 
     parser.add_argument("--force", action="store_true", help="Re-run selected stages even if outputs already exist")
     parser.add_argument("--dry-run", action="store_true", help="Print planned batch config and episodes without running")
+    parser.add_argument("--list-models", action="store_true", help="List speech models and text providers, then exit")
+    parser.add_argument("--no-chapter-titles", action="store_true",
+                        help="Use local chapter boundaries with numbered titles when published chapters are missing")
     args = parser.parse_args()
+    if args.list_models:
+        list_models()
+        return
+    if args.no_chapter_titles:
+        args.chapter_method = "local-dp"
 
     selected = resolve_stages(args)
     if not selected:
@@ -678,12 +689,10 @@ def main() -> None:
         diarize_backend = "transformers"
 
     args.diarize_backend = diarize_backend
-    ch_adapter = args.chapter_adapter or args.adapter
-    ch_model = args.chapter_model or args.model
-    ch_effort = args.chapter_effort or args.effort
-    ads_adapter = args.ads_adapter or ch_adapter
-    ads_model = args.ads_model or ch_model
-    ads_effort = args.ads_effort or ch_effort
+    correction, chapters, ads = resolve_models(args)
+    args.adapter, args.model, args.effort = correction
+    ch_adapter, ch_model, ch_effort = chapters
+    ads_adapter, ads_model, ads_effort = ads
     ordered_stages = [s for s in ALL_STAGES if s in selected]
     use_persistent_metal = "transcribe" in selected and tr_backend == "cohere-metal"
 

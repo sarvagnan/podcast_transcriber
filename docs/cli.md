@@ -8,7 +8,7 @@ Use this workflow for resumable runs, batch processing and files you can keep. R
 - Python 3.12+ and [`uv`](https://docs.astral.sh/uv/)
 - `ffmpeg` and `ffprobe` on `PATH`
 - Xcode Command Line Tools (`cc`, `make`) — native Metal binaries in `diarize_c/` and `vendor/cohere-asr.c/` compile automatically on first run
-- An LLM backend for naming, proofreading, chapter generation and ad verification. Supported adapters include `codex`, `claude`, `opencode`, `pi`, `ollama`, `openai` and `anthropic`.
+- An optional LLM backend for naming, proofreading, generated chapter titles and ad verification. Local transcription, speaker separation and numbered chapters work without an LLM.
 
 ## Setup
 
@@ -69,7 +69,35 @@ uv run python pipeline/run.py episode.mp3 --rss feed.xml \
 
 ### Choosing backends and models
 
-The local server examples assume an OpenAI-compatible endpoint on port 8080 with the specified model loaded. The optional Parakeet and Moondream backends need extra packages. Use `uv run python pipeline/run.py --help` for all options.
+Run `uv run python pipeline/run.py --list-models` to see speech presets and text providers. The batch runner accepts the same flag. Choose the transcription backend and model separately from the language models. The optional Parakeet and Moondream backends need extra packages.
+
+Set credentials in the environment that launches the CLI or native player. The player accepts model IDs and keeps endpoints and keys on the server.
+
+| Provider | Setup | Data sent |
+| --- | --- | --- |
+| `deepgram` | Set `DEEPGRAM_API_KEY` for [prerecorded transcription](https://developers.deepgram.com/docs/pre-recorded-audio). The default model is `nova-3`. | Full recording as mono WAV |
+| `ollama` | Start Ollama on port 11434 and choose an installed model tag. | Text to the local Ollama server |
+| `openai` or `anthropic` | Set `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`. | Text to the selected API |
+| `compatible` | Set `PODCAST_LLM_BASE_URL` to an OpenAI-compatible base such as `http://127.0.0.1:8080/v1`. Set `PODCAST_LLM_API_KEY` if needed. The server must accept chat completions with JSON schema output. | Text to the configured server |
+| `codex`, `claude`, `opencode` or `pi` | Install and sign in to the relevant CLI. | Text to the provider used by that CLI |
+
+The full CLI run still defaults to Codex. To match the native player's local defaults, select the stages explicitly. To mix providers, set a model ID for each provider. Chapters inherit the correction model and ads inherit the chapter model until you override them. Changing providers resets the inherited model and effort. Use a fresh output directory or `--force` when comparing models because completed stages are cached.
+
+```bash
+# Local transcription, numbered speakers and chapters, no LLM calls
+uv run python pipeline/run.py episode.mp3 \
+  --stages transcribe,diarize,combine,chapters --no-chapter-titles
+
+# External speech recognition with local speaker separation
+uv run python pipeline/run.py episode.mp3 --out-dir runs/remote-speech \
+  --transcribe-backend deepgram --transcribe-model nova-3 --transcribe --diarize --combine
+
+# Local speech recognition with independently selected text providers
+uv run python pipeline/run.py episode.mp3 --out-dir runs/mixed \
+  --adapter ollama --model qwen3.5:latest --speakers-only \
+  --chapter-method local-dp --chapter-adapter anthropic --chapter-model claude-sonnet-4-6 \
+  --ads-adapter openai --ads-model gpt-5-mini
+```
 
 ```bash
 # Faster / lower-RAM transcription (Cohere Nano Q4 or Cohere 2B Q4)
@@ -93,14 +121,14 @@ uv run python pipeline/run.py episode.mp3 --rss feed.xml \
 
 # Local / offline chapterization (adaptive BGE-small DP + small local LLM titler)
 uv run python pipeline/run.py episode.mp3 --rss feed.xml \
-  --adapter openai --model LFM3-1.7B --base-url http://127.0.0.1:8080/v1 \
+  --adapter compatible --model LFM3-1.7B --base-url http://127.0.0.1:8080/v1 \
   --chapter-method local-dp
 # Or boundary detection only (zero LLM calls):
 uv run python pipeline/chapterize.py runs/episode/combined.json runs/episode/chapters.json --method local-dp --no-titles
 
 # External ad detection & non-destructive tagging (separate model or standalone)
 uv run python pipeline/run.py --out-dir runs/episode --rss feed.xml \
-  --ads --ads-adapter openai --ads-model LFM3-1.7B --base-url http://127.0.0.1:8080/v1
+  --ads --ads-adapter compatible --ads-model LFM3-1.7B --base-url http://127.0.0.1:8080/v1
 ```
 
 ## Batch processing

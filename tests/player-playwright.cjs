@@ -5,7 +5,7 @@ const assert = require("node:assert/strict");
 (async () => {
     const base = new URL(process.argv[2] || "http://127.0.0.1:8765/");
     assert.ok(["localhost", "127.0.0.1"].includes(base.hostname) && base.pathname.endsWith("/"));
-    const browser = await chromium.launch();
+    const browser = await chromium.launch({ channel: process.env.PW_CHANNEL });
     try {
         const page = await browser.newPage();
         const errors = [], requests = [];
@@ -19,6 +19,10 @@ const assert = require("node:assert/strict");
                 return route.abort();
             }
             const path = url.pathname.slice(base.pathname.length);
+            if (base.pathname !== "/" && ["api/native", "native.js", "native.css"].includes(path)) {
+                errors.push("Hosted player requested " + path);
+                return route.abort();
+            }
             if (path === "api/samples" && base.pathname === "/") return route.fulfill({ json: [] });
             if (path === "api/rss" || path === "api/audio") {
                 requests.push([request.method(), path, request.postDataJSON().url]);
@@ -63,6 +67,7 @@ const assert = require("node:assert/strict");
         await page.press("#rss-url", "Enter");
         await page.getByRole("button", { name: /First show/ }).click();
         await page.getByText(/Test audio unavailable/).waitFor();
+        assert.equal(await page.locator("#processor").count(), 0);
         assert.deepEqual(requests, [
             ["POST", "api/rss", "https://show.example/rss"],
             ["POST", "api/audio", "https://show.example/podcast/episode.mp3"],

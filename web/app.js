@@ -115,11 +115,34 @@ async function openSaved(slug) {
         resetEpisode();
         state.audioFile = null;
         state.context = null;
+        $("audio-file").value = "";
+        $("rss-file").value = "";
         $("audio-label").textContent = "Choose audio";
         $("rss-label").textContent = "none";
         const media = await episodeMedia(file);
-        const published = media.chapters ?? chaptersFromNotes(data.notes);
-        player.load({ ...data, ...media, chapters: published.length ? published : data.chapters });
+        if (data.native) {
+            state.audioSeconds = data.duration;
+            state.context = { show: { title: data.show }, episode: { title: data.title, show_notes: data.notes } };
+            state.combined = { turns: data.turns };
+            state.speakerMap = new Map(Object.entries(data.speakers || {}).map(([id, info]) => [Number(id), info]));
+            state.ads = data.adReport?.ads || [];
+            state.llmResult = { nativeAdReport: data.adReport };
+            state.chapters = data.chapters;
+            state.chapterSource = data.method === "local-dp" ? "native" : data.method;
+            const talkTime = {};
+            for (const turn of data.turns) {
+                talkTime[turn.speaker] = (talkTime[turn.speaker] || 0) + turn.end - turn.start;
+            }
+            state.diarResult = { talkTime };
+            player.load({ ...media, title: data.title, show: data.show, notes: data.notes, duration: data.duration });
+            renderSpeakersAndTranscript();
+            renderChapters();
+            renderAds();
+            player.status((data.warnings || []).join(" "));
+        } else {
+            const published = media.chapters ?? chaptersFromNotes(data.notes);
+            player.load({ ...data, ...media, chapters: published.length ? published : data.chapters });
+        }
         episodePath(slug);
         openPlayer();
     } catch (error) {
@@ -216,6 +239,7 @@ function resetEpisode() {
     Object.assign(state, { combined: null, audioBuffer16k: null, audioSeconds: 0,
         asrResult: null, diarResult: null, speakerMap: new Map(), chapters: [], chapterSource: null, ads: [], llmResult: null });
     for (const id of ["return-player", "results-card", "ads-card", "chapters-card"]) $(id).hidden = true;
+    $("diagnostics").hidden = !!native?.enabled();
     $("search-box").value = "";
     $("hide-ads").checked = false;
     for (const stage of ["decode","asr","diar","llm","chapters","ads"]) setStage(stage, 0, "Idle");
@@ -405,7 +429,7 @@ function renderAds() {
 
 function exportAdsJson() {
     const adSec = Math.round((state.ads || []).reduce((a, x) => a + (x.duration || 0), 0) * 100) / 100;
-    const payload = {
+    const payload = state.llmResult?.nativeAdReport || {
         method: "hybrid (browser WebGPU)",
         duration: Math.round(state.audioSeconds * 100) / 100,
         failed_candidates: state.llmResult?.failedAdWindows || [],
@@ -426,6 +450,7 @@ function exportChaptersJson() {
     const payload = {
         version: "1.2.0",
         method: state.chapterSource === "embedded" ? "embedded (ID3 CHAP)"
+            : state.chapterSource === "native" ? "local-dp (native)"
             : state.chapterSource === "show-notes" ? "show notes" : "local-dp (browser WebGPU/WASM)",
         duration: Math.round(state.audioSeconds * 100) / 100,
         chapters: state.chapters.map((c) => ({
@@ -446,6 +471,7 @@ function exportChaptersJson() {
 
 function renderSpeakersAndTranscript({ namesOnly = false } = {}) {
     if (!state.combined) return;
+    $("diagnostics").hidden = false;
     if (namesOnly) player.setSpeakerNames(state.speakerMap);
     else showTranscript();
     const spIds = [...new Set(state.combined.turns.map((t) => t.speaker))].sort((a, b) => a - b);
@@ -1014,9 +1040,11 @@ async function runPipeline(cover = "", id = null) {
 $("audio-file").addEventListener("change", (e) => {
     const f = e.target.files?.[0];
     if (!f) return;
+    const replace = state.audioFile || state.combined;
     resetEpisode();
-    if (state.audioFile) {
+    if (replace) {
         state.context = null;
+        $("rss-file").value = "";
         $("rss-label").textContent = "none";
     }
     state.audioFile = f;
@@ -1037,6 +1065,19 @@ $("rss-file").addEventListener("change", async (e) => {
     log(`Loaded RSS file: ${state.context.show.title} — ${state.context.episode.title}`);
 });
 
+let native;
+function startProcessing(cover, id) {
+    if (!native?.enabled()) return runPipeline(cover, id);
+    if (!state.audioFile) {
+        inputMessage("Choose a recording first.");
+        $("input-message").scrollIntoView({ block: "nearest" });
+        return;
+    }
+    if ($("run-btn").disabled) return;
+    resetEpisode();
+    return native.start(state.audioFile, state.context);
+}
+
 setupFeed({
     setBusy,
     recent, play: playRecent,
@@ -1045,7 +1086,7 @@ setupFeed({
         state.context = context;
         $("audio-label").textContent = file.name;
         $("rss-label").textContent = context.show.title + " — " + context.episode.title;
-        return runPipeline(cover, id);
+        return startProcessing(cover, id);
     },
 });
 
@@ -1062,7 +1103,7 @@ $("load-sample-btn").addEventListener("click", async () => {
     }
 });
 
-$("run-btn").addEventListener("click", () => runPipeline());
+$("run-btn").addEventListener("click", () => startProcessing());
 $("search-box").addEventListener("input", renderTranscriptOnly);
 $("hide-ads")?.addEventListener("change", renderTranscriptOnly);
 $("export-md-btn").addEventListener("click", exportMarkdown);
@@ -1081,14 +1122,16 @@ if (localServer) window.__runSample = async (slug, { enableLlm = true, enableCha
     return window.__podcastBench;
 };
 
-async function loadAvailableSamples() {
+async function loadAvailableSamples(openId) {
     try {
         const resp = await fetch("/api/samples");
-        if (!resp.ok) return;
+        if (!resp.ok) throw new Error("Could not load the local library.");
         const samples = await resp.json();
-        if (!Array.isArray(samples) || !samples.length) return;
+        if (!Array.isArray(samples)) throw new Error("Invalid library response.");
+        if (openId && !samples.some(s => s.slug === openId && s.ready)) throw new Error("Episode unavailable.");
+        if (!samples.length) return;
         const sel = $("sample-select");
-        sel.innerHTML = "";
+        sel.replaceChildren();
         for (const s of samples) {
             const opt = document.createElement("option");
             opt.value = s.slug;
@@ -1100,15 +1143,29 @@ async function loadAvailableSamples() {
         sel.onchange = () => {
             $("open-saved").hidden = sel.selectedOptions[0]?.dataset.ready !== "true";
         };
-        const selected = new URLSearchParams(location.search).get("episode");
-        if (!$("run-btn").disabled && selected && samples.some(s => s.slug === selected && s.ready)) {
+        const selected = openId || new URLSearchParams(location.search).get("episode");
+        if ((openId || !$("run-btn").disabled) && selected && samples.some(s => s.slug === selected && s.ready)) {
             sel.value = selected;
             await openSaved(selected);
         }
         sel.onchange();
-    } catch { /* static hosting without local samples */ }
+    } catch {
+        if (openId) inputMessage("Episode saved. Reload the local player to open it.");
+    }
 }
 
 detectEnv();
-if (localServer) loadAvailableSamples();
-else $("feed-hint").textContent = "Use a public HTTPS feed. This site retrieves the feed and selected audio. Transcription runs in your browser.";
+if (localServer) {
+    try {
+        const response = await fetch("/api/native", { cache: "no-store" });
+        const config = response.ok && await response.json();
+        if (config.enabled) {
+            const { setupNative } = await import("./native.js");
+            native = setupNative({ setBusy, message: inputMessage, open: loadAvailableSamples,
+                current: config.job, catalog: config.catalog });
+        }
+    } catch (error) {
+        console.warn("Native processing unavailable", error);
+    }
+    loadAvailableSamples();
+} else $("feed-hint").textContent = "Use a public HTTPS feed. This site retrieves the feed and selected audio. Transcription runs in your browser.";

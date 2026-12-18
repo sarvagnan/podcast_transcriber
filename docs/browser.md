@@ -8,9 +8,30 @@ Paste a feed URL or type it and press **Load feed**. Search by title or episode 
 
 For a file on disk, expand **Use an audio file**. Optionally add a feed XML file under **Show notes from an RSS file** and enter an episode number or part of the title. Without a selector the first item supplies the notes. Choose **Open player & transcribe**.
 
+## Native processing
+
+On an Apple Silicon Mac, install Python 3.12+, `uv`, `ffmpeg`, `ffprobe` and the Xcode Command Line Tools. From the repository root, run
+
+```sh
+uv run --locked python web/serve.py --native
+```
+
+1. Open [the local player](http://127.0.0.1:8765/). Under **Process audio**, choose **On this computer · Native** to run the Python pipeline or **In this browser · WebGPU** to use the browser models. The ordinary server command and hosted player only offer browser processing.
+2. Expand **Native models** to change models. Choose a recording up to 512 MiB and click **Transcribe locally** or **Transcribe episode**, or load a feed and select an episode. The first run builds the required backends and downloads any missing local model weights. Allow several gigabytes of free space.
+3. Keep the server running. It processes one episode at a time and shows the active stages. Reloading the page reconnects to an active job once the upload finishes. **Cancel** discards the unfinished run. If processing fails, check the message in the player and the terminal running the server.
+4. The player opens when the transcript and chapters are ready. To reopen the episode later, use **Saved local episodes** or bookmark its player URL. Either local launch command can open completed episodes.
+
+Native mode defaults to Cohere 2B Q8 for English transcription and Nemotron for numbered speakers. It keeps published MP3 chapters or timestamped show notes when available. Otherwise it uses BGE to find topic boundaries and numbers the chapters. The default settings keep the recording and transcript on this computer.
+
+- **Transcription** offers local Cohere 2B, Cohere Nano, Whisper, Parakeet and Moondream models. Cohere on Metal supports Q4, Q8 and FP16. Selecting Deepgram Nova-3 sends the recording to Deepgram. Speaker separation always runs locally.
+- **Speaker names**, **Missing chapter titles** and **Ad verification** each have their own provider and editable model ID. Choose a speaker model to enable optional proofreading with that model. Only missing chapter titles and candidate ad passages need model calls. If an optional provider fails, the player reports the issue and keeps the available results.
+- Configure [provider access](cli.md#choosing-backends-and-models) before starting the server. Review the data-sharing notice and check the box for each run that uses a provider. Text providers can receive transcript text and episode details. Proofreading can send the full transcript in chunks. Providers may charge for requests already sent, even after cancellation.
+
+The server saves completed runs under `runs/podcasts/native-<id>/`, outside browser history. Each folder includes an MP3, episode information, transcript and chapters. MP3 uploads are preserved. Other recordings are converted to MP3 for playback. Clearing browser data leaves these copies on disk. To remove one, delete its folder. Anyone with access to the local server can open the saved episodes.
+
 ## Listen and export
 
-Words appear as speech recognition progresses. Click a word, timestamp or chapter to play from that point. Scroll to read ahead, then turn **Follow** back on to follow playback. Click the artwork in the bottom bar to open **Now playing**. The skip buttons move back 15 seconds or forward 30 seconds.
+In browser mode, words appear as speech recognition progresses. In either mode, click a word, timestamp or chapter to play from that point. Scroll to read ahead, then turn **Follow** back on to follow playback. Click the artwork in the bottom bar to open **Now playing**. The skip buttons move back 15 seconds or forward 30 seconds.
 
 The time estimate covers speech recognition. Speaker separation runs alongside it and can finish later. Speaker names appear as soon as the player checks them against the complete transcript and feed credits. On longer episodes the default model can check potential ads while speech recognition is still running. You can keep listening and searching while the model finishes chapter titles and any remaining checks. Wait for those stages to finish before exporting the complete results.
 
@@ -18,7 +39,7 @@ Choose **Open episode** to return to the start screen, then expand **Processing 
 
 ## Recently transcribed
 
-By default the browser saves each completed transcription, including files opened from disk. Clear **Save audio and results in this browser** before starting to opt out. This preference is remembered when browser storage is available. Wait for processing to finish before closing the tab. A partial transcript cannot resume processing after a reload.
+In browser mode the player saves each completed transcription by default, including files opened from disk. Clear **Save audio and results in this browser** before starting to opt out. This preference is remembered when browser storage is available. Wait for processing to finish before closing the tab. A partial browser transcript cannot resume processing after a reload.
 
 Choose **Open episode**, then **Play** or **Resume** under **Recently transcribed**. The player restores the original recording, transcript, speaker labels, chapters, summaries, ad results and playback position. Reopening skips the download and model runs, so changed ads cannot shift the timestamps. Feed items match on feed URL and episode GUID, or on the audio URL if no GUID exists. **Remove** deletes the saved copy and lets you transcribe the feed item again.
 

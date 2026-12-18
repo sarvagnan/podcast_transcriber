@@ -22,6 +22,18 @@ python3 web/serve.py
 
 The browser runs the models on your device. The server fetches the requested feed and episode, so use the local version for private feed links. Files you open from disk stay on your device. Check important quotes and speaker names against the recording.
 
+## Run native transcription from the player
+
+On an Apple Silicon Mac with [the native tools](docs/cli.md#requirements) installed, start the player with this command. No LLM account is required.
+
+```sh
+uv run --locked python web/serve.py --native
+```
+
+Open [the local player](http://127.0.0.1:8765/), leave **Process audio** set to **On this computer · Native**, choose an audio file and click **Transcribe locally**. You can also select a feed episode. The Python pipeline saves the audio, transcript and chapters on disk and opens the completed episode in the player. See [native processing](docs/browser.md#native-processing) for model downloads, storage and limits.
+
+Expand **Native models** to change transcription models or select separate providers for speaker names, proofreading, chapter titles and ad checks. The player defaults to local processing. Deepgram receives audio when selected. Text providers can receive transcript excerpts and show notes. See [model selection and credentials](docs/cli.md#choosing-backends-and-models) or run `uv run python pipeline/run.py --list-models`.
+
 ## More guides
 
 - [Browser player](docs/browser.md) covers settings, downloads, privacy and troubleshooting.

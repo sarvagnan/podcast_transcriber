@@ -519,6 +519,7 @@ def run_local_dp_chapterize(
     starts = [0] + cuts
     spans = [(starts[i], starts[i + 1] if i + 1 < len(starts) else len(segments)) for i in range(len(starts))]
     hint_block = _spelling_hints(ctx)
+    title_errors = []
 
     def _title_one(idx: int) -> dict:
         a, b = spans[idx]
@@ -555,6 +556,7 @@ def run_local_dp_chapterize(
             title = (resp.get("title") or "").strip() or f"Chapter {idx + 1}"
             summary = (resp.get("summary") or "").strip()
         except Exception as exc:
+            title_errors.append(idx)
             print(f"  [warn] chapter {idx + 1} titling failed ({exc}); using fallback", flush=True)
             title, summary = f"Chapter {idx + 1}", ""
         return {
@@ -576,6 +578,7 @@ def run_local_dp_chapterize(
             chapters = list(ex.map(_title_one, range(len(spans))))
 
     meta = {
+        "title_errors": len(title_errors),
         "embed_model": args.embed_model,
         "dp_seconds": round(dp_s, 2),
         "adaptive_lambda": round(chosen_lam, 3),

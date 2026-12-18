@@ -1,0 +1,26 @@
+#studio {
+  #processing-mode { gap: 8px; padding-block: 16px }
+  #processing-mode .row, #native-progress .row { justify-content: space-between }
+  #processing-mode label[for="processor"] { font: 600 20px/1.3 var(--heading); letter-spacing: -.025em }
+  #processor { color: var(--primary); background: var(--wash); border-color: transparent }
+  #native-models { margin-top: 6px; border-top: 1px solid var(--border); padding-top: 12px; font-size: 14px }
+  #native-models p { margin: 8px 0 0; overflow-wrap: anywhere }
+  #native-models .row { justify-content: start; gap: 8px }
+  #native-models .row > :first-child, #native-models input[type=text] { flex: 1 1 140px }
+  .model-fields { display: grid; grid-template-columns: 165px minmax(0, 1fr); gap: 10px; align-items: center }
+  #proofread-choice, #provider-consent { display: flex; gap: 8px; align-items: baseline; font-size: 14px }
+  #provider-consent { padding: 12px; background: var(--wash); border-radius: 9px }
+  @media (max-width: 580px) {
+    #text-models .row > select { flex-basis: 100% }
+    #native-models[open] #model-summary { display: none }
+    .model-fields { grid-template-columns: minmax(0, 1fr); gap: 6px }
+    .model-fields label:not(:first-child) { margin-top: 6px }
+    #native-models select, #native-models input[type=text] { font-size: 16px }
+  }
+  #native-progress { background: var(--card); border: 1px solid var(--primary); padding: 18px; border-radius: 15px }
+  #native-progress .row > div { min-width: 0; flex: 1 }
+  #native-status { color: var(--primary); font-size: 14px }
+  #native-progress progress { width: 100%; accent-color: var(--primary); height: 8px; margin-top: 14px }
+  #native-progress p, #mode-description { margin: 0 }
+  @media (max-width: 480px) { #processor { width: 100%; font-size: 16px } }
+}

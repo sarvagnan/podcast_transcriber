@@ -14,3 +14,7 @@ __pycache__/
 *.onnx.data
 *.safetensors
 *.gguf
+
+# Served only by the opt-in local Python server
+native.js
+native.css

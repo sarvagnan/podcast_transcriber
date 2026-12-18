@@ -1,10 +1,11 @@
-"""Local static dev server for the browser WebGPU podcast pipeline.
+"""Loopback player server with optional native processing.
 
 Serves:
   /                       -> web/
   /models/cohere-nano/    -> local HF cache of rjwittams/cohere-transcribe-2-nano-onnx-q4
   /models/nemotron-diar/  -> local HF cache of NealCaren/Nemotron-3-Diarization-ONNX
   /samples/               -> runs/podcasts/
+  /api/native             -> local job status and submission (with --native)
 
 Sets COOP/COEP headers (credentialless) so SharedArrayBuffer + multithreaded WASM work
 alongside Hugging Face model downloads.
@@ -29,9 +30,12 @@ from urllib.parse import parse_qs, unquote, urlsplit
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 from pipeline.build_player import episode_data
+from pipeline.model_choices import catalog
+from pipeline.native_jobs import NativeError, NativeJobs, native_episode, read_context
 
 WEB_DIR = REPO_ROOT / "web"
 SAMPLES_DIR = REPO_ROOT / "runs" / "podcasts"
+NATIVE_ID = re.compile(r"native-[0-9a-f]{32}")
 
 
 def find_hf_snapshot(repo_folder: str) -> Path | None:
@@ -123,6 +127,19 @@ def _fetch(url):
 
 
 class Handler(SimpleHTTPRequestHandler):
+    def parse_request(self):
+        if not super().parse_request():
+            return False
+        # A public hostname resolving to loopback must not grant access to local runs.
+        port = self.server.server_port
+        allowed = {f"{name}:{port}" for name in ("127.0.0.1", "localhost")}
+        if port == 80:
+            allowed.update(("127.0.0.1", "localhost"))
+        if self.headers.get("Host") not in allowed:
+            self.send_error(403, "Use the local server address.")
+            return False
+        return True
+
     def send_header(self, keyword, value):
         # Match the Worker's precompressed runtime response, including on HEAD.
         if (keyword.lower() == "content-type" and value != self.error_content_type
@@ -134,7 +151,8 @@ class Handler(SimpleHTTPRequestHandler):
     def end_headers(self):
         self.send_header("Cross-Origin-Opener-Policy", "same-origin")
         self.send_header("Cross-Origin-Embedder-Policy", "credentialless")
-        self.send_header("Cross-Origin-Resource-Policy", "cross-origin")
+        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+        self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Cache-Control", "no-cache")
         super().end_headers()
 
@@ -204,8 +222,37 @@ class Handler(SimpleHTTPRequestHandler):
             else:
                 self._send_json(502, {"error": "Could not fetch the podcast. Check the link and try again."})
 
+    def _native_post(self, path, jobs):
+        if (self.headers.get("Origin") != "http://" + self.headers["Host"]
+                or self.headers.get("Sec-Fetch-Site", "same-origin") != "same-origin"
+                or self.headers.get_content_type() != "application/octet-stream"):
+            return self._send_json(403, {"error": "Start native processing from the local player."})
+        if path == "/api/native/cancel":
+            if not jobs.cancel(self.headers.get("X-Job-Id")):
+                return self._send_json(409, {"error": "This job is no longer running."})
+            return self._send_json(202, {"cancelled": True})
+        try:
+            length = int(self.headers.get("Content-Length", 0))
+            prefix = int(self.headers.get("X-Metadata-Bytes", 0))
+            if self.headers.get("Transfer-Encoding") or not 0 < prefix <= 1024 * 1024 or length <= prefix:
+                raise NativeError("Choose a nonempty recording and keep show notes under 1 MiB.")
+            if length - prefix > MAX_AUDIO:
+                return self._send_json(413, {"error": "Audio exceeds 512 MiB. Choose a smaller recording."})
+            self.connection.settimeout(60)
+            context, models = read_context(self.rfile.read(prefix))
+            job = jobs.start(self.rfile, length - prefix, context, models)
+            if not job:
+                return self._send_json(409, {"error": "A native job is running. Reload to follow its progress."})
+            return self._send_json(202, job)
+        except NativeError as exc:
+            return self._send_json(400, {"error": str(exc)})
+        except (ValueError, OSError):
+            return self._send_json(400, {"error": "Incomplete upload. Try selecting the file again."})
+
     def do_POST(self):
         path = urlsplit(self.path).path
+        if path in ("/api/native", "/api/native/cancel") and getattr(self.server, "jobs", None):
+            return self._native_post(path, self.server.jobs)
         if path not in ("/api/rss", "/api/audio"):
             return self._send_json(404, {"error": "Unknown endpoint."})
         if self.headers.get_content_type() != "application/json" or self.headers.get("Sec-Fetch-Site") == "cross-site":
@@ -224,6 +271,10 @@ class Handler(SimpleHTTPRequestHandler):
     def do_GET(self):
         parts = urlsplit(self.path)
         clean = unquote(parts.path)
+        if clean == "/api/native":
+            jobs = getattr(self.server, "jobs", None)
+            return self._send_json(200, {"enabled": bool(jobs), "job": jobs.status() if jobs else None,
+                                         "catalog": catalog() if jobs else None})
         if clean == "/api/rss":
             return self._podcast((parse_qs(parts.query).get("url") or [""])[0].strip())
         if clean.startswith("/api/episodes/"):
@@ -232,6 +283,8 @@ class Handler(SimpleHTTPRequestHandler):
             if not slug or source.parent != SAMPLES_DIR.resolve() or source.name != slug:
                 return self._send_json(404, {"error": "Unknown episode"})
             try:
+                if NATIVE_ID.fullmatch(slug):
+                    return self._send_json(200, native_episode(source))
                 return self._send_json(200, episode_data(source))
             except (OSError, KeyError, TypeError, ValueError):
                 return self._send_json(404, {"error": "No saved transcript for this episode"})
@@ -255,7 +308,8 @@ class Handler(SimpleHTTPRequestHandler):
                             label = f"{title} ({dur_str})" if dur > 0 else title
                         except Exception:
                             pass
-                    ready = all((d / "base" / file).is_file() for file in ("corrected.json", "chapters.json"))
+                    transcript = "combined.json" if NATIVE_ID.fullmatch(d.name) else "corrected.json"
+                    ready = all((d / "base" / file).is_file() for file in (transcript, "chapters.json"))
                     samples.append({"slug": d.name, "label": label, "duration": dur, "ready": ready})
                 samples.sort(key=lambda x: x["duration"])
             body = json.dumps(samples).encode("utf-8")
@@ -278,7 +332,7 @@ class Handler(SimpleHTTPRequestHandler):
         return str(WEB_DIR / (rel or "index.html"))
 
     def log_message(self, fmt, *args):
-        if urlsplit(getattr(self, "path", "")).path in ("/api/rss", "/api/audio"):
+        if urlsplit(getattr(self, "path", "")).path in ("/api/rss", "/api/audio", "/api/native"):
             return  # Private feed and audio URLs can contain access tokens.
         print(f"[web] {self.address_string()} {fmt % args}", flush=True)
 
@@ -286,12 +340,24 @@ class Handler(SimpleHTTPRequestHandler):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--port", type=int, default=8765)
+    p.add_argument("--native", action="store_true", help="Enable local processing with the native Python pipeline")
     args = p.parse_args()
+    if args.native:
+        from importlib.util import find_spec
+        if any(find_spec(name) is None for name in ("numpy", "torch", "transformers", "huggingface_hub")):
+            p.error("Missing native dependencies. Start with uv run --locked python web/serve.py --native")
     for k, v in MOUNTS.items():
         print(f"mount {k:24s} -> {v}", flush=True)
-    srv = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
-    print(f"Serving Podcast Transcriber at http://127.0.0.1:{args.port}/", flush=True)
-    srv.serve_forever()
+    with ThreadingHTTPServer(("127.0.0.1", args.port), Handler) as srv:
+        srv.jobs = NativeJobs(SAMPLES_DIR) if args.native else None
+        print(f"Serving Podcast Transcriber at http://127.0.0.1:{srv.server_port}/", flush=True)
+        try:
+            srv.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            if srv.jobs:
+                srv.jobs.close()
 
 
 if __name__ == "__main__":

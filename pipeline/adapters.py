@@ -338,9 +338,19 @@ def _run_openai(
     model: str | None,
     base_url: str | None,
     timeout: int,
+    compatible: bool = False,
 ) -> tuple[dict, dict]:
-    url = (base_url or "https://api.openai.com/v1").rstrip("/") + "/chat/completions"
-    key = os.environ.get("OPENAI_API_KEY") or os.environ.get("OPENROUTER_API_KEY") or ""
+    if compatible:
+        base_url = base_url or os.environ.get("PODCAST_LLM_BASE_URL")
+        if not base_url or not model:
+            raise ValueError("Set PODCAST_LLM_BASE_URL and specify the compatible server's model.")
+        key = os.environ.get("PODCAST_LLM_API_KEY")
+    else:
+        base_url = base_url or "https://api.openai.com/v1"
+        key = os.environ.get("OPENAI_API_KEY")
+        if base_url.rstrip("/") == "https://openrouter.ai/api/v1":
+            key = os.environ.get("OPENROUTER_API_KEY") or key
+    url = base_url.rstrip("/") + "/chat/completions"
     headers = {"Content-Type": "application/json"}
     if key:
         headers["Authorization"] = f"Bearer {key}"
@@ -350,7 +360,6 @@ def _run_openai(
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
         ],
-        "temperature": 0.0,
         "response_format": {
             "type": "json_schema",
             "json_schema": {"name": "response", "strict": True, "schema": schema},
@@ -396,7 +405,20 @@ def _run_anthropic(
     return extract_json_object(text), data.get("usage") or {}
 
 
-ADAPTERS = ("claude", "codex", "pi", "opencode", "ollama", "openai", "anthropic")
+ADAPTERS = ("claude", "codex", "pi", "opencode", "ollama", "openai", "anthropic", "compatible")
+
+
+def resolve_models(args):
+    """Inherit model IDs and effort only within the same provider."""
+    def stage(adapter, model, effort, previous):
+        if adapter and adapter != previous[0]:
+            previous = (adapter, None, None)
+        return previous[0], model or previous[1], effort or previous[2]
+
+    correction = stage(args.adapter, args.model, args.effort, ("codex", "gpt-6.1-terra", "medium"))
+    chapters = stage(args.chapter_adapter, args.chapter_model, args.chapter_effort, correction)
+    ads = stage(args.ads_adapter, args.ads_model, args.ads_effort, chapters)
+    return correction, chapters, ads
 
 
 def run_agent(
@@ -455,8 +477,9 @@ def run_agent(
             base_url=base_url,
             timeout=timeout,
         )
-    if adapter == "openai":
+    if adapter in ("openai", "compatible"):
         return _run_openai(
+            compatible=adapter == "compatible",
             system_prompt=system_prompt,
             user_prompt=user_prompt,
             schema=schema,

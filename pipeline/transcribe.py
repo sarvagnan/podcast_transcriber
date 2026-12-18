@@ -1,6 +1,6 @@
 """Pluggable podcast transcription with word-level timestamps.
 
-Supports multiple local ASR backends behind a single canonical JSON contract:
+Supports local and external ASR backends behind a single canonical JSON contract:
   {"model", "backend", "audio_seconds", "wall_seconds", "text", "words": [{"text", "start", "end"}]}
 
 Built-in backends:
@@ -11,6 +11,7 @@ Built-in backends:
   - parakeet-mlx         NVIDIA Parakeet TDT v3/v2 on Apple Silicon via parakeet-mlx
   - moondream            Moondream Photon (parakeet-ultra / parakeet-redux) on MPS/CPU
   - whisper              HuggingFace Whisper seq2seq (e.g. TheStageAI/thewhisper-large-v3-turbo)
+  - deepgram             Remote transcription, sends WAV audio to Deepgram
 
 Adding a new ASR backend only requires implementing a function taking
 `(wav_path: str, duration: float, args) -> dict` and registering it in `BACKEND_REGISTRY`.
@@ -39,6 +40,7 @@ DEFAULT_MODELS = {
     "parakeet-mlx": "mlx-community/parakeet-tdt-0.6b-v3",
     "moondream": "moondream/parakeet-ultra",
     "whisper": "TheStageAI/thewhisper-large-v3-turbo",
+    "deepgram": "nova-3",
 }
 
 TRANSCRIBE_BACKENDS = tuple(DEFAULT_MODELS.keys())
@@ -369,12 +371,47 @@ def run_whisper(wav_in: str, duration: float, args) -> dict:
     }
 
 
+def run_deepgram(wav_in: str, duration: float, args) -> dict:
+    """Stream the prepared WAV to the prerecorded API and keep word timestamps."""
+    import http.client
+    from urllib.parse import urlencode
+
+    key = os.environ.get("DEEPGRAM_API_KEY")
+    if not key:
+        raise SystemExit("Set DEEPGRAM_API_KEY to use remote Deepgram transcription.")
+    query = {"model": args.model, "punctuate": "true"}
+    if args.language == "auto":
+        query["detect_language"] = "true"
+    else:
+        query["language"] = args.language
+    started = time.monotonic()
+    conn = http.client.HTTPSConnection("api.deepgram.com", timeout=900)
+    try:
+        with open(wav_in, "rb") as audio:
+            conn.request("POST", "/v1/listen?" + urlencode(query), body=audio, headers={
+                "Content-Type": "audio/wav", "Content-Length": str(os.fstat(audio.fileno()).st_size),
+                "Authorization": "Token " + key,
+            })
+        response = conn.getresponse()
+        if response.status != 200:
+            raise SystemExit(f"Deepgram returned HTTP {response.status}. Check the model, API key and account limits.")
+        result = json.load(response)["results"]["channels"][0]["alternatives"][0]
+        words = [{"text": w.get("punctuated_word") or w["word"], "start": w["start"], "end": w["end"]}
+                 for w in result["words"]]
+    finally:
+        conn.close()
+    return {"model": args.model, "backend": "deepgram", "audio_seconds": duration,
+            "wall_seconds": round(time.monotonic() - started, 2),
+            "text": result["transcript"], "words": words}
+
+
 BACKEND_REGISTRY = {
     "cohere-metal": run_cohere_metal,
     "cohere-transformers": run_cohere_transformers,
     "parakeet-mlx": run_parakeet_mlx,
     "moondream": run_moondream,
     "whisper": run_whisper,
+    "deepgram": run_deepgram,
 }
 
 
