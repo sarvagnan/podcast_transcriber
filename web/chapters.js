@@ -305,8 +305,12 @@ function beatTexts(beats) {
 // Start only complete batches. Rebatching can change padding and quantized
 // embeddings, so keep batch boundaries identical to a single full run.
 export function startChapterEmbeddings(turns, onLog, speakerMap) {
-    const texts = beatTexts(buildBeats(turns.slice(0, -1), speakerMap));
-    texts.length -= texts.length % batchSize;
+    function completeBatches(partial) {
+        const texts = beatTexts(buildBeats(partial.slice(0, -1), speakerMap));
+        texts.length -= texts.length % batchSize;
+        return texts;
+    }
+    const texts = completeBatches(turns);
     if (!texts.length) return null;
     const worker = new Worker(new URL("./embed_worker.js", import.meta.url), { type: "module" });
     let failed = false;
@@ -318,7 +322,18 @@ export function startChapterEmbeddings(turns, onLog, speakerMap) {
     };
     worker.postMessage({ texts, batchSize, early: true });
     onLog?.(`Starting chapter embeddings for ${texts.length} beats during transcription.`);
-    return { cancel, take: () => failed ? null : worker };
+    let sent = texts.length;
+    function update(partial) {
+        if (failed) return;
+        const next = completeBatches(partial);
+        if (next.length <= sent) return;
+        // Earlier turns may have changed. The worker validates the entire
+        // submitted prefix against the final transcript before accepting it.
+        worker.postMessage({ append: next.slice(sent) });
+        sent = next.length;
+        onLog?.(`Queued chapter embeddings through beat ${sent}.`);
+    }
+    return { update, cancel, take: () => failed ? null : worker };
 }
 
 export function segmentChaptersInBrowser({

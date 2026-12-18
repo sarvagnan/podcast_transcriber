@@ -11,11 +11,8 @@ import { fmtTime, parseRssXml } from "./rss.js";
 import { runLlmTasksInBrowser } from "./speaker_id.js";
 import { buildChapterTitlePrompts, chaptersFromNotes, segmentChaptersInBrowser, startChapterEmbeddings } from "./chapters.js";
 import {
-    buildAdVerifyPrompts,
-    extractShowNotesSponsors,
+    createAdScanner,
     mergeVerifiedAds,
-    proposeAdCandidates,
-    segmentSentences,
     tagTurnsAndChaptersWithAds,
 } from "./ads.js";
 
@@ -447,9 +444,10 @@ function exportChaptersJson() {
     a.click();
 }
 
-function renderSpeakersAndTranscript() {
+function renderSpeakersAndTranscript({ namesOnly = false } = {}) {
     if (!state.combined) return;
-    showTranscript();
+    if (namesOnly) player.setSpeakerNames(state.speakerMap);
+    else showTranscript();
     const spIds = [...new Set(state.combined.turns.map((t) => t.speaker))].sort((a, b) => a - b);
     const spContainer = $("speakers-list");
     spContainer.innerHTML = "";
@@ -481,7 +479,7 @@ function renderSpeakersAndTranscript() {
             const cur = state.speakerMap.get(sp) || { name: "", role: "unknown", evidence: "" };
             cur.name = e.target.value;
             state.speakerMap.set(sp, cur);
-            showTranscript();
+            player.setSpeakerNames(state.speakerMap);
             renderTranscriptOnly();
         });
     });
@@ -684,6 +682,7 @@ async function runPipeline(cover = "", id = null) {
         const wantSpeakerId = $("enable-llm").checked;
         const wantChapters = !state.chapterSource && $("enable-chapters").checked;
         const wantAds = $("enable-ads")?.checked ?? false;
+        const adScanner = wantAds && createAdScanner(state.context, dec.duration, dec.pcm);
         const modelId = $("llm-model").value;
         const llmOptions = {
             context: state.context || { show: {}, episode: {} },
@@ -695,6 +694,36 @@ async function runPipeline(cover = "", id = null) {
                 else if (wantChapters) setStage("chapters", 0.5 + 0.15 * frac, msg);
                 else if (wantAds) setStage("ads", 0.25 + 0.2 * frac, msg);
             },
+            onSpeakers(llmRes) {
+                if (controller.signal.aborted || state.combined !== combined || bench.stages.speakerId) return;
+                for (const s of llmRes.speakers) {
+                    state.speakerMap.set(Number(s.id), {
+                        name: s.name || `Speaker ${s.id}`,
+                        role: s.role || "unknown",
+                        evidence: s.evidence || "",
+                    });
+                }
+                const named = llmRes.speakers.filter(s => ["host", "guest"].includes(s.role)).length;
+                setStage("llm", 1, llmRes.speakerError ? "Could not identify names · Kept speaker numbers" :
+                    `Named ${named} of ${llmRes.speakers.length} voices in ${(llmRes.genMs / 1000).toFixed(1)}s`);
+                bench.stages.speakerId = {
+                    modelId: llmRes.modelId,
+                    compact: llmRes.compact,
+                    early: llmRes.early,
+                    error: llmRes.speakerError,
+                    device: llmRes.device,
+                    loadMs: Math.round(llmRes.loadMs),
+                    genMs: Math.round(llmRes.genMs),
+                    inputTokens: llmRes.inputTokens,
+                    outputTokens: llmRes.outputTokens,
+                    decodeTokPerSec: llmRes.decodeTokPerSec,
+                    proposals: llmRes.speakerProposals,
+                    speakers: llmRes.speakers,
+                };
+                log(`Speaker ID complete: ${llmRes.speakers.map((s) => `S${s.id}=${s.name} (${s.role})`).join(", ")}`);
+                renderSpeakersAndTranscript({ namesOnly: true });
+                bench.stages.speakerId.visibleMs = Math.round(performance.now() - tTotal0);
+            },
             onChapterProgress: (msg, frac) => setStage("chapters", frac, msg),
             onChapterTitle: (i, title) => {
                 Object.assign(state.chapters[i], title);
@@ -704,31 +733,52 @@ async function runPipeline(cover = "", id = null) {
             onLog: log,
         };
 
-        // Speech separation may finish minutes before ASR. One immutable
-        // prefix is enough to start both workers without blocking new words.
-        let separated, started = false;
+        // Keep the last five minutes of audio free of new speculative requests
+        // so a slow ad check is less likely to delay final speaker names.
+        const adCutoff = dec.duration - 300;
+        const webLLM = modelId.startsWith("webllm:");
+        let separated, stalled = false;
+        let queueAds, nextAdScan = 0;
         function onPartial(segments, seconds) {
-            if (started || !separated || dec.duration < 900 || seconds < 480 ||
-                seconds > dec.duration - 90 || !(wantChapters || wantSpeakerId)) return;
-            started = true;
+            const canName = wantSpeakerId && !naming && webLLM;
+            const remaining = dec.duration - seconds;
+            if (queueAds && seconds > adCutoff) {
+                queueAds([]);
+                queueAds = null;
+            }
+            const scanAds = adScanner && webLLM && seconds <= adCutoff && seconds >= nextAdScan;
+            if (stalled || !separated || dec.duration < 900 || seconds < 480 || seconds >= dec.duration ||
+                (!embeddings && remaining < 90) || !(wantChapters || canName || scanAds)) return;
             try {
                 const words = segments.flatMap(s => s.words || []);
-                if (speakerStalls(words, separated).length) return;
+                if (!bench.stages.overlap && speakerStalls(words, separated).length) {
+                    stalled = true;
+                    return;
+                }
                 const { turns } = combineTranscript(words, { ...separated, unresolved: [] });
-                bench.stages.overlap = { startMs: Math.round(performance.now() - tTotal0), seconds };
-                if (wantChapters) embeddings = startChapterEmbeddings(turns, log, new Map([[UNKNOWN, { name: "Unknown speaker" }]]));
-                if (wantSpeakerId && modelId.startsWith("webllm:") && turns.length > 20) {
+                bench.stages.overlap ??= { startMs: Math.round(performance.now() - tTotal0), seconds };
+                if (embeddings) embeddings.update(turns);
+                else if (wantChapters) embeddings = startChapterEmbeddings(turns, log, new Map([[UNKNOWN, { name: "Unknown speaker" }]]));
+                const startNaming = canName && turns.length > 20 && remaining >= 90;
+                const windows = scanAds && (queueAds || startNaming || !wantSpeakerId)
+                    ? adScanner.partial(turns, seconds) : null;
+                if (windows) nextAdScan = seconds + 90;
+                if (startNaming || (!naming && windows?.length)) {
                     const final = Promise.withResolvers(), chapters = Promise.withResolvers();
-                    log("Starting speaker identification during transcription.");
+                    log("Loading the language model during transcription.");
                     const result = runLlmTasksInBrowser({
-                        ...llmOptions, turns: turns.slice(0, -1),
+                        ...llmOptions, turns: turns.slice(0, -1), doSpeakerId: wantSpeakerId,
+                        onAdQueue: windows ? send => { queueAds = send; } : null,
                         finalInputs: final.promise, chapterPrompts: chapters.promise,
                     }).catch(error => {
-                        if (!controller.signal.aborted) log("Early speaker identification failed. Retrying after transcription. " + error.message);
+                        if (controller.signal.aborted) return null;
+                        if (bench.stages.speakerId) throw error;
+                        log("Early language model work failed. Retrying after transcription. " + error.message);
                         return null;
                     });
                     naming = { result, final, chapters };
                 }
+                if (windows) queueAds?.(windows);
             } catch (error) {
                 log("Waiting for the complete transcript. " + error.message);
             }
@@ -794,18 +844,12 @@ async function runPipeline(cover = "", id = null) {
         let adPrompts = [];
         if (wantAds) {
             setStage("ads", 0.15, "Scanning ad candidates...");
-            adSents = segmentSentences(combined.turns, state.speakerMap);
-            adSponsors = extractShowNotesSponsors(state.context);
-            const adWindows = proposeAdCandidates(adSents, dec.duration, adSponsors, {
-                context: state.context,
-                pcm16k: dec.pcm,
-            });
-            adPrompts = buildAdVerifyPrompts(adSents, adWindows, state.context, adSponsors);
-            log(`Ad Stage A: ${adWindows.length} candidate window(s), ${adSponsors.length} show-notes sponsor(s)`);
-            if (!adWindows.length) {
+            ({ sentences: adSents, sponsors: adSponsors, prompts: adPrompts } = adScanner.final(combined.turns, state.speakerMap));
+            log(`Ad Stage A: ${adPrompts.length} candidate window(s), ${adSponsors.length} show-notes sponsor(s)`);
+            if (!adPrompts.length) {
                 setStage("ads", 1, "0 external ads");
             } else {
-                setStage("ads", 0.25, `${adWindows.length} candidate(s) (waiting for LLM)...`);
+                setStage("ads", 0.25, `${adPrompts.length} candidate(s) (waiting for LLM)...`);
             }
         } else {
             setStage("ads", 1, "Skipped");
@@ -818,6 +862,7 @@ async function runPipeline(cover = "", id = null) {
                 return [];
             }
             setStage("chapters", 0.05, "Loading BGE-small embedder...");
+            if (result.recovery) embeddings?.cancel();
             dpRes = await segmentChaptersInBrowser({
                 turns: combined.turns,
                 totalDuration: dec.duration,
@@ -839,7 +884,7 @@ async function runPipeline(cover = "", id = null) {
         const chapterPrompts = prepareChapters();
 
         // 4b. Single-load WebGPU LLM Worker for Speaker ID + per-chapter titling + external ad verification
-        if (wantSpeakerId || wantChapters || (wantAds && adPrompts.length)) {
+        if (naming || wantSpeakerId || wantChapters || (wantAds && adPrompts.length)) {
             if (wantSpeakerId) setStage("llm", 0.05, naming ? "Checking speaker names…" : `Loading ${modelId}...`);
             else setStage("llm", 1, "Skipped");
 
@@ -859,35 +904,6 @@ async function runPipeline(cover = "", id = null) {
             if (outcome.status === "rejected") throw outcome.reason;
             const llmRes = outcome.value;
             state.llmResult = llmRes;
-
-            if (wantSpeakerId) {
-                for (const s of llmRes.speakers) {
-                    state.speakerMap.set(Number(s.id), {
-                        name: s.name || `Speaker ${s.id}`,
-                        role: s.role || "unknown",
-                        evidence: s.evidence || "",
-                    });
-                }
-                const named = llmRes.speakers.filter(s => ["host", "guest"].includes(s.role)).length;
-                setStage("llm", 1, llmRes.speakerError ? "Could not identify names · Kept speaker numbers" :
-                    `Named ${named} of ${llmRes.speakers.length} voices in ${(llmRes.genMs / 1000).toFixed(1)}s`);
-                bench.stages.speakerId = {
-                    modelId: llmRes.modelId,
-                    compact: llmRes.compact,
-                    early: llmRes.early,
-                    error: llmRes.speakerError,
-                    device: llmRes.device,
-                    loadMs: Math.round(llmRes.loadMs),
-                    genMs: Math.round(llmRes.genMs),
-                    inputTokens: llmRes.inputTokens,
-                    outputTokens: llmRes.outputTokens,
-                    decodeTokPerSec: llmRes.decodeTokPerSec,
-                    proposals: llmRes.speakerProposals,
-                    speakers: llmRes.speakers,
-                };
-                log(`Speaker ID complete: ${llmRes.speakers.map((s) => `S${s.id}=${s.name} (${s.role})`).join(", ")}`);
-                renderSpeakersAndTranscript();
-            }
 
             if (wantChapters && dpRes) {
                 for (let i = 0; i < state.chapters.length; i++) {
@@ -928,6 +944,9 @@ async function runPipeline(cover = "", id = null) {
                     failedCandidates: failed,
                     count: state.ads.length,
                     adSeconds: Math.round(adSec * 10) / 10,
+                    earlyAttempts: llmRes.earlyAdAttempts || 0,
+                    earlyMs: Math.round(llmRes.earlyAdMs || 0),
+                    reused: llmRes.reusedAdWindows || 0,
                     genMs: Math.round(llmRes.adGenMs || 0),
                     ads: state.ads,
                 };

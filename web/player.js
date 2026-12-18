@@ -385,6 +385,7 @@ export function createPlayer(root, onTools) {
                     const body = document.createElement('div');
                     const speaker = document.createElement('strong');
                     speaker.textContent = name;
+                    speaker.dataset.speaker = t.speaker;
                     speaker.className = 'voice v' + (Number(t.speaker) % 4);
                     if (name) body.append(speaker);
                     paragraph = document.createElement('p');
@@ -498,6 +499,13 @@ export function createPlayer(root, onTools) {
     }
     return {
         load, transcript, setChapters, status,
+        setSpeakerNames(speakers) {
+            // Keep existing word nodes, the current search hit and playback focus.
+            for (const label of reader.querySelectorAll(".voice")) {
+                const entry = speakers.get(Number(label.dataset.speaker));
+                if (entry) label.textContent = entry.name;
+            }
+        },
         append(turn) { reader.querySelector('.empty')?.remove(); appendTurns([turn]); },
         pause() { audio.pause(); },
         refresh() { sync(true); }

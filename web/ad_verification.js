@@ -82,10 +82,65 @@ const formats = [
     },
 ];
 
-export async function verifyAdWindows(windows, generate, report) {
+// Line numbers in a verdict are relative to its excerpt. The absolute range
+// must match too, since we cache the validated, mapped sentence indices.
+function windowKey({ startId, endId, prompt }) {
+    return JSON.stringify([startId, endId, prompt]);
+}
+
+// Each update replaces the pending list. Never run two requests against the
+// engine at once, even when the final transcript arrives during generation.
+export function createEarlyAdChecks() {
+    const cache = new Map(), attempted = new Set();
+    let pending = [], finished = false, wake;
+    return {
+        update(windows) {
+            pending = windows.slice();
+            wake?.();
+        },
+        finish() {
+            finished = true;
+            wake?.();
+        },
+        async run(generate, report) {
+            let earlyAdMs = 0;
+            while (!finished) {
+                const win = pending.shift();
+                if (!win) {
+                    await new Promise(resolve => { wake = resolve; });
+                    wake = null;
+                    continue;
+                }
+                const key = windowKey(win);
+                if (attempted.has(key)) continue;
+                attempted.add(key);
+                const start = performance.now();
+                try {
+                    const parsed = await generate(win.prompt, formats[0]);
+                    cache.set(key, mapWindowAdItems(parsed, win));
+                    report({ type: "log", msg: `Early ad check complete (${cache.size}).` });
+                } catch {
+                    // Leave retries to the final pass with its normal error reporting.
+                    report({ type: "log", msg: "Early ad check deferred until the transcript is complete." });
+                }
+                earlyAdMs += performance.now() - start;
+            }
+            return { cache, earlyAdMs, earlyAdAttempts: attempted.size };
+        },
+    };
+}
+
+export async function verifyAdWindows(windows, generate, report, cache) {
     const rawAds = [], failedAdWindows = [];
+    let reusedAdWindows = 0;
     const start = performance.now();
     for (const [i, win] of windows.entries()) {
+        const cached = cache?.get(windowKey(win));
+        if (cached) {
+            rawAds.push(...cached);
+            reusedAdWindows++;
+            continue;
+        }
         const label = `ad candidate ${i + 1}/${windows.length}`;
         for (const [attempt, format] of formats.entries()) {
             report({
@@ -103,5 +158,5 @@ export async function verifyAdWindows(windows, generate, report) {
             }
         }
     }
-    return { rawAds, failedAdWindows, adGenMs: performance.now() - start };
+    return { rawAds, failedAdWindows, reusedAdWindows, adGenMs: performance.now() - start };
 }

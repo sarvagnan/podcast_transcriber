@@ -1,5 +1,5 @@
 import { loadTransformers, loadWebLLM } from "./runtimes.js";
-import { verifyAdWindows } from "./ad_verification.js";
+import { createEarlyAdChecks, verifyAdWindows } from "./ad_verification.js";
 // Dedicated Web Worker for Stage 4 Browser Speaker ID.
 // Supports:
 //   - "webllm:<model_id>" via @mlc-ai/web-llm (sharded WebGPU weights, e.g. Qwen3-1.7B-q4f16_1-MLC)
@@ -115,7 +115,9 @@ const CHAPTER_TITLE_SCHEMA = JSON.stringify({
     },
 });
 
-async function runWebLLM(mlcModel, userPrompt, alternatives, speakerIds, chapterPrompts = [], adPrompts = [], finalInputs) {
+async function runWebLLM(mlcModel, userPrompt, alternatives, speakerIds, chapterPrompts = [], adPrompts = [], finalInputs, earlyAds) {
+    let transcriptReady = false;
+    if (finalInputs) finalInputs.then(() => { transcriptReady = true; });
     const tLoad0 = performance.now();
     self.postMessage({ type: "progress", msg: `Loading WebLLM ${mlcModel}...`, frac: 0.05 });
     self.postMessage({ type: "log", msg: `LLM worker (WebLLM): ${mlcModel}` });
@@ -151,13 +153,17 @@ async function runWebLLM(mlcModel, userPrompt, alternatives, speakerIds, chapter
             speakers = [];
             if (!userPrompt || !speakerIds.length) return;
             const tGen0 = performance.now();
-            self.postMessage({ type: "progress", msg: `Generating speaker map (${mlcModel})...`, frac: 0.60 });
             const system = speakerSystemPrompt(true);
             try {
-                // The longest representative turns change until ASR finishes.
-                // Only speculate on compact prompts with stable opening excerpts.
-                const prompts = await fittingPrompts(engine, system, provisional ? alternatives : [userPrompt, ...alternatives]);
+                // Full prompts contain changing representative turns and cannot be reused.
+                // Keep the engine warm but only speculate when compact evidence is preferred.
+                const prompts = await fittingPrompts(engine, system, [userPrompt, ...alternatives]);
+                if (provisional && (transcriptReady || !prompts.length || prompts[0] === userPrompt)) {
+                    self.postMessage({ type: "log", msg: "WebLLM preloaded. Waiting for the complete speaker prompt." });
+                    return;
+                }
                 if (!prompts.length) throw new Error("Speaker evidence exceeds the available model context");
+                self.postMessage({ type: "progress", msg: `Generating speaker map (${mlcModel})...`, frac: 0.60 });
                 for (let attempt = 0; attempt < 2; attempt++) {
                     const prompt = attempt ? prompts.at(-1) : prompts[0];
                     selected = prompt;
@@ -194,18 +200,41 @@ async function runWebLLM(mlcModel, userPrompt, alternatives, speakerIds, chapter
             genMs += performance.now() - tGen0;
         }
         await identify(!!finalInputs);
+        // Speaker generation has priority. Only use idle time before the
+        // final transcript, then let any single in-flight check finish.
+        const checks = await earlyAds?.run(generateAd, msg => self.postMessage(msg));
         let early = false;
         if (finalInputs) {
             const final = await finalInputs;
             adPrompts = final.adPrompts;
-            const [preferred] = await fittingPrompts(engine, speakerSystemPrompt(true), [final.userPrompt, ...final.alternatives]);
-            early = !speakerError && !final.recovery && sameSpeakerEvidence(selected, preferred);
+            if (final.recovery) checks?.cache.clear();
+            if (selected && !speakerError && !final.recovery) {
+                const [preferred] = await fittingPrompts(engine, speakerSystemPrompt(true), [final.userPrompt, ...final.alternatives]);
+                early = sameSpeakerEvidence(selected, preferred);
+            }
             if (!early) {
-                self.postMessage({ type: "log", msg: "Speaker evidence changed. Checking names with the complete transcript." });
+                if (selected) self.postMessage({ type: "log", msg: "Checking names again with the complete transcript." });
                 ({ userPrompt, alternatives, speakerIds } = final);
                 await identify();
             }
         }
+
+        const speakerResult = {
+            modelId: `webllm:${mlcModel}`,
+            device: "webgpu (WebLLM)",
+            dtype: "q4f16_1",
+            loadMs,
+            genMs,
+            inputTokens: inTok,
+            outputTokens: outTok,
+            decodeTokPerSec: Math.round(tps * 10) / 10,
+            rawOutput,
+            early,
+            compact,
+            speakerError,
+            speakers,
+        };
+        if (userPrompt) self.postMessage({ type: "speakers", result: speakerResult });
 
         chapterPrompts = await chapterPrompts;
         const chapterTitles = [];
@@ -251,7 +280,7 @@ async function runWebLLM(mlcModel, userPrompt, alternatives, speakerIds, chapter
             });
         }
 
-        const adResult = await verifyAdWindows(adPrompts, async (prompt, format) => {
+        async function generateAd(prompt, format) {
             const resp = await engine.chat.completions.create({
                 messages: [
                     { role: "system", content: format.system },
@@ -265,22 +294,13 @@ async function runWebLLM(mlcModel, userPrompt, alternatives, speakerIds, chapter
             const choice = resp.choices?.[0];
             if (choice?.finish_reason === "length") throw new Error("Ad reply reached the token limit");
             return extractJsonObject(choice?.message?.content || "");
-        }, msg => self.postMessage(msg));
+        }
+        const adResult = await verifyAdWindows(adPrompts, generateAd, msg => self.postMessage(msg), checks?.cache);
 
         return {
-            modelId: `webllm:${mlcModel}`,
-            device: "webgpu (WebLLM)",
-            dtype: "q4f16_1",
-            loadMs,
-            genMs,
-            inputTokens: inTok,
-            outputTokens: outTok,
-            decodeTokPerSec: Math.round(tps * 10) / 10,
-            rawOutput,
-            early,
-            compact,
-            speakerError,
-            speakers,
+            earlyAdMs: checks?.earlyAdMs ?? 0,
+            earlyAdAttempts: checks?.earlyAdAttempts ?? 0,
+            ...speakerResult,
             chapterTitles,
             chapterGenMs,
             chapterTokens,
@@ -380,6 +400,20 @@ async function runTransformersJs(modelId, dtype, userPrompt, speakerIds, chapter
             speakers = normalizeSpeakers(parsed, speakerIds);
         }
 
+        const speakerResult = {
+            modelId,
+            device,
+            dtype,
+            loadMs,
+            genMs,
+            inputTokens: inputLen,
+            outputTokens: outTokens,
+            decodeTokPerSec: Math.round(tps * 10) / 10,
+            rawOutput: decoded,
+            speakers,
+        };
+        if (userPrompt) self.postMessage({ type: "speakers", result: speakerResult });
+
         chapterPrompts = await chapterPrompts;
         const chapterTitles = [];
         let chapterGenMs = 0;
@@ -440,16 +474,7 @@ async function runTransformersJs(modelId, dtype, userPrompt, speakerIds, chapter
         }, msg => self.postMessage(msg));
 
         return {
-            modelId,
-            device,
-            dtype,
-            loadMs,
-            genMs,
-            inputTokens: inputLen,
-            outputTokens: outTokens,
-            decodeTokPerSec: Math.round(tps * 10) / 10,
-            rawOutput: decoded,
-            speakers,
+            ...speakerResult,
             chapterTitles,
             chapterGenMs,
             chapterTokens: 0,
@@ -465,14 +490,18 @@ self.onmessage = async (ev) => {
     // Each worker handles one episode. Receive the prompts even if model loading is still pending.
     let finishInputs, finishChapters;
     const finalInputs = ev.data.early && new Promise(resolve => { finishInputs = resolve; });
+    const earlyAds = ev.data.checkAdsEarly ? createEarlyAdChecks() : null;
     const chapterPrompts = ev.data.chapterPrompts ?? new Promise(resolve => { finishChapters = resolve; });
     self.onmessage = ({ data }) => {
-        if (data.final) finishInputs(data.final);
+        if (data.final) {
+            earlyAds?.finish();
+            finishInputs(data.final);
+        } else if (data.earlyAds) earlyAds.update(data.earlyAds);
         else finishChapters(data.chapterPrompts);
     };
     try {
         const result = modelId.startsWith("webllm:")
-            ? await runWebLLM(modelId.slice("webllm:".length), userPrompt, alternatives, speakerIds, chapterPrompts, adPrompts, finalInputs)
+            ? await runWebLLM(modelId.slice("webllm:".length), userPrompt, alternatives, speakerIds, chapterPrompts, adPrompts, finalInputs, earlyAds)
             : await runTransformersJs(modelId, dtype, userPrompt, speakerIds, chapterPrompts, adPrompts);
         self.postMessage({ type: "done", result });
     } catch (err) {

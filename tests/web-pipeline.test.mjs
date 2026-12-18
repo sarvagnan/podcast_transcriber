@@ -180,3 +180,34 @@ test("cancelling the transcript stops early speaker identification", async t => 
     await assert.rejects(job, { name: "AbortError" });
     assert.ok(closed);
 });
+
+test("late worker messages cannot publish names after cancellation or replace finalized labels", async t => {
+    let worker;
+    t.after(() => { delete globalThis.Worker; });
+    globalThis.Worker = class {
+        constructor() { worker = this; }
+        postMessage() {}
+        terminate() {}
+        reply(type, result) { this.onmessage({ data: { type, result } }); }
+    };
+    const names = [];
+    const opts = {
+        context: {}, turns: [{ speaker: 0, start: 0, end: 1, text: "I'm Alex Lee." }],
+        onSpeakers: result => names.push(result.speakers[0].name),
+    };
+    const controller = new AbortController();
+    const cancelled = runLlmTasksInBrowser({ ...opts, signal: controller.signal });
+    controller.abort();
+    await assert.rejects(cancelled, { name: "AbortError" });
+    const result = { speakers: [{ id: 0, name: "Alex Lee", role: "host", evidence: 0 }] };
+    worker.reply("speakers", result);
+    assert.deepEqual(names, []);
+
+    const job = runLlmTasksInBrowser(opts);
+    worker.reply("speakers", result);
+    assert.deepEqual(names, ["Alex Lee"]);
+    worker.reply("error", undefined);
+    await assert.rejects(job);
+    worker.reply("speakers", { speakers: [] });
+    assert.deepEqual(names, ["Alex Lee"]);
+});

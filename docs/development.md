@@ -31,11 +31,17 @@ node tests/player-playwright.cjs http://127.0.0.1:8765/
 node tests/player-playwright.cjs http://127.0.0.1:8787/apps/podcast_transcriber/
 ```
 
-Also run `node tests/history-playwright.cjs` and `node tests/embeddings-playwright.cjs` with the same server URL. The first uses browser storage and a synthetic recording to test replay, edits, removal and a failed save. The second checks batch reuse and invalidation with a deterministic extractor inside the real worker.
+Run these additional browser checks with the same server URL. Set `PW_CHANNEL=chrome` to use installed Chrome for these three checks.
+
+- `node tests/history-playwright.cjs` checks replay, edits, removal, a failed save and speaker labels while chapter generation is paused.
+- `node tests/embeddings-playwright.cjs` checks incremental batches, invalidation, cancellation and recovery from extractor failure in the real embedding worker.
+- `node tests/naming-playwright.cjs` uses a deterministic model in the language model worker to check preloading, prompt selection, early ad checks and reuse when the transcript changes.
 
 Run the commands for the server you started. If Playwright is installed elsewhere, set `PW` to the path of its package. The two review tests in `tests/*review-playwright.cjs` use existing [review data](evaluation.md) and additional browsers. They are separate from the player test.
 
 For a real run, use a short public episode with known chapter times. Check that speech appears while processing, click a word and a chapter to verify seeking, then open the Markdown and JSON downloads. Check a second episode without published chapters to exercise generation. A GPU-enabled browser and several gigabytes of free space are recommended.
+
+For timing comparisons, `window.__podcastBench.stages.ads` records `earlyAttempts` and `earlyMs` for speculative verification, `reused` for matching results used in the final pass and `genMs` for verification remaining after chapter titles. Compare `window.__podcastBench.totalMs` for elapsed processing time. Early verification shares the GPU with recognition, so its duration can overlap other stages.
 
 ## Keep local data local
 

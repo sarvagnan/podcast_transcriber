@@ -5,9 +5,14 @@ import { loadTransformers } from "./runtimes.js";
 
 self.onmessage = async (ev) => {
     const { early, texts: initial, modelId = "Xenova/bge-small-en-v1.5", batchSize = 32 } = ev.data;
-    const final = early && new Promise(resolve => {
-        self.onmessage = ({ data }) => resolve(data.texts);
-    });
+    // Queue messages even while the model loads or a batch is in flight.
+    // Each inference call runs sequentially on this worker's single extractor.
+    const pending = [];
+    let wake;
+    if (early) self.onmessage = ({ data }) => {
+        pending.push(data);
+        wake?.();
+    };
     try {
         const tLoad0 = performance.now();
         self.postMessage({ type: "progress", msg: `Loading ${modelId} (q8)...`, frac: 0.05 });
@@ -56,16 +61,33 @@ self.onmessage = async (ev) => {
             return flat;
         }
 
-        let flat = await embed(initial, 0);
-        const dim = flat.length / initial.length;
         let texts = initial, reusedBeats = 0;
+        const first = await embed(initial, 0);
+        const dim = first.length / initial.length;
+        let flat = first;
         if (early) {
-            texts = await final;
+            const chunks = [first];
+            for (;;) {
+                if (!pending.length) await new Promise(resolve => { wake = resolve; });
+                const message = pending.shift();
+                if (!message.append) {
+                    texts = message.texts;
+                    break;
+                }
+                initial.push(...message.append);
+                chunks.push(await embed(message.append, 0));
+            }
             while (reusedBeats < initial.length && texts[reusedBeats] === initial[reusedBeats]) reusedBeats++;
             reusedBeats -= reusedBeats % batchSize;
-            const full = new Float32Array(texts.length * dim);
-            full.set(flat.subarray(0, reusedBeats * dim));
-            flat = await embed(texts, reusedBeats, full);
+            flat = new Float32Array(texts.length * dim);
+            let copied = 0;
+            for (const chunk of chunks) {
+                const count = Math.min(chunk.length, reusedBeats * dim - copied);
+                if (!count) break;
+                flat.set(chunk.subarray(0, count), copied);
+                copied += count;
+            }
+            await embed(texts, reusedBeats, flat);
         }
         await extractor.dispose?.().catch?.(() => {});
         const resultBuf = flat || new Float32Array(0);

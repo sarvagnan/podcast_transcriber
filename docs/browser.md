@@ -12,7 +12,7 @@ For a file on disk, expand **Use an audio file**. Optionally add a feed XML file
 
 Words appear as speech recognition progresses. Click a word, timestamp or chapter to play from that point. Scroll to read ahead, then turn **Follow** back on to follow playback. Click the artwork in the bottom bar to open **Now playing**. The skip buttons move back 15 seconds or forward 30 seconds.
 
-The time estimate covers speech recognition. Speaker separation runs alongside it and can finish later. Naming, chapter titles and ad checks need additional time. For the final labels and chapters, let those stages finish before exporting.
+The time estimate covers speech recognition. Speaker separation runs alongside it and can finish later. Speaker names appear as soon as the player checks them against the complete transcript and feed credits. On longer episodes the default model can check potential ads while speech recognition is still running. You can keep listening and searching while the model finishes chapter titles and any remaining checks. Wait for those stages to finish before exporting the complete results.
 
 Choose **Open episode** to return to the start screen, then expand **Processing details and exports**. Download the transcript as Markdown, chapters as Podcasting 2.0 JSON and any ad results as JSON. Use **Back to player** to resume.
 

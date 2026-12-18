@@ -266,7 +266,26 @@ function computeAudioLoudnessOutliers(pcm16k, sampleRate = 16000) {
     return spans;
 }
 
-export function proposeAdCandidates(sentences, duration, sponsors, { context = null, pcm16k = null } = {}) {
+// The audio and feed do not change between transcript snapshots. In particular,
+// avoid rescanning the entire waveform every time a new excerpt arrives.
+export function createAdScanner(context, duration, pcm16k) {
+    const sponsors = extractShowNotesSponsors(context);
+    let loudSpans;
+    function scan(turns, speakerMap, through = Infinity) {
+        const sentences = segmentSentences(turns, speakerMap);
+        loudSpans ??= computeAudioLoudnessOutliers(pcm16k);
+        const windows = proposeAdCandidates(sentences, duration, sponsors, { context, loudSpans })
+            .filter(w => w.end <= through);
+        return { sentences, sponsors, prompts: buildAdVerifyPrompts(sentences, windows, context, sponsors) };
+    }
+    return {
+        // Leave out the open turn and allow two minutes for nearby hits to join.
+        partial: (turns, seconds) => scan(turns.slice(0, -1), null, seconds - 120).prompts,
+        final: scan,
+    };
+}
+
+export function proposeAdCandidates(sentences, duration, sponsors, { context = null, pcm16k = null, loudSpans } = {}) {
     if (!sentences.length) return [];
     const show = context?.show || {};
     const ep = context?.episode || {};
@@ -274,7 +293,7 @@ export function proposeAdCandidates(sentences, duration, sponsors, { context = n
     const ownRoots = new Set([...ownHosts].map(hostRoot));
 
     const orphans = computeOrphanSpeakers(sentences, duration);
-    const loudSpans = computeAudioLoudnessOutliers(pcm16k);
+    loudSpans ??= computeAudioLoudnessOutliers(pcm16k);
 
     const sponsorPats = [];
     for (const sp of sponsors) {

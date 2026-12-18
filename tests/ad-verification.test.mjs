@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { verifyAdWindows } from "../web/ad_verification.js";
-import { mergeVerifiedAds } from "../web/ads.js";
+import { createEarlyAdChecks, verifyAdWindows } from "../web/ad_verification.js";
+import { createAdScanner, mergeVerifiedAds } from "../web/ads.js";
 
 const windows = ["first", "second", "last"].map((prompt, i) =>
     ({ prompt, startId: i * 10, endId: i * 10 + 9 }));
@@ -65,4 +65,54 @@ test("a partial word match cannot turn an editorial product discussion into a cr
         "Sponsored by Acme.", "Use code weekly for a free trial.",
     ]), credits);
     assert.equal(actual[0].sponsor, "Acme");
+});
+
+test("the partial scan excludes open turns and requires two minutes of trailing audio", () => {
+    const scanner = createAdScanner(null, 1800);
+    const turns = Array.from({ length: 10 }, (_, i) => ({
+        speaker: 0, start: i * 10, end: i * 10 + 8,
+        text: i === 0 || i === 9 ? "Sponsored by Redbird." : "Regular news.",
+    }));
+    const [first] = scanner.final(turns.slice(0, -1)).prompts;
+    assert.ok(first);
+    assert.deepEqual(scanner.partial(turns, 150), []);
+    assert.deepEqual(scanner.partial(turns, 480), [first]);
+    assert.notDeepEqual(scanner.final(turns).prompts, [first]);
+});
+
+test("only successful exact matches survive, including non-ads and mapped offsets", async () => {
+    const early = createEarlyAdChecks();
+    const calls = [];
+    const ready = Promise.withResolvers();
+    const work = early.run(async prompt => {
+        calls.push(prompt);
+        if (prompt === "first") return none;
+        if (prompt === "second") return { verdict: "external_ad", ads: [ad(1, 3, "A")] };
+        throw new Error("bad reply");
+    }, ({msg}) => { if (msg.includes("deferred")) ready.resolve(); });
+    early.update([...windows]);
+    await ready.promise;
+    early.finish();
+    const {cache, earlyAdAttempts} = await work;
+    assert.equal(earlyAdAttempts, 3);
+    const final = [...windows, {...windows[1], prompt: "changed"}, {...windows[1], startId: 30, endId: 39}];
+    const checked = await verifyAdWindows(final, async prompt => { calls.push(prompt); return none; }, () => {}, cache);
+    assert.deepEqual(calls, ["first", "second", "last", "last", "changed", "second"]);
+    assert.deepEqual(checked.rawAds.map(a => [a.start_id, a.end_id]), [[11, 13]]);
+    assert.equal(checked.reusedAdWindows, 2);
+    assert.deepEqual(checked.failedAdWindows, []);
+});
+
+test("new snapshots supersede the queue and final input stops it after the in-flight request", async () => {
+    const early = createEarlyAdChecks();
+    const calls = [];
+    early.update([...windows]);
+    const result = await early.run(async prompt => {
+        calls.push(prompt);
+        if (prompt === "first") early.update([windows[0], windows[2], windows[1]]);
+        else early.finish();
+        return none;
+    }, () => {});
+    assert.deepEqual(calls, ["first", "last"]);
+    assert.equal(result.cache.size, 2);
 });

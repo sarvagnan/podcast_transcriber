@@ -22,7 +22,7 @@ function wav() {
 (async () => {
     const base = new URL(process.argv[2] || "http://127.0.0.1:8765/");
     assert.ok(["localhost", "127.0.0.1"].includes(base.hostname) && base.pathname.endsWith("/"));
-    const browser = await chromium.launch();
+    const browser = await chromium.launch({ channel: process.env.PW_CHANNEL });
     try {
         const page = await browser.newPage({ viewport: { width: 390, height: 760 } });
         const errors = [];
@@ -115,6 +115,67 @@ function wav() {
         await processEpisode();
         assert.ok(await page.isHidden("#recent"));
         assert.ok(await page.isHidden(".notice"));
+
+        // Hold chapter generation open while checking the resolved speaker in both views.
+        const releaseNames = Promise.withResolvers(), releaseTitle = Promise.withResolvers();
+        await page.route("**/artwork.js", route => route.fulfill({ contentType: "text/javascript",
+            body: 'export async function embeddedMetadata(){return {chapters:[]}}' }));
+        await page.route("**/speech.js", route => route.fulfill({ contentType: "text/javascript", body: `
+            export async function runSpeechTasks() {
+                const words = ["I'm Alex Lee.", "News.", "News.", "More.", "Today.", "Bye."].map(
+                    (text,i) => ({text,start:3*i,end:3*i+0.5}));
+                return { words, diarRes:{frames:2000,probs:new Float32Array(16000).fill(1),
+                    talkTime:{0:10},segments:[]},loadMs:1,runMs:1 };
+            }` }));
+        await page.route("**/runtimes.js", route => route.fulfill({ contentType: "text/javascript", body: `
+            export async function loadTransformers() {
+                return {pipeline:async()=>async batch=>({dims:[batch.length,2],data:new Float32Array(batch.length*2).fill(1)})};
+            }
+            export async function loadWebLLM() {
+                return {CreateMLCEngine:async()=>({chat:{completions:{create:async ({messages})=>{
+                    const names = messages[0].content.startsWith("Identify");
+                    await fetch(names ? "./names" : "./title");
+                    const result = names ? {speaker_0:{name:"Alex Lee",role:"host",evidence:0}} : {title:"Intro"};
+                    return {choices:[{message:{content:JSON.stringify(result)}}]};
+                }}}})};
+            }` }));
+        await page.route("**/names", async route => { await releaseNames.promise; await route.fulfill({body:"ok"}); });
+        await page.route("**/title", async route => { await releaseTitle.promise; await route.fulfill({body:"ok"}); });
+        await page.reload();
+        await page.check("#save-episode");
+        await selectFeed();
+        await page.evaluate(() => { document.querySelector("#enable-ads").checked = false; });
+        await page.locator("#episode-list button").click();
+        await page.locator(".reader .voice").first().waitFor();
+        await page.fill(".find input", "News");
+        await page.press(".find input", "Enter");
+        await page.evaluate(() => { document.querySelector("audio").currentTime = 5; });
+        const titling = page.waitForRequest("**/title");
+        releaseNames.resolve();
+        await titling;
+        await page.locator(".reader .voice").filter({hasText:"Alex Lee"}).first().waitFor();
+        assert.equal(await page.inputValue(".sp-input"), "Alex Lee");
+        assert.equal(await page.textContent(".matches span"), "2/2");
+        assert.equal(await page.evaluate(() => document.querySelector("audio").currentTime), 5);
+        assert.ok(!await page.evaluate(() => window.__podcastBench.done));
+        // A user edit after resolution must survive the worker's final message.
+        await page.evaluate(() => {
+            const input = document.querySelector(".sp-input");
+            input.value = "Alexandra Lee";
+            input.dispatchEvent(new Event("input", { bubbles: true }));
+        });
+        releaseTitle.resolve();
+        await page.waitForFunction(() => window.__podcastBench.done);
+        const [download] = await Promise.all([
+            page.waitForEvent("download"),
+            page.evaluate(() => document.querySelector("#export-md-btn").click()),
+        ]);
+        const markdown = await require("node:fs/promises").readFile(await download.path(), "utf8");
+        assert.match(markdown, /Alexandra Lee:/);
+        await page.reload();
+        await page.click(".replay");
+        await page.locator(".reader .voice").first().waitFor();
+        assert.equal(await page.locator(".reader .voice").first().textContent(), "Alexandra Lee");
         assert.deepEqual(errors, []);
         console.log("History, playback, edits, RSS replay, deletion and quota handling passed on " + base.pathname);
     } finally {

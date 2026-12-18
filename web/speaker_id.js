@@ -31,36 +31,50 @@ export function runLlmTasksInBrowser({
     adPrompts = [],
     modelId = "webllm:Qwen3-1.7B-q4f16_1-MLC",
     dtype = "q4f16",
+    onSpeakers,
     onProgress,
     onChapterProgress,
     onChapterTitle,
+    onAdQueue,
     onAdProgress,
     onLog,
 }) {
+    signal?.throwIfAborted();
     const initial = speakerInputs(turns, context, doSpeakerId, modelId);
     const { candidates } = initial;
     return new Promise((resolve, reject) => {
         const worker = new Worker(new URL("./llm_worker.js", import.meta.url), { type: "module" });
         const abort = () => { cleanup(); reject(signal.reason); };
         signal?.addEventListener("abort", abort, { once: true });
+        let closed = false;
+        let resolved;
+        function publishSpeakers(result) {
+            if (!doSpeakerId || resolved) return;
+            const proposals = result.speakers;
+            resolved = result.speakerError ? { speakers: proposals } : {
+                speakerProposals: proposals,
+                speakers: resolveSpeakers(proposals, candidates, turns, context),
+            };
+            onSpeakers?.({ ...result, ...resolved });
+        }
         const cleanup = () => {
+            closed = true;
             signal?.removeEventListener("abort", abort);
             try { worker.terminate(); } catch {}
         };
         worker.onmessage = (ev) => {
+            if (closed) return;
             const msg = ev.data;
             if (msg.type === "progress") onProgress?.(msg.msg, msg.frac);
             else if (msg.type === "chapter_progress") onChapterProgress?.(msg.msg, msg.frac);
             else if (msg.type === "chapter_title") onChapterTitle?.(msg.index, msg.title);
             else if (msg.type === "ad_progress") onAdProgress?.(msg.msg, msg.frac);
             else if (msg.type === "log") onLog?.(msg.msg);
+            else if (msg.type === "speakers") publishSpeakers(msg.result);
             else if (msg.type === "done") {
                 cleanup();
-                if (doSpeakerId && !msg.result.speakerError) {
-                    msg.result.speakerProposals = msg.result.speakers;
-                    msg.result.speakers = resolveSpeakers(msg.result.speakers, candidates, turns, context);
-                }
-                resolve(msg.result);
+                publishSpeakers(msg.result);
+                resolve({ ...msg.result, ...resolved });
             } else if (msg.type === "error") {
                 cleanup();
                 reject(new Error(msg.error));
@@ -70,7 +84,11 @@ export function runLlmTasksInBrowser({
             cleanup();
             reject(new Error(err.message || "LLM worker error"));
         };
-        worker.postMessage({ ...initial, adPrompts, modelId, dtype, early: !!finalInputs });
+        const checkAdsEarly = !!(onAdQueue && finalInputs && modelId.startsWith("webllm:"));
+        worker.postMessage({ ...initial, adPrompts, modelId, dtype, early: !!finalInputs, checkAdsEarly });
+        if (checkAdsEarly) onAdQueue(earlyAds => {
+            if (!closed) worker.postMessage({ earlyAds });
+        });
         if (finalInputs) {
             finalInputs.then(final => {
                 turns = final.turns;
