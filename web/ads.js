@@ -577,7 +577,7 @@ export function tagTurnsAndChaptersWithAds(turns, chapters, ads) {
         for (const ad of ads || []) {
             const ov0 = Math.max(t0, ad.start);
             const ov1 = Math.min(t1, ad.end);
-            if (ov1 - ov0 >= 1.0) {
+            if (ov1 - ov0 >= 1.0 || (ad.ad_type === "manual" && ov1 > ov0)) {
                 cov += ov1 - ov0;
                 spans.push({ id: ad.id, start: Math.round(ov0 * 100) / 100, end: Math.round(ov1 * 100) / 100, ad_type: ad.ad_type, sponsor: ad.sponsor });
             }

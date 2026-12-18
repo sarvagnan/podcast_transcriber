@@ -4,7 +4,7 @@ import { recentEpisodes, removeEpisode, saveEdits, savePosition } from "./librar
 
 const $ = id => document.getElementById(id);
 
-export function setupRecent({ audio, play, message, details }) {
+export function setupRecent({ audio, play, message }) {
     const save = $("save-episode");
     const preference = "podcast-transcriber.save-episodes";
     try { save.checked = localStorage.getItem(preference) !== "false"; } catch {}
@@ -71,11 +71,10 @@ export function setupRecent({ audio, play, message, details }) {
     audio.addEventListener("timeupdate", () => remember(false));
     window.addEventListener("pagehide", () => remember(true));
     document.addEventListener("visibilitychange", () => { if (document.hidden) remember(true); });
-    $("studio").addEventListener("change", event => {
-        if (current && event.target.matches(".sp-input, .ch-title")) saveEdits(current, details()).catch(failed);
-    });
     return {
         ready, refresh,
+        get saved() { return !!current; },
+        save(changes) { if (current) return saveEdits(current, changes); },
         has: id => rows.some(r => r.id === id),
         track(row) { current = row; },
         leavePlayer() { remember(true); render(); },

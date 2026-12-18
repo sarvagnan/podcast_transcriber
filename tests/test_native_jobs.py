@@ -76,6 +76,63 @@ class NativePlayer(unittest.TestCase):
         self.assertIn("Confirm", response["error"])
         self.assertIsNone(self.jobs.status())
 
+    def test_episode_edits_are_local_validated_and_separate_from_originals(self):
+        slug = "native-" + "b" * 32
+        source = self.library / slug
+        base = source / "base"
+        base.mkdir(parents=True)
+        (source / "episode.mp3").write_bytes(b"original audio")
+        (source / "episode_meta.json").write_text("{}")
+        (base / "context.json").write_bytes(json.dumps({
+            "show": {"title": "Demo"}, "episode": {"title": "Fixture", "show_notes": ""},
+        }).encode())
+        (base / "combined.json").write_text(json.dumps({"turns": [
+            {"speaker": 0, "text": "Hello", "words": [{"text": "Hello", "start": 0, "end": 1}]},
+        ]}))
+        (base / "chapters.json").write_text(json.dumps({"chapters": [], "method": "local-dp", "duration": 12}))
+        originals = {p: p.read_bytes() for p in source.rglob("*") if p.is_file()}
+        path = "/api/episodes/" + slug
+        chapter = {"startTime": 2, "title": "Break", "is_ad": True}
+        edits = {"names": [[0, "Grace Hopper"]], "texts": [[0, "Welcome"]], "chapters": [chapter]}
+
+        def post(body, url=path, **headers):
+            return self.call("POST", url + "/edits", json.dumps(body).encode(),
+                             **{"Content-Type": "application/json", **headers})[0]
+
+        self.assertEqual(post(edits, Origin="https://example.org"), 403)
+        self.assertEqual(post(edits, "/api/episodes/..%2F" + slug), 400)
+        self.assertEqual(post(edits), 200)
+        for bad in ({"names": [[2, "Nobody"]]}, {"texts": [[-1, "No"]]}, {"chapters": [chapter, chapter]},
+                    {"chapters": [dict(chapter, startTime=12)]}, {"chapters": [dict(chapter, is_ad="yes")]}):
+            self.assertEqual(post({**edits, **bad}), 400)
+        self.assertEqual(self.call(path=path)[1]["edits"], edits)
+        action = [["name", 0, "Speaker 0", "Grace Hopper"], ["chapter", 2, None, chapter]]
+        for actions, cursor in (([action]*51, 50), ([action], -1), ([action], 2), ([[]], 0),
+                                ([[["text", 999, "bad", "index"]]], 0), ([[["chapter", 1, None, chapter]]], 1)):
+            self.assertEqual(post(dict(edits, history={"actions": actions, "cursor": cursor})), 400)
+        saved = dict(edits, history={"actions": [action], "cursor": 1})
+        self.assertEqual(post(saved), 200)
+        self.assertEqual(self.call(path=path)[1]["edits"], saved)
+        self.assertEqual({p: p.read_bytes() for p in originals}, originals)
+
+    def test_cli_episode_can_save_edits_without_native_processing(self):
+        self.server.jobs = None
+        base = self.library / "sample" / "base"
+        base.mkdir(parents=True)
+        (base / "corrected.json").write_text(json.dumps({
+            "context": {"show": {"title": "Demo"}, "episode": {"title": "Fixture"}},
+            "turns": [{"speaker": 0, "start": 0, "end": 9, "text": "Hello",
+                       "words": [{"text": "Hello", "start": 0, "end": 1}]}],
+        }))
+        (base / "chapters.json").write_text('{"chapters": []}')
+        path = "/api/episodes/sample"
+        self.assertEqual(self.call(path=path)[1]["duration"], 9)
+        edits = {"names": [[0, "Ada Lovelace"]], "texts": [],
+                 "chapters": [{"startTime": 4, "title": "Part two", "is_ad": False}]}
+        self.assertEqual(self.call("POST", path + "/edits", json.dumps(edits).encode(),
+                                   **{"Content-Type": "application/json"})[0], 200)
+        self.assertEqual(self.call(path=path)[1]["edits"], edits)
+
     def test_cli_routes_ad_candidate_to_selected_model(self):
         calls = []
 

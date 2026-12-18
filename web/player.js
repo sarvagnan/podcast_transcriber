@@ -17,6 +17,7 @@ const icons = {
     mute: '<path d="M3 9h4l5-4v14l-5-4H3zM16 10l5 5m0-5-5 5"/>',
     wave: '<path stroke-width="2.9" d="M2 10v4M7 6v12M12 2v20M17 7v10M22 10v4"/>',
     folder: '<path d="M3 18V6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v1M3 19l3-7h16l-3 8H4z"/>',
+    pencil: '<path d="m4 16 13-13 4 4L8 20l-5 1zM14 6l4 4"/>',
 };
 const icon = name => `<svg viewBox="0 0 24 24" aria-hidden="true">${icons[name]}</svg>`;
 const button = (id, label, glyph = id) =>
@@ -38,7 +39,17 @@ function findTime(items, time) {
     return lo - 1;
 }
 
-export function createPlayer(root, onTools) {
+// Use speaker IDs, since different people can share a given name.
+export function speakerLabel(seen, id, name) {
+    name = name?.trim() || (id == null ? '' : Number(id) === -1 ? 'Unknown speaker' : 'Speaker ' + id);
+    if (!name || /^(?:unknown(?: speaker)?|speaker[ _-]*\d+)$/i.test(name)) return name;
+    const key = String(id ?? name);
+    if (seen.has(key)) return name.split(/\s+/, 1)[0];
+    seen.add(key);
+    return name;
+}
+
+export function createPlayer(root, onTools, onEdit) {
     root.classList.add('episode-player');
     root.innerHTML = `
     <audio preload="auto"></audio>
@@ -52,7 +63,8 @@ export function createPlayer(root, onTools) {
     <header class="identity">
         <div class="art">${icon('wave')}<img alt="" hidden></div>
         <div class="episode-text"><div class="meta"></div><h1></h1>
-        <button data-id="notes">${icon('notes')}Episode notes</button></div>
+        <button data-id="notes">${icon('notes')}Episode notes</button>
+        ${onEdit ? '<button data-id="edit" hidden>' + icon('pencil') + 'Edit episode</button>' : ''}</div>
     </header>
     <div class="notice" role="status" hidden></div>
     <nav aria-label="Episode sections">
@@ -123,6 +135,7 @@ export function createPlayer(root, onTools) {
     theme();
     btn('theme').onclick = () => { dark = !dark; theme(); };
     if (onTools) btn('tools').onclick = onTools;
+    if (onEdit) btn('edit').onclick = onEdit;
     btn('notes').onclick = () => $('.notes').showModal();
     btn('close').onclick = () => $('.notes').close();
     $('.notes').onclick = e => { if (e.target === $('.notes')) $('.notes').close(); };
@@ -246,7 +259,7 @@ export function createPlayer(root, onTools) {
         if (ci !== chapter || force) {
             chapters[chapter]?.el.removeAttribute('aria-current');
             chapter = ci;
-            $('.track-text small').textContent = [chapters[ci]?.title, show].filter(Boolean).join(' · ');
+            $('.track-text small').textContent = [chapters[ci]?.ad && 'Ad', chapters[ci]?.title, show].filter(Boolean).join(' · ');
             chapters[ci]?.el.setAttribute('aria-current','true');
             reveal(chapters[ci]?.el, list);
             btn('prev').hidden = btn('next').hidden = !chapters.length;
@@ -260,7 +273,8 @@ export function createPlayer(root, onTools) {
             const entry = entries[idx];
             entry?.el.classList.add('now');
             entry?.sentence.classList.add('current');
-            if (follow || force) reveal(entry?.el, reader, force);
+            if ((follow || force) && !document.activeElement?.matches('.reader input, .reader textarea'))
+                reveal(entry?.el, reader, force);
             if (force && idx < 0) reader.scrollTop = 0;
         }
     }
@@ -322,7 +336,7 @@ export function createPlayer(root, onTools) {
     };
     document.addEventListener('keydown', e => {
         if (root.hidden || $('.notes').open || drawer.open) return;
-        if (e.target.closest('input,select,button,dialog') || e.ctrlKey || e.metaKey || e.altKey) return;
+        if (e.target.closest('input,textarea,select,button,dialog') || e.ctrlKey || e.metaKey || e.altKey) return;
         if (e.key === ' ') { e.preventDefault(); btn('play').click(); }
     });
 
@@ -336,7 +350,7 @@ export function createPlayer(root, onTools) {
         $('.matches span').textContent = hits.length ? (hit+1) + '/' + hits.length : 'No matches';
         btn('up').disabled = btn('down').disabled = !hits.length;
     }
-    function find() {
+    function find(keep = null) {
         for (const el of reader.querySelectorAll('.match')) el.classList.remove('match','selected');
         const q = search.value.trim().toLowerCase().replace(/\s+/g, ' ');
         hits = [];
@@ -358,6 +372,17 @@ export function createPlayer(root, onTools) {
                 p += entries[j].el.textContent.toLowerCase().length + 1;
             }
         }
+        for (const label of reader.querySelectorAll(".voice")) {
+            if (label.title.toLowerCase().includes(q)) {
+                label.classList.add("match");
+                hits.push(label);
+            }
+        }
+        if (hits.some(el => el.classList.contains("voice"))) {
+            hits.sort((a, b) => a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1);
+        }
+        const previous = hits.indexOf(keep);
+        if (previous >= 0) hit = previous - 1;
         showHit(1);
     }
     search.oninput = find;
@@ -369,25 +394,67 @@ export function createPlayer(root, onTools) {
     btn('up').onclick = () => showHit(-1);
     btn('down').onclick = () => showHit(1);
 
+    const seen = new Set();
+    function labelVoice(label, id, name) {
+        label.textContent = speakerLabel(seen, id, name);
+        label.title = name?.trim() || label.textContent;
+    }
+    function appendWord(paragraph, sentence, w, destination) {
+        if (!sentence) {
+            sentence = document.createElement('span');
+            paragraph.append(sentence);
+        }
+        const el = document.createElement('span');
+        el.textContent = w.text;
+        el.dataset.at = w.start;
+        el.title = 'Play from ' + clock(w.start);
+        if (sentence.firstChild || sentence.previousSibling) sentence.append(' ');
+        sentence.append(el);
+        destination.push({ start: w.start, el, sentence });
+        return /[.!?]["'”’)]?$/.test(w.text) ? null : sentence;
+    }
+
+    // Keep playback and search attached to the words when a passage changes.
+    function replacePassage(paragraph, words) {
+        const first = entries.findIndex(entry => paragraph.contains(entry.el));
+        const count = paragraph.querySelectorAll('[data-at]').length;
+        const updated = [];
+        let sentence = null;
+        paragraph.replaceChildren();
+        for (const w of words) sentence = appendWord(paragraph, sentence, w, updated);
+        entries[active]?.el.classList.remove('now');
+        entries[active]?.sentence.classList.remove('current');
+        entries = entries.slice(0, first).concat(updated, entries.slice(first + count));
+        active = -1;
+        sync();
+        if (search.value) find();
+    }
+
     function appendTurns(turns) {
         const frag = document.createDocumentFragment();
-        for (const t of turns) {
+        for (const [index, t] of turns.entries()) {
             if (!t.words?.length) continue;
             let row, paragraph, sentence, count = 0;
-            const name = t.speaker_name || (t.speaker != null ? 'Speaker ' + t.speaker : '');
             for (const w of t.words) {
                 if (!row || count >= 85 || (count >= 46 && !sentence)) {
                     row = document.createElement('article');
+                    row.dataset.turn = index;
                     const ts = document.createElement('button');
                     ts.textContent = clock(w.start);
                     ts.dataset.at = w.start;
                     ts.title = 'Play from ' + ts.textContent;
                     const body = document.createElement('div');
                     const speaker = document.createElement('strong');
-                    speaker.textContent = name;
+                    labelVoice(speaker, t.speaker, t.speaker_name);
                     speaker.dataset.speaker = t.speaker;
                     speaker.className = 'voice v' + (Number(t.speaker) % 4);
-                    if (name) body.append(speaker);
+                    if (speaker.textContent) body.append(speaker);
+                    if (t.is_ad) {
+                        const badge = document.createElement('small');
+                        badge.className = 'ad-label';
+                        badge.textContent = 'Ad';
+                        body.append(badge);
+                    }
                     paragraph = document.createElement('p');
                     body.append(paragraph);
                     row.append(ts, body);
@@ -395,18 +462,8 @@ export function createPlayer(root, onTools) {
                     count = 0;
                     sentence = null;
                 }
-                if (!sentence) {
-                    sentence = document.createElement('span');
-                    paragraph.append(sentence);
-                }
-                const el = document.createElement('span');
-                el.textContent = w.text;
-                el.dataset.at = w.start;
-                el.title = 'Play from ' + clock(w.start);
-                if (count++) sentence.append(' ');
-                sentence.append(el);
-                entries.push({ start: w.start, el, sentence });
-                if (/[.!?]["'”’)]?$/.test(w.text)) sentence = null;
+                sentence = appendWord(paragraph, sentence, w, entries);
+                count++;
             }
         }
         reader.append(frag);
@@ -414,13 +471,14 @@ export function createPlayer(root, onTools) {
         sync();
     }
     reader.onclick = e => {
-        const word = e.target.closest('[data-at]');
+        const word = e.target.closest(root.classList.contains('editing') ? 'button[data-at]' : '[data-at]');
         if (word && !window.getSelection()?.toString()) {
             following(true);
             jump(Number(word.dataset.at));
         }
     };
     function transcript(turns = [], empty = 'Waiting for transcript…') {
+        seen.clear();
         entries = [];
         active = -1;
         reader.replaceChildren();
@@ -432,15 +490,26 @@ export function createPlayer(root, onTools) {
         }
         appendTurns(turns);
     }
-    function setChapters(items, empty = 'Waiting for chapters…') {
+    function setChapters(items, empty = 'Waiting for chapters…', editRow) {
         chapter = -1;
         list.replaceChildren();
         $('.count').textContent = items.length || '';
         chapters = items.map(item => {
+            if (editRow) {
+                const el = editRow(item, () => jump(item.startTime));
+                list.append(el);
+                return { start: item.startTime, title: item.title, ad: item.is_ad, el };
+            }
             const el = document.createElement('button');
             const body = document.createElement('div');
             const title = document.createElement('b');
             title.textContent = item.title;
+            if (item.is_ad) {
+                const badge = document.createElement('span');
+                badge.className = 'ad-label';
+                badge.textContent = 'Ad';
+                body.append(badge);
+            }
             body.append(title);
             if (item.summary) {
                 const summary = document.createElement('small');
@@ -452,7 +521,7 @@ export function createPlayer(root, onTools) {
             el.append(time, body);
             el.onclick = () => { tab(false); following(true); jump(item.startTime); };
             list.append(el);
-            return { start: item.startTime, title: item.title, el };
+            return { start: item.startTime, title: item.title, ad: item.is_ad, el };
         });
         if (!items.length) {
             const msg = document.createElement('p');
@@ -464,6 +533,7 @@ export function createPlayer(root, onTools) {
         sync();
     }
     function load(data) {
+        if (onEdit) btn('edit').hidden = true;
         audio.pause();
         duration = data.duration || 0;
         preview = null;
@@ -498,13 +568,23 @@ export function createPlayer(root, onTools) {
         sync(true);
     }
     return {
-        load, transcript, setChapters, status,
+        load, transcript, setChapters, status, replacePassage,
+        renameChapter(start, title) {
+            const item = chapters.find(c => c.start === start);
+            if (!item) return;
+            item.title = title;
+            if (chapters[chapter] === item)
+                $('.track-text small').textContent = [item.ad && 'Ad', title, show].filter(Boolean).join(' · ');
+        },
+        enableEditing() { if (onEdit) btn('edit').hidden = false; },
         setSpeakerNames(speakers) {
             // Keep existing word nodes, the current search hit and playback focus.
+            seen.clear();
             for (const label of reader.querySelectorAll(".voice")) {
-                const entry = speakers.get(Number(label.dataset.speaker));
-                if (entry) label.textContent = entry.name;
+                const id = Number(label.dataset.speaker);
+                labelVoice(label, id, speakers.get(id)?.name ?? label.title);
             }
+            if (search.value) find(hits[hit]);
         },
         append(turn) { reader.querySelector('.empty')?.remove(); appendTurns([turn]); },
         pause() { audio.pause(); },

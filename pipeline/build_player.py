@@ -46,16 +46,18 @@ def episode_data(source, *, embedded_chapters=None):
     chapters = embedded_chapters
     if not chapters:
         audio = source / "episode.mp3"
-        _, chapters, _ = published_chapters(audio if audio.exists() else None, ep.get("show_notes"), duration)
+        _, chapters, duration = published_chapters(audio if audio.exists() else None, ep.get("show_notes"), duration)
     if not chapters:
         chapters = json.loads((base / "chapters.json").read_text())["chapters"]
     return {
         "title": title, "number": number, "show": info["show"]["title"],
         "date": parsedate_to_datetime(ep["pub_date"]).strftime("%b %-d, %Y") if ep.get("pub_date") else "",
-        "notes": ep.get("show_notes", ""),
-        "turns": [{"speaker": t["speaker"], "speaker_name": t.get("speaker_name"), "words": timed_words(t)}
+        "notes": ep.get("show_notes", ""), "duration": duration,
+        "turns": [{"speaker": t["speaker"], "speaker_name": t.get("speaker_name"), "words": timed_words(t),
+                   "start": t["start"], "end": t["end"], "is_ad": bool(t.get("is_ad"))}
                   for t in data["turns"]],
-        "chapters": [{k: c.get(k) for k in ("startTime", "title", "summary")} for c in chapters],
+        "chapters": [{k: c.get(k) for k in ("startTime", "endTime", "title", "summary", "is_ad", "ad_sponsor", "ad_type")}
+                     for c in chapters],
     }
 
 

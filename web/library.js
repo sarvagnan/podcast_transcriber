@@ -52,13 +52,14 @@ export async function recentEpisodes() {
     return rows.sort((a, b) => b.processedAt - a.processedAt);
 }
 
-export function saveEpisode(row, data, file) {
+export function saveEpisode(row, data, file, changes) {
     return transaction(stores, "readwrite", (recent, results, audio, positions, edits) => {
         recent.put(row, row.id);
         results.put(data, row.id);
         audio.put(file, row.id);
         positions.delete(row.id);
-        edits.delete(row.id);
+        if (changes) edits.put({ processedAt: row.processedAt, changes }, row.id);
+        else edits.delete(row.id);
     });
 }
 
@@ -67,8 +68,15 @@ export async function readEpisode(id) {
         (...tables) => tables.map(table => table.get(id)));
     if (row && saved?.processedAt === row.processedAt) row.position = saved.position;
     if (row && data && edits?.processedAt === row.processedAt) {
-        data.speakerMap = edits.speakerMap;
-        data.chapters.forEach((chapter, i) => { chapter.title = edits.titles[i] ?? chapter.title; });
+        if (edits.changes) return [row, data, file, edits.changes];
+        // Older versions only stored renamed speakers and chapter titles.
+        return [row, data, file, {
+            names: [...edits.speakerMap].map(([id, entry]) => [id, entry.name]),
+            texts: [],
+            chapters: data.chapters.map((c, i) => ({
+                startTime: c.startTime, title: edits.titles[i] ?? c.title, is_ad: !!c.is_ad,
+            })),
+        }];
     }
     return [row, data, file];
 }
@@ -85,8 +93,8 @@ export function savePosition({ id, processedAt, position }) {
     });
 }
 
-export function saveEdits({ id, processedAt }, { speakerMap, chapters }) {
+export function saveEdits({ id, processedAt }, changes) {
     return transaction(["edits"], "readwrite", store => {
-        store.put({ processedAt, speakerMap, titles: chapters.map(ch => ch.title) }, id);
+        store.put({ processedAt, changes }, id);
     });
 }

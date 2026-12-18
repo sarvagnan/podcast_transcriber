@@ -41,6 +41,18 @@ The time estimate covers speech recognition. Speaker separation runs alongside i
 
 Choose **Open episode** to return to the start screen, then expand **Processing details and exports**. Download the transcript as Markdown, chapters as Podcasting 2.0 JSON and any ad results as JSON. Use **Back to player** to resume.
 
+## Edit an episode
+
+Choose **Edit episode** under the episode title once processing finishes. The player stays open and playback continues. Use the timestamps to listen while you edit. On a phone, switch between **Transcript** and **Chapters** without leaving edit mode.
+
+- Select a **speaker name** to rename that voice throughout the episode. The transcript shows the full name on first appearance and the first name thereafter. Searching for the surname finds every appearance.
+- Select a **passage** to correct its text. Press Enter or move to another field to finish the correction. Escape cancels the current field. Unchanged words keep their audio positions. New words use estimated times within the passage.
+- Edit a **chapter title**, toggle **Ad** or choose **+ Add chapter**. The start time defaults to the current playback position. You can enter seconds, minutes and seconds, or hours, minutes and seconds.
+- **Undo** and **Redo** act on one correction at a time. Use Ctrl+Z or ⌘Z to undo and add Shift to redo. A speaker rename counts as one action across all turns. Saving keeps up to 50 actions with the episode, including any actions available to redo.
+- **Restore original** brings back the original speaker names, transcript, chapters and ad labels without rerunning the models. You can undo the entire restore in one step.
+
+**Save changes** updates the player and future downloads. **Cancel** returns to the last save. Markdown uses full speaker names. Saved browser episodes store edits and history separately from the original results in this browser. With browser saving turned off, changes last for the current session, so export them before leaving. For **Saved local episodes**, the server writes a separate `player-edits.json` in the episode folder. The original transcript, chapter files and audio remain unchanged.
+
 ## Recently transcribed
 
 In browser mode the player saves each completed transcription by default, including files opened from disk. Clear **Save audio and results in this browser** before starting to opt out. This preference is remembered when browser storage is available. Wait for processing to finish before closing the tab. A partial browser transcript cannot resume processing after a reload.

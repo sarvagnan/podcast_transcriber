@@ -192,6 +192,11 @@ function wav() {
         await page.click(".replay");
         await page.locator(".reader .voice").first().waitFor();
         assert.equal(await page.locator(".reader .voice").first().textContent(), "Alexandra Lee");
+        await page.click('[data-id="edit"]');
+        await page.click(".restore");
+        assert.equal(await page.locator(".reader .voice").first().textContent(), "Alex Lee");
+        await page.click(".undo");
+        assert.equal(await page.locator(".reader .voice").first().textContent(), "Alexandra Lee");
         assert.deepEqual(errors, []);
         console.log("History, playback, edits, RSS replay, deletion and quota handling passed on " + base.pathname);
     } finally {

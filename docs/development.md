@@ -34,6 +34,7 @@ node tests/player-playwright.cjs http://127.0.0.1:8787/apps/podcast_transcriber/
 Run these additional browser checks with the same server URL. Set `PW_CHANNEL=chrome` to use installed Chrome for the player tests.
 
 - `node tests/history-playwright.cjs` checks replay, edits, removal, a failed save and speaker labels while chapter generation is paused.
+- `node tests/editor-playwright.cjs http://127.0.0.1:8765/` uses a synthetic saved episode to check streaming speaker labels, inline editing, persistent undo and redo, restore, failed saves, seeking, search, exports and reopening.
 - `node tests/embeddings-playwright.cjs` checks incremental batches, invalidation, cancellation and recovery from extractor failure in the real embedding worker.
 - `node tests/naming-playwright.cjs` uses a deterministic model in the language model worker to check preloading, prompt selection, early ad checks and reuse when the transcript changes.
 

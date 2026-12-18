@@ -1,0 +1,236 @@
+// Uses a saved browser fixture or a local test episode with the same turns.
+const { chromium } = require(process.env.PW || "playwright");
+const assert = require("node:assert/strict");
+const fs = require("node:fs/promises");
+
+(async () => {
+    const base = new URL(process.argv[2]);
+    assert.ok(["localhost", "127.0.0.1"].includes(base.hostname));
+    const local = base.searchParams.has("episode");
+    const browser = await chromium.launch({ channel: process.env.PW_CHANNEL });
+    try {
+        const page = await browser.newPage({viewport: local ? { width: 1280, height: 850 } : { width: 390, height: 760 }});
+        page.setDefaultTimeout(6000);
+        const errors = [];
+        page.on("pageerror", e => errors.push(e.message));
+        await page.route("**/*", r => new URL(r.request().url()).origin === base.origin ? r.continue() : r.abort());
+        await page.goto(base.href);
+        if (!local) {
+            const streamed = await page.evaluate(async () => {
+                const {createPlayer} = await import("./player.js");
+                const root = document.createElement("main");
+                const player = createPlayer(root);
+                const labels = () => [...root.querySelectorAll(".voice")].map(el=>el.textContent);
+                const ada = {speaker:0,speaker_name:"Ada Lovelace",words:[{text:"Hi.",start:0}]};
+                player.append(ada);
+                player.append({speaker:1,speaker_name:"Grace Hopper",words:[{text:"Hi.",start:1}]});
+                player.append({...ada,words:[{text:"Again.",start:2}]});
+                const original = labels();
+                player.setSpeakerNames(new Map([[0,{name:"Augusta King"}]]));
+                const corrected = labels();
+                player.transcript([ada,ada]);
+                return [original,corrected,labels()];
+            });
+            assert.deepEqual(streamed,[["Ada Lovelace","Grace Hopper","Ada"],
+                ["Augusta King","Grace Hopper","Augusta"],["Ada Lovelace","Ada"]]);
+            await page.evaluate(async () => {
+                const {saveEpisode} = await import("./library.js");
+                const wav = new Uint8Array(44 + 20 * 8000).fill(128);
+                const bytes = new DataView(wav.buffer);
+                const label = (offset,text) => wav.set(new TextEncoder().encode(text),offset);
+                label(0,"RIFF"); bytes.setUint32(4,wav.length - 8,true);
+                label(8,"WAVEfmt "); bytes.setUint32(16,16,true);
+                for (const [k,v] of [[20,1],[22,1],[32,1],[34,8]]) bytes.setUint16(k,v,true);
+                for (const k of [24,28]) bytes.setUint32(k,8000,true);
+                label(36,"data"); bytes.setUint32(40,wav.length - 44,true);
+                const turns = [0,1,0].map((speaker,i) => ({
+                    speaker,start:i*6,end:i*6+5,text:"Hello there",
+                    words:[{text:"Hello",start:i*6,end:i*6+1},{text:"there",start:i*6+3,end:i*6+5}]
+                }));
+                await saveEpisode({id:"fixture",title:"Demo",processedAt:1,duration:20,size:wav.length},
+                    {combined:{turns},speakerMap:new Map([[1,{name:"Grace Hopper"}]]),
+                        diarResult:{talkTime:{0:10,1:5}},chapters:[{title:"Opening",startTime:0}],ads:[]},
+                    new File([wav],"demo.wav",{type:"audio/wav"}));
+            });
+            await page.reload();
+            await page.click(".replay");
+        }
+        const labels = () => page.locator(".reader .voice").allTextContents();
+        const button = name => page.locator("#player").getByRole("button", {name,exact:true});
+        const edit = () => page.click('[data-id="edit"]');
+        const save = async () => {
+            await button("Save changes").click();
+            await page.locator('[data-id="edit"]').waitFor();
+        };
+        const open = async () => {
+            await page.locator(".reader .voice").first().waitFor();
+            await page.evaluate(()=>{document.querySelector("audio").pause();});
+        };
+        await open();
+        assert.deepEqual(await labels(),["Speaker 0","Grace Hopper","Speaker 0"]);
+        const rename = async name => {
+            await page.locator(".reader .voice").first().click();
+            await page.fill(".rename",name);
+            await page.press(".rename","Enter");
+        };
+        const correct = async text => {
+            await page.locator(".reader article p").first().click();
+            await page.fill(".copy",text);
+            await page.press(".copy","Enter");
+        };
+        await page.click('[data-id="play"]');
+        await edit();
+        assert.equal(await page.locator("audio").evaluate(a => a.paused),false);
+        await page.click('[data-id="play"]');
+        assert.equal(await page.locator("dialog[open]").count(),0);
+        await rename("Discard me");
+        await correct("Discard this");
+        await button("Cancel").click();
+        assert.deepEqual(await labels(),["Speaker 0","Grace Hopper","Speaker 0"]);
+        await page.evaluate(()=>{document.querySelector("audio").currentTime=6;});
+        await edit();
+        await rename("Ada Lovelace");
+        assert.deepEqual(await labels(),["Ada Lovelace","Grace Hopper","Ada"]);
+        await page.keyboard.press("Control+z");
+        assert.deepEqual(await labels(),["Speaker 0","Grace Hopper","Speaker 0"]);
+        await page.keyboard.press("Meta+Shift+z");
+        assert.deepEqual(await labels(),["Ada Lovelace","Grace Hopper","Ada"]);
+        await page.locator(".reader article p").first().click();
+        await page.fill(".copy","Temporary revision");
+        await page.press(".copy","Control+z");
+        assert.equal(await page.locator(".reader article p").first().textContent(),"Hello there");
+        await correct("Hello beautiful world");
+        assert.equal(await page.locator(".reader article p").first().textContent(),"Hello beautiful world");
+        if (!local) await button("Chapters").click();
+        const start = page.getByLabel("Chapter start time"), title = page.getByLabel("New chapter title");
+        async function add(at,name) {
+            await page.click(".new-chapter");
+            await start.fill(at);
+            await title.fill(name);
+            await button("Add").click();
+        }
+        await add("0:12","Headline");
+        await page.getByLabel("Chapter at 0:00:12").fill("News");
+        await page.getByLabel("Chapter at 0:00:12").press("Enter");
+        await add("0:12","Break");
+        await page.locator(".edit-error").filter({hasText:"already"}).waitFor();
+        await add("0:06","Break");
+        await button("Ad at 0:00:06").click();
+        assert.ok(await page.locator("#player").evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+        await button("Undo").click();
+        assert.equal(await page.locator(".reader .ad-label").count(),0);
+        await button("Redo").click();
+        assert.equal(await page.locator(".reader .ad-label").count(),1);
+        if (local) {
+            await page.route("**/edits", r => r.fulfill({ status: 500 }), { times:1 });
+        } else {
+            await page.evaluate(() => {
+                const put = IDBObjectStore.prototype.put;
+                IDBObjectStore.prototype.put = function(...args) {
+                    if (this.name !== "edits") return put.apply(this,args);
+                    IDBObjectStore.prototype.put = put;
+                    throw new DOMException("No storage", "QuotaExceededError");
+                };
+            });
+        }
+        await button("Save changes").click();
+        await page.locator(".edit-error").waitFor();
+        assert.deepEqual(await labels(),["Ada Lovelace","Grace Hopper","Ada"]);
+        await save();
+        if (!local) await button("Transcript").click();
+        assert.equal(await page.evaluate(()=>document.querySelector("audio").currentTime),6);
+        assert.deepEqual(await labels(),["Ada Lovelace","Grace Hopper","Ada"]);
+        assert.deepEqual(await page.locator(".chapter-list b").allTextContents(),["Opening","Break","News"]);
+        assert.equal(await page.locator(".chapter-list .ad-label").count(),1);
+        assert.equal(await page.locator(".reader .ad-label").count(),1);
+        await page.fill(".find input","beautiful world");
+        assert.equal(await page.textContent(".matches span"),"1/1");
+        await page.locator(".reader .selected").click();
+        const at = await page.evaluate(()=>{const a=document.querySelector("audio");a.pause();return a.currentTime;});
+        assert.ok(at>=3 && at<4);
+        await page.fill(".find input","Lovelace");
+        assert.equal(await page.textContent(".matches span"),"1/2");
+        await page.reload();
+        if (!local) await page.click(".replay");
+        await open();
+        assert.deepEqual(await labels(),["Ada Lovelace","Grace Hopper","Ada"]);
+        assert.equal(await page.locator(".reader").getByText("beautiful",{exact:true}).count(),1);
+        assert.equal(await page.locator(".chapter-list .ad-label").count(),1);
+        await page.click('[data-id="tools"]');
+        async function download(id) {
+            const [download] = await Promise.all([page.waitForEvent("download"),
+                page.evaluate(id => document.getElementById(id).click(),id)]);
+            return fs.readFile(await download.path(),"utf8");
+        }
+        const markdown = await download("export-md-btn");
+        assert.match(markdown,/Ada Lovelace:\*\* Hello beautiful world/);
+        assert.match(markdown,/\[Ad\] \*\*Break/);
+        const ch = JSON.parse(await download("export-chapters-btn"));
+        assert.equal(ch.chapters[1].is_ad,true);
+        assert.deepEqual(ch.chapters.map(c=>c.endTime),[6,12,20]);
+        assert.deepEqual(JSON.parse(await download("export-ads-btn")).ads.map(a=>[a.start,a.end]),[[6,12]]);
+        await page.click("#return-player");
+        await edit();
+        await button("Undo").click();
+        assert.equal(await page.locator(".reader .ad-label").count(),0);
+        await save();
+        await page.reload();
+        if (!local) await page.click(".replay");
+        await open();
+        await edit();
+        await button("Redo").click();
+        assert.equal(await page.locator(".reader .ad-label").count(),1);
+        await button("Restore original").click();
+        assert.deepEqual(await labels(),["Speaker 0","Grace Hopper","Speaker 0"]);
+        assert.equal(await page.locator(".chapter-title").count(),1);
+        assert.equal(await page.locator(".reader article p").first().textContent(),"Hello there");
+        await button("Undo").click();
+        assert.deepEqual(await labels(),["Ada Lovelace","Grace Hopper","Ada"]);
+        assert.equal(await page.locator(".chapter-title").count(),3);
+        await button("Redo").click();
+        await save();
+        await page.reload();
+        if (!local) await page.click(".replay");
+        await open();
+        assert.equal(await page.locator(".ad-label").count(),0);
+        assert.deepEqual(await labels(),["Speaker 0","Grace Hopper","Speaker 0"]);
+        await edit();
+        await button("Undo").click();
+        assert.equal(await page.locator(".reader .ad-label").count(),1);
+        await button("Cancel").click();
+        if (!local) {
+            // A single turn can occupy multiple paragraphs. Editing one must
+            // preserve its siblings, the original timing and saved results.
+            const result = await page.evaluate(async () => {
+                const {createPlayer} = await import("./player.js");
+                const {editEpisode} = await import("./editor.js");
+                const {readEpisode} = await import("./library.js");
+                const root = document.createElement("main");
+                document.body.append(root);
+                const player = createPlayer(root,()=>{},()=>{});
+                const words = Array.from({length:100}, (_,i)=>({text:"Hi",start:i,end:i+1}));
+                const turns = [{speaker:0,start:0,end:100,words,text:words.map(w=>w.text).join(" ")}];
+                const state = {combined:{turns},speakerMap:new Map(),chapters:[],ads:[],audioSeconds:100};
+                player.transcript(turns);
+                let saved;
+                editEpisode(root,player,state,{base:state,storage:"Test",save:async e=>{saved=e},close:()=>{}});
+                const [first,second] = root.querySelectorAll("article p");
+                second.click();
+                const field = root.querySelector("textarea");
+                field.value="New ending";
+                field.dispatchEvent(new Event("input",{bubbles:true}));
+                field.blur();
+                root.querySelector(".save").click();
+                await Promise.resolve();
+                const length = first.querySelectorAll("[data-at]").length;
+                root.remove();
+                const [,original] = await readEpisode("fixture");
+                return [length, saved.texts[0][1].split(" ").length, saved.texts[0][1].endsWith("New ending"),
+                    original.combined.turns[0].text, original.speakerMap.has(0), original.chapters.length];
+            });
+            assert.deepEqual(result,[85,87,true,"Hello there",false,1]);
+        }
+        assert.deepEqual(errors,[]);
+        console.log("Editor, persistence, search, playback and exports passed",base.pathname,local?"local":"browser");
+    } finally { await browser.close(); }
+})().catch(error=>{console.error(error);process.exitCode=1;});

@@ -16,7 +16,7 @@ python3 web/serve.py
 
 1. Open [Podcast Transcriber](http://127.0.0.1:8765/). Paste a podcast RSS feed URL or choose **Use an audio file**.
 2. Select an episode. The first run downloads the models and can use several gigabytes of storage. Keep the tab open while it works.
-3. Search the transcript, jump to a chapter or turn on **Follow** to keep the current passage in view.
+3. Search the transcript, jump to a chapter or turn on **Follow** to keep the current passage in view. Once processing finishes, choose [**Edit episode**](docs/browser.md#edit-an-episode) to identify speakers, correct text, add chapters or label ads.
 4. Choose **Open episode** to find **Recently transcribed** and resume playback. Completed episodes include the original audio and results in this browser. Clear **Save audio and results in this browser** before transcribing to skip saving.
 5. For a permanent copy, download the Markdown transcript and chapter JSON from **Processing details and exports**. Clearing site data removes saved episodes.
 

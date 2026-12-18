@@ -3,7 +3,9 @@ import { setupRecent } from "./recent.js";
 import { runSpeechTasks } from "./speech.js";
 import { decodeTo16kMono } from "./audio.js";
 import { setupFeed, dateLabel } from "./feed.js";
-import { createPlayer } from "./player.js";
+import { createPlayer, speakerLabel } from "./player.js";
+import { applyEdits, draftEpisode, editHistory } from "./edits.js";
+import { editEpisode } from "./editor.js";
 import { embeddedMetadata } from "./artwork.js";
 import { SAMPLE_RATE } from "./asr/features.js";
 import { LANGUAGES } from "./asr/modelstore.js";
@@ -126,29 +128,30 @@ async function openSaved(slug) {
         $("audio-label").textContent = "Choose audio";
         $("rss-label").textContent = "none";
         const media = await episodeMedia(file);
-        if (data.native) {
-            state.audioSeconds = data.duration;
-            state.context = { show: { title: data.show }, episode: { title: data.title, show_notes: data.notes } };
-            state.combined = { turns: data.turns };
-            state.speakerMap = new Map(Object.entries(data.speakers || {}).map(([id, info]) => [Number(id), info]));
-            state.ads = data.adReport?.ads || [];
-            state.llmResult = { nativeAdReport: data.adReport };
-            state.chapters = data.chapters;
-            state.chapterSource = data.method === "local-dp" ? "native" : data.method;
-            const talkTime = {};
-            for (const turn of data.turns) {
-                talkTime[turn.speaker] = (talkTime[turn.speaker] || 0) + turn.end - turn.start;
+        state.audioSeconds = data.duration;
+        state.context = { show: { title: data.show }, episode: { title: data.title, show_notes: data.notes } };
+        state.combined = { turns: data.turns };
+        state.speakerMap = new Map(Object.entries(data.speakers || {}).map(([id, info]) => [Number(id), info]));
+        state.ads = data.adReport?.ads || [];
+        state.llmResult = { nativeAdReport: data.adReport };
+        const published = data.native ? [] : media.chapters ?? chaptersFromNotes(data.notes, data.duration);
+        state.chapters = published.length ? published : data.chapters;
+        state.chapterSource = published.length ? (media.chapters ? "embedded" : "show-notes")
+            : data.method === "local-dp" ? "native" : data.method || "local";
+        const talkTime = {};
+        for (const turn of data.turns) {
+            turn.text ??= turn.words.map(w => w.text).join(" ");
+            if (turn.speaker_name && !state.speakerMap.has(turn.speaker)) {
+                state.speakerMap.set(turn.speaker, { name: turn.speaker_name });
             }
-            state.diarResult = { talkTime };
-            player.load({ ...media, title: data.title, show: data.show, notes: data.notes, duration: data.duration });
-            renderSpeakersAndTranscript();
-            renderChapters();
-            renderAds();
-            player.status((data.warnings || []).join(" "));
-        } else {
-            const published = media.chapters ?? chaptersFromNotes(data.notes);
-            player.load({ ...data, ...media, chapters: published.length ? published : data.chapters });
+            talkTime[turn.speaker] = (talkTime[turn.speaker] || 0) + turn.end - turn.start;
         }
+        state.diarResult = { talkTime };
+        player.load({ ...media, title: data.title, show: data.show, notes: data.notes,
+            date: data.date, number: data.number, duration: data.duration });
+        enableEditing(data.edits, id);
+        renderEpisode();
+        player.status((data.warnings || []).join(" "));
         episodePath(slug);
         openPlayer();
     } catch (error) {
@@ -166,22 +169,85 @@ const player = createPlayer($("player"), () => {
     $("studio").hidden = false;
     document.title = "Podcast Transcriber · Open episode";
     $("return-player").focus();
-});
+}, openEditor);
 
 const audio = $("player").querySelector("audio");
-const recent = setupRecent({ audio, play: playRecent, message: inputMessage, details: episodeDetails });
+const recent = setupRecent({ audio, play: playRecent, message: inputMessage });
 
-function episodeDetails() {
-    const { context, speakerMap, chapters, chapterSource, ads, combined } = state;
-    return { context, speakerMap, chapters, chapterSource, ads, combined,
-        diarResult: { talkTime: state.diarResult.talkTime } };
+let editSession;
+// Processing details can be edited while another model is still running.
+const beforeQuickEdit = new WeakMap();
+function quickEdit(entry, key, value) {
+    if (!editSession && !beforeQuickEdit.has(entry)) beforeQuickEdit.set(entry, entry[key]);
+    entry[key] = value;
 }
+
+function episodeBase() {
+    const speakerMap = new Map();
+    for (const [id, info] of state.speakerMap) {
+        speakerMap.set(id, { ...info, name: beforeQuickEdit.get(info) ?? info.name });
+    }
+    const chapters = state.chapters.map(c => ({ ...c, title: beforeQuickEdit.get(c) ?? c.title }));
+    return { combined: state.combined, ads: state.ads, speakerMap, chapters };
+}
+
+function enableEditing(edits, localId, base = episodeBase()) {
+    editSession = { base, localId, history: edits?.history };
+    if (edits) Object.assign(state, applyEdits(base, edits, state.audioSeconds));
+    editSession.saved = draftEpisode(state);
+    player.enableEditing();
+}
+
+function renderEpisode() {
+    renderSpeakersAndTranscript();
+    renderChapters("No chapters yet. Add one in Edit episode.");
+    renderAds();
+}
+
+async function persistEdits(changes) {
+    if (!editSession.localId) return recent.save(changes);
+    const response = await fetch(`/api/episodes/${editSession.localId}/edits`, {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(changes),
+    });
+    if (!response.ok) throw new Error("Unable to save local edits. Check the local server and try again.");
+}
+
+function openEditor() {
+    const { base, localId, history } = editSession;
+    editEpisode($("player"), player, state, {
+        base, history,
+        storage: localId ? "Saved with this local episode" : recent.saved ? "Saved in this browser"
+            : "Session only. Export before leaving.",
+        async save(changes) {
+            const updated = applyEdits(base, changes, state.audioSeconds);
+            await persistEdits(changes);
+            Object.assign(state, updated);
+            editSession.history = changes.history;
+            editSession.saved = draftEpisode(state);
+        },
+        close: renderEpisode,
+    });
+}
+
+// A quick edit in Processing details is also one undoable action.
+$("studio").addEventListener("change", event => {
+    if (!editSession || !event.target.matches(".sp-input, .ch-title")) return;
+    const { base, history, saved } = editSession;
+    const current = draftEpisode(state);
+    const next = editHistory(base, saved, history);
+    next.replace(current);
+    const changes = next.serialize();
+    editSession.saved = current;
+    editSession.history = changes.history;
+    persistEdits(changes).catch(() =>
+        inputMessage("Could not update this saved episode. Export changes before leaving."));
+});
 
 async function playRecent(id) {
     setBusy(true);
     inputMessage("Opening saved episode…");
     try {
-        const [row, data, file] = await readEpisode(id);
+        const [row, data, file, edits] = await readEpisode(id);
         if (!row || !data || !file) {
             await recent.refresh();
             throw new Error("This recording is no longer saved. Choose the episode again to transcribe it.");
@@ -195,9 +261,8 @@ async function playRecent(id) {
         const ep = data.context?.episode;
         player.load({ src: episodeUrl, art: artworkUrl, title: row.title, show: row.show,
             duration: row.duration, date: dateLabel(ep?.pub_date), notes: ep?.show_notes });
-        renderSpeakersAndTranscript();
-        renderChapters("No saved chapters.");
-        renderAds();
+        enableEditing(edits);
+        renderEpisode();
         player.status(row.warning);
         if (row.position) audio.currentTime = row.position;
         recent.track(row);
@@ -234,6 +299,7 @@ function openPlayer() {
 $("return-player").onclick = openPlayer;
 
 function resetEpisode() {
+    editSession = null;
     recent.reset();
     player.pause();
     inputMessage("");
@@ -362,7 +428,7 @@ function renderChapters(emptyMessage) {
         row.innerHTML = `
             <button type="button" class="ch-ts" data-jump="${ch.startTime}">${fmtTime(ch.startTime)}</button>
             <input type="text" class="ch-title" data-ch="${i}" />
-            ${ch.is_ad ? `<span class="ad-badge">AD · ${(ch.ad_sponsor || "Sponsor").replace(/</g, "&lt;")}</span>` : ""}
+            ${ch.is_ad ? `<span class="ad-badge">AD${ch.ad_sponsor ? " · " + ch.ad_sponsor.replace(/</g, "&lt;") : ""}</span>` : ""}
             <button type="button" class="btn-mini" data-ch-play="${ch.startTime}">▶ 5s</button>
             <span class="ch-sum">${(ch.summary || "").replace(/</g, "&lt;")}</span>
         `;
@@ -372,7 +438,7 @@ function renderChapters(emptyMessage) {
     list.querySelectorAll(".ch-title").forEach((inp) => {
         inp.addEventListener("input", (e) => {
             const idx = Number(e.target.dataset.ch);
-            if (state.chapters[idx]) state.chapters[idx].title = e.target.value;
+            if (state.chapters[idx]) quickEdit(state.chapters[idx], "title", e.target.value);
             player.setChapters(state.chapters);
         });
     });
@@ -408,7 +474,7 @@ function renderAds() {
         row.className = "ad-row";
         row.innerHTML = `
             <button type="button" class="ch-ts" data-ad-jump="${ad.start}">${fmtTime(ad.start)}–${fmtTime(ad.end)}</button>
-            <span class="ad-badge">${ad.ad_type === "dai_ad" ? "DAI AD" : "SPONSOR"} · ${(ad.sponsor || "Sponsor").replace(/</g, "&lt;")}</span>
+            <span class="ad-badge">${ad.ad_type === "manual" ? "AD" : ad.ad_type === "dai_ad" ? "DAI AD" : "SPONSOR"}${ad.sponsor ? " · " + ad.sponsor.replace(/</g, "&lt;") : ""}</span>
             <span class="muted">(${Math.round(ad.duration)}s)</span>
             <button type="button" class="btn-mini" data-ad-play="${ad.start}">▶ 5s</button>
             <span class="ch-sum">${(ad.reason || "").replace(/</g, "&lt;")}</span>
@@ -435,10 +501,12 @@ function renderAds() {
 
 function exportAdsJson() {
     const adSec = Math.round((state.ads || []).reduce((a, x) => a + (x.duration || 0), 0) * 100) / 100;
-    const payload = state.llmResult?.nativeAdReport || {
-        method: "hybrid (browser WebGPU)",
+    const original = state.llmResult?.nativeAdReport;
+    const payload = {
+        ...original,
+        method: editSession && state.ads !== editSession.base.ads ? "edited" : original?.method || "hybrid (browser WebGPU)",
         duration: Math.round(state.audioSeconds * 100) / 100,
-        failed_candidates: state.llmResult?.failedAdWindows || [],
+        failed_candidates: original?.failed_candidates || state.llmResult?.failedAdWindows || [],
         ad_count: (state.ads || []).length,
         ad_seconds: adSec,
         ad_fraction: state.audioSeconds > 0 ? Math.round((adSec / state.audioSeconds) * 10000) / 10000 : 0,
@@ -457,7 +525,8 @@ function exportChaptersJson() {
         version: "1.2.0",
         method: state.chapterSource === "embedded" ? "embedded (ID3 CHAP)"
             : state.chapterSource === "native" ? "local-dp (native)"
-            : state.chapterSource === "show-notes" ? "show notes" : "local-dp (browser WebGPU/WASM)",
+            : state.chapterSource === "show-notes" ? "show notes"
+            : state.chapterSource === "local" ? "local" : "local-dp (browser WebGPU/WASM)",
         duration: Math.round(state.audioSeconds * 100) / 100,
         chapters: state.chapters.map((c) => ({
             startTime: c.startTime,
@@ -509,7 +578,7 @@ function renderSpeakersAndTranscript({ namesOnly = false } = {}) {
         inp.addEventListener("input", (e) => {
             const sp = Number(e.target.dataset.sp);
             const cur = state.speakerMap.get(sp) || { name: "", role: "unknown", evidence: "" };
-            cur.name = e.target.value;
+            quickEdit(cur, "name", e.target.value);
             state.speakerMap.set(sp, cur);
             player.setSpeakerNames(state.speakerMap);
             renderTranscriptOnly();
@@ -529,9 +598,11 @@ function renderTranscriptOnly() {
     const hideAds = $("hide-ads")?.checked ?? false;
     const out = $("transcript-list");
     const html = [];
+    const seen = new Set();
     for (const t of state.combined.turns) {
-        if (hideAds && t.is_ad) continue;
         const name = state.speakerMap.get(t.speaker)?.name || `Speaker ${t.speaker}`;
+        const label = speakerLabel(seen, t.speaker, name);
+        if (hideAds && t.is_ad) continue;
         if (q && !t.text.toLowerCase().includes(q) && !name.toLowerCase().includes(q)) continue;
         const color = t.speaker === UNKNOWN ? "inherit" : COLORS[t.speaker % COLORS.length];
         let adBadges = "";
@@ -546,10 +617,10 @@ function renderTranscriptOnly() {
             `<div class="turn${t.is_ad ? " turn-ad" : ""}" data-start="${t.start}" data-end="${t.end}">
                 <div class="turn-head">
                     <span class="ts">${fmtTime(t.start)}</span>
-                    <span class="spk" style="color:${color}">${name.replaceAll("&", "&amp;").replaceAll("<", "&lt;")}</span>
+                    <span class="spk" style="color:${color}">${label.replaceAll("&", "&amp;").replaceAll("<", "&lt;")}</span>
                     ${adBadges}
                 </div>
-                <div class="turn-text">${t.text.replace(/</g, "&lt;")}</div>
+                <div class="turn-text">${t.text.replaceAll("&", "&amp;").replaceAll("<", "&lt;")}</div>
             </div>`,
         );
     }
@@ -563,7 +634,7 @@ function exportMarkdown() {
     if (state.chapters?.length) {
         lines.push("## Chapters\n");
         for (const ch of state.chapters) {
-            lines.push(`- **${fmtTime(ch.startTime)}** — **${ch.title}**${ch.summary ? `: ${ch.summary}` : ""}`);
+            lines.push(`- **${fmtTime(ch.startTime)}** — ${ch.is_ad ? "[Ad] " : ""}**${ch.title}**${ch.summary ? `: ${ch.summary}` : ""}`);
         }
         lines.push("\n## Transcript\n");
     }
@@ -1007,6 +1078,10 @@ async function runPipeline(cover = "", id = null) {
         }
         const missed = bench.stages.ads?.failedCandidates?.length;
         if (missed) warnings.push(`Ad detection incomplete. Could not check ${missed} of ${adPrompts.length} passages.`);
+        const base = episodeBase();
+        const early = editHistory(base, draftEpisode(base));
+        early.replace(draftEpisode(state));
+        const changes = early.changed ? early.serialize() : undefined;
         if (save) {
             const start = performance.now();
             try {
@@ -1014,7 +1089,8 @@ async function runPipeline(cover = "", id = null) {
                     show: state.context?.show?.title, processedAt: Date.now(), size: state.audioFile.size,
                     art: await artwork, duration: dec.duration, position: audio.ended ? 0 : Math.floor(audio.currentTime),
                     warning: warnings.join(" ") };
-                await saveEpisode(row, episodeDetails(), state.audioFile);
+                await saveEpisode(row, { ...base, context: state.context, chapterSource: state.chapterSource,
+                    diarResult: { talkTime: state.diarResult.talkTime } }, state.audioFile, changes);
                 recent.track(row);
                 await recent.refresh();
                 bench.stages.save = { ms: Math.round(performance.now() - start) };
@@ -1023,6 +1099,7 @@ async function runPipeline(cover = "", id = null) {
                 warnings.push("Could not save this episode in your browser. Export the results before leaving.");
             }
         }
+        enableEditing(changes, undefined, base);
         player.status(warnings.join(" "));
         const totalMs = performance.now() - tTotal0;
         bench.totalMs = Math.round(totalMs);

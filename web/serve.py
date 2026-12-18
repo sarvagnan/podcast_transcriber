@@ -20,6 +20,7 @@ import posixpath
 import re
 import socket
 import sys
+import tempfile
 import urllib.parse
 import ssl
 from contextlib import contextmanager
@@ -36,6 +37,78 @@ from pipeline.native_jobs import NativeError, NativeJobs, native_episode, read_c
 WEB_DIR = REPO_ROOT / "web"
 SAMPLES_DIR = REPO_ROOT / "runs" / "podcasts"
 NATIVE_ID = re.compile(r"native-[0-9a-f]{32}")
+
+
+def saved_episode(slug):
+    source = (SAMPLES_DIR / slug).resolve()
+    if not slug or source.parent != SAMPLES_DIR.resolve() or source.name != slug:
+        raise ValueError("Unknown episode")
+    if NATIVE_ID.fullmatch(slug):
+        data = native_episode(source)
+    else:
+        data = episode_data(source)
+        ads = source / "base" / "ads.json"
+        if ads.is_file():
+            data["adReport"] = json.loads(ads.read_text())
+    return source, data
+
+
+def valid_edits(edits, data):
+    if not isinstance(edits, dict) or edits.keys() - {"history"} != {"names", "texts", "chapters"}:
+        return False
+    turns = data["turns"]
+    speakers = {t["speaker"] for t in turns}
+    for key, ids in (("names", speakers), ("texts", range(len(turns)))):
+        if not isinstance(edits[key], list) or len(edits[key]) > len(ids):
+            return False
+        for pair in edits[key]:
+            if not isinstance(pair, list) or len(pair) != 2:
+                return False
+            index, text = pair
+            if type(index) is not int or index not in ids or not isinstance(text, str) or not text.strip():
+                return False
+    if not isinstance(edits["chapters"], list):
+        return False
+
+    def valid_chapter(ch):
+        return (isinstance(ch, dict) and ch.keys() == {"startTime", "title", "is_ad"}
+                and type(ch["startTime"]) in (int, float) and 0 <= ch["startTime"] < data["duration"]
+                and isinstance(ch["title"], str) and ch["title"].strip() and type(ch["is_ad"]) is bool)
+
+    previous = -1
+    for ch in edits["chapters"]:
+        if not valid_chapter(ch) or ch["startTime"] <= previous:
+            return False
+        previous = ch["startTime"]
+    if "history" not in edits:
+        return True
+    history = edits["history"]
+    if not isinstance(history, dict) or history.keys() != {"actions", "cursor"}:
+        return False
+    actions, cursor = history["actions"], history["cursor"]
+    if not isinstance(actions, list) or type(cursor) is not int or not 0 <= cursor <= len(actions) <= 50:
+        return False
+    for action in actions:
+        if not isinstance(action, list) or not action:
+            return False
+        for change in action:
+            if not isinstance(change, list) or len(change) != 4:
+                return False
+            kind, key, before, after = change
+            if kind == "chapter":
+                if type(key) not in (int, float) or (before is None and after is None):
+                    return False
+                for ch in (before, after):
+                    if ch is not None and (not valid_chapter(ch) or ch["startTime"] != key):
+                        return False
+            else:
+                if kind not in ("name", "text") or type(key) is not int:
+                    return False
+                if key not in (speakers if kind == "name" else range(len(turns))):
+                    return False
+                if not all(isinstance(v, str) and v.strip() for v in (before, after)):
+                    return False
+    return True
 
 
 def find_hf_snapshot(repo_folder: str) -> Path | None:
@@ -249,8 +322,35 @@ class Handler(SimpleHTTPRequestHandler):
         except (ValueError, OSError):
             return self._send_json(400, {"error": "Incomplete upload. Try selecting the file again."})
 
+    def _save_edits(self, slug):
+        if (self.headers.get("Origin") != "http://" + self.headers["Host"]
+                or self.headers.get("Sec-Fetch-Site", "same-origin") != "same-origin"
+                or self.headers.get_content_type() != "application/json"):
+            return self._send_json(403, {"error": "Save edits from the local player."})
+        try:
+            length = int(self.headers.get("Content-Length", 0))
+            if self.headers.get("Transfer-Encoding") or not 0 < length <= 4 * 1024 * 1024:
+                return self._send_json(413, {"error": "Edits must be under 4 MiB."})
+            source, data = saved_episode(slug)
+            self.connection.settimeout(30)
+            edits = json.loads(self.rfile.read(length))
+            if not valid_edits(edits, data):
+                raise ValueError()
+            with tempfile.TemporaryDirectory(dir=source) as temp:
+                pending = Path(temp) / "player-edits.json"
+                pending.write_text(json.dumps(edits))
+                pending.replace(source / pending.name)
+        except (ValueError, TypeError, KeyError, RecursionError):
+            return self._send_json(400, {"error": "Invalid episode or edits."})
+        except OSError:
+            return self._send_json(500, {"error": "Could not save edits."})
+        self._send_json(200, {"saved": True})
+
     def do_POST(self):
         path = urlsplit(self.path).path
+        match = re.fullmatch(r"/api/episodes/([^/]+)/edits", path)
+        if match:
+            return self._save_edits(unquote(match[1]))
         if path in ("/api/native", "/api/native/cancel") and getattr(self.server, "jobs", None):
             return self._native_post(path, self.server.jobs)
         if path not in ("/api/rss", "/api/audio"):
@@ -279,15 +379,20 @@ class Handler(SimpleHTTPRequestHandler):
             return self._podcast((parse_qs(parts.query).get("url") or [""])[0].strip())
         if clean.startswith("/api/episodes/"):
             slug = clean.removeprefix("/api/episodes/")
-            source = (SAMPLES_DIR / slug).resolve()
-            if not slug or source.parent != SAMPLES_DIR.resolve() or source.name != slug:
-                return self._send_json(404, {"error": "Unknown episode"})
             try:
-                if NATIVE_ID.fullmatch(slug):
-                    return self._send_json(200, native_episode(source))
-                return self._send_json(200, episode_data(source))
+                source, data = saved_episode(slug)
             except (OSError, KeyError, TypeError, ValueError):
                 return self._send_json(404, {"error": "No saved transcript for this episode"})
+            path = source / "player-edits.json"
+            if path.is_file() and not path.is_symlink():
+                try:
+                    edits = json.loads(path.read_text())
+                    if not valid_edits(edits, data):
+                        raise ValueError()
+                    data["edits"] = edits
+                except (OSError, ValueError, RecursionError):
+                    data.setdefault("warnings", []).append("Could not load edits. Showing the original episode.")
+            return self._send_json(200, data)
         if clean == "/api/samples":
             samples = []
             if SAMPLES_DIR.is_dir():
