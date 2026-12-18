@@ -298,6 +298,8 @@ async function runWebLLM(mlcModel, userPrompt, alternatives, speakerIds, chapter
         const adResult = await verifyAdWindows(adPrompts, generateAd, msg => self.postMessage(msg), checks?.cache);
 
         return {
+            adSlowdown: checks?.maxSlowdown ?? 0,
+            adsDeferred: checks?.yieldToSpeech ?? false,
             earlyAdMs: checks?.earlyAdMs ?? 0,
             earlyAdAttempts: checks?.earlyAdAttempts ?? 0,
             ...speakerResult,
@@ -496,7 +498,7 @@ self.onmessage = async (ev) => {
         if (data.final) {
             earlyAds?.finish();
             finishInputs(data.final);
-        } else if (data.earlyAds) earlyAds.update(data.earlyAds);
+        } else if ("earlyAds" in data) earlyAds.update(data.earlyAds, data.chunkAt);
         else finishChapters(data.chapterPrompts);
     };
     try {

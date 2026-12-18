@@ -80,19 +80,28 @@ test("the partial scan excludes open turns and requires two minutes of trailing 
     assert.notDeepEqual(scanner.final(turns).prompts, [first]);
 });
 
+function speechClock(early) {
+    let at = 0;
+    return (...durations) => {
+        for (const ms of durations) early.update(null, at += ms);
+    };
+}
+
 test("only successful exact matches survive, including non-ads and mapped offsets", async () => {
     const early = createEarlyAdChecks();
     const calls = [];
-    const ready = Promise.withResolvers();
+    const tick = speechClock(early);
     const work = early.run(async prompt => {
         calls.push(prompt);
         if (prompt === "first") return none;
         if (prompt === "second") return { verdict: "external_ad", ads: [ad(1, 3, "A")] };
         throw new Error("bad reply");
-    }, ({msg}) => { if (msg.includes("deferred")) ready.resolve(); });
-    early.update([...windows]);
-    await ready.promise;
-    early.finish();
+    }, ({msg}) => {
+        if (msg.includes("deferred")) early.finish();
+        else if (msg.includes("complete")) queueMicrotask(() => tick(100, 100));
+    });
+    early.update([...windows], 0);
+    tick(100, 100, 100, 100, 100);
     const {cache, earlyAdAttempts} = await work;
     assert.equal(earlyAdAttempts, 3);
     const final = [...windows, {...windows[1], prompt: "changed"}, {...windows[1], startId: 30, endId: 39}];
@@ -107,12 +116,64 @@ test("new snapshots supersede the queue and final input stops it after the in-fl
     const early = createEarlyAdChecks();
     const calls = [];
     early.update([...windows]);
-    const result = await early.run(async prompt => {
+    const tick = speechClock(early);
+    const work = early.run(async prompt => {
         calls.push(prompt);
         if (prompt === "first") early.update([windows[0], windows[2], windows[1]]);
         else early.finish();
         return none;
     }, () => {});
+    tick(0, 100, 100, 100, 100, 100);
+    await new Promise(resolve => setImmediate(resolve));
+    tick(200, 200);
+    const result = await work;
+    assert.equal(result.maxSlowdown, 2);
     assert.deepEqual(calls, ["first", "last"]);
     assert.equal(result.cache.size, 2);
+});
+
+test("five clean chunks gate a probe and slow speech stops the queue without losing the result", async () => {
+    const early = createEarlyAdChecks();
+    const tick = speechClock(early), calls = [];
+    const response = Promise.withResolvers();
+    early.update(windows);
+    tick(0, 10, 10, 10, 10, 10); // Worker is still naming speakers.
+    const work = early.run(prompt => {
+        calls.push(prompt);
+        return response.promise;
+    }, () => {});
+    tick(1000, 100, 100, 900, 100);
+    await Promise.resolve();
+    assert.deepEqual(calls, []);
+    tick(100);
+    await Promise.resolve();
+    assert.deepEqual(calls, ["first"]);
+    tick(300, 150);
+    early.update(windows);
+    response.resolve(none);
+    const result = await work;
+    assert.equal(result.maxSlowdown, 2.25);
+    assert.equal(result.yieldToSpeech, true);
+    assert.equal(result.earlyAdAttempts, 1);
+    const final = await verifyAdWindows(windows, async prompt => {
+        calls.push(prompt);
+        return none;
+    }, () => {}, result.cache);
+    assert.equal(final.reusedAdWindows, 1);
+    assert.deepEqual(calls, ["first", "second", "last"]);
+});
+
+test("final input or the audio cutoff can close the queue during calibration", async () => {
+    for (const cutoff of [false, true]) {
+        const early = createEarlyAdChecks();
+        const work = early.run(() => assert.fail("unexpected check"), () => {});
+        early.update(windows, 0);
+        if (cutoff) {
+            early.update([]);
+            speechClock(early)(100, 100, 100, 100, 100);
+            await Promise.resolve();
+        }
+        early.finish();
+        assert.equal((await work).earlyAdAttempts, 0);
+    }
 });

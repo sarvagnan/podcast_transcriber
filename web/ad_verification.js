@@ -93,9 +93,35 @@ function windowKey({ startId, endId, prompt }) {
 export function createEarlyAdChecks() {
     const cache = new Map(), attempted = new Set();
     let pending = [], finished = false, wake;
+    // Measure the cadence of completed speech chunks in the page's clock.
+    // Ignore chunks during load/naming and keep competing work out of the median.
+    const baseline = [];
+    let phase = "loading", lastAt, sampling = null, yieldToSpeech = false;
+    let maxSlowdown = 0;
+
     return {
-        update(windows) {
-            pending = windows.slice();
+        update(windows, chunkAt) {
+            if (finished || yieldToSpeech) return;
+            if (windows) pending = windows.slice();
+            if (phase === "loading" || !Number.isFinite(chunkAt)) return;
+            const elapsed = chunkAt - lastAt;
+            lastAt = chunkAt;
+            if (!(elapsed > 0)) return;
+            if (sampling) {
+                sampling.push(elapsed);
+                if (sampling.length < 2) return;
+                const median = [...baseline].sort((a, b) => a - b)[2];
+                const ratio = (sampling[0] + sampling[1]) / (2 * median);
+                maxSlowdown = Math.max(maxSlowdown, ratio);
+                sampling = null;
+                if (ratio > 2) yieldToSpeech = true;
+            } else if (phase === "idle") {
+                baseline.push(elapsed);
+                if (baseline.length > 5) baseline.shift();
+            }
+            // Even when the model finishes quickly, wait for both observations
+            // and a speech boundary before releasing the next request.
+            if (phase === "cooling") phase = "idle";
             wake?.();
         },
         finish() {
@@ -104,8 +130,10 @@ export function createEarlyAdChecks() {
         },
         async run(generate, report) {
             let earlyAdMs = 0;
-            while (!finished) {
-                const win = pending.shift();
+            phase = "idle";
+            report({ type: "log", msg: "Measuring speech speed before early ad checks." });
+            while (!finished && !yieldToSpeech) {
+                const win = phase === "idle" && baseline.length === 5 && pending.shift();
                 if (!win) {
                     await new Promise(resolve => { wake = resolve; });
                     wake = null;
@@ -114,6 +142,8 @@ export function createEarlyAdChecks() {
                 const key = windowKey(win);
                 if (attempted.has(key)) continue;
                 attempted.add(key);
+                phase = "checking";
+                sampling = [];
                 const start = performance.now();
                 try {
                     const parsed = await generate(win.prompt, formats[0]);
@@ -124,8 +154,12 @@ export function createEarlyAdChecks() {
                     report({ type: "log", msg: "Early ad check deferred until the transcript is complete." });
                 }
                 earlyAdMs += performance.now() - start;
+                phase = "cooling";
             }
-            return { cache, earlyAdMs, earlyAdAttempts: attempted.size };
+            if (yieldToSpeech) {
+                report({ type: "log", msg: "Early ad checks paused to prioritize transcription." });
+            }
+            return { cache, earlyAdMs, earlyAdAttempts: attempted.size, maxSlowdown, yieldToSpeech };
         },
     };
 }

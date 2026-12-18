@@ -60,31 +60,46 @@ const { chromium } = require(process.env.PW || "playwright");
                 ["compact call"] : ["compact call", "compact call"];
             assert.deepEqual(result, {calls, early: scenario === "stable", published: [scenario === "new voice" ? 2 : 1]}, scenario);
         }
-        for (const scenario of ["stable", "changed", "recovery", "ads only"]) {
+        for (const scenario of ["stable", "changed", "recovery", "ads only", "slow speech"]) {
             const result = await page.evaluate(async scenario => {
                 const { runLlmTasksInBrowser } = await import("./speaker_id.js");
                 const turns = [{ start: 0, end: 2, speaker: 0, text: "large" }];
                 const win = { prompt: "excerpt", startId: 0, endId: 2 };
                 const final = Promise.withResolvers(), calls = [];
+                const slow = scenario === "slow speech";
+                const windows = slow ? [win, {...win, prompt: "another excerpt"}] : [win];
+                let sendChunk;
                 const output = await runLlmTasksInBrowser({
                     turns, context: {}, finalInputs: final.promise, signal: AbortSignal.timeout(5000),
                     doSpeakerId: scenario !== "ads only",
-                    onAdQueue: send => send([win]),
+                    onAdQueue(send) { send(windows); sendChunk = send; },
                     onLog(msg) {
                         if (msg.endsWith(" call")) calls.push(msg);
-                        if (msg.startsWith("Early ad check complete")) {
-                            final.resolve({ turns, recovery: scenario === "recovery",
-                                adPrompts: [scenario === "changed" ? {...win, prompt: "revised"} : win] });
+                        if (msg.startsWith("Measuring speech speed")) {
+                            for (let i = 0; i <= 5; i++) sendChunk(null, i * 100);
                         }
+                        if (msg.startsWith("Early ad check complete")) {
+                            if (slow) {
+                                sendChunk(null, 700);
+                                sendChunk(windows, 950);
+                            } else {
+                                final.resolve({ turns, recovery: scenario === "recovery",
+                                    adPrompts: scenario === "changed" ? [{...win, prompt: "revised"}] : windows });
+                            }
+                        }
+                        if (msg.startsWith("Early ad checks paused")) final.resolve({turns, adPrompts: windows});
                     },
                 });
-                return { calls, reused: output.reusedAdWindows, attempts: output.earlyAdAttempts };
+                return { calls, reused: output.reusedAdWindows, attempts: output.earlyAdAttempts,
+                    deferred: output.adsDeferred, slowdown: output.adSlowdown };
             }, scenario);
             const calls = scenario === "ads only" ? ["ad call"] : ["compact call", "ad call"];
             if (scenario === "recovery") calls.push("compact call");
-            const reuse = scenario === "stable" || scenario === "ads only";
-            if (!reuse) calls.push("ad call");
-            assert.deepEqual(result, {calls, reused: Number(reuse), attempts: 1}, scenario);
+            const deferred = scenario === "slow speech";
+            const reuse = scenario === "stable" || scenario === "ads only" || deferred;
+            if (!reuse || deferred) calls.push("ad call");
+            assert.deepEqual(result, {calls, reused: Number(reuse), attempts: 1,
+                deferred, slowdown: deferred ? 2.25 : 0}, scenario);
         }
         console.log("WebLLM prompt selection, speaker and ad reuse and invalidation passed.");
     } finally {

@@ -86,8 +86,8 @@ export function runLlmTasksInBrowser({
         };
         const checkAdsEarly = !!(onAdQueue && finalInputs && modelId.startsWith("webllm:"));
         worker.postMessage({ ...initial, adPrompts, modelId, dtype, early: !!finalInputs, checkAdsEarly });
-        if (checkAdsEarly) onAdQueue(earlyAds => {
-            if (!closed) worker.postMessage({ earlyAds });
+        if (checkAdsEarly) onAdQueue((earlyAds, chunkAt) => {
+            if (!closed) worker.postMessage({ earlyAds, chunkAt });
         });
         if (finalInputs) {
             finalInputs.then(final => {

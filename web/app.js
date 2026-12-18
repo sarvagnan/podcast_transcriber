@@ -740,6 +740,7 @@ async function runPipeline(cover = "", id = null) {
         let separated, stalled = false;
         let queueAds, nextAdScan = 0;
         function onPartial(segments, seconds) {
+            const chunkAt = performance.now();
             const canName = wantSpeakerId && !naming && webLLM;
             const remaining = dec.duration - seconds;
             if (queueAds && seconds > adCutoff) {
@@ -747,6 +748,8 @@ async function runPipeline(cover = "", id = null) {
                 queueAds = null;
             }
             const scanAds = adScanner && webLLM && seconds <= adCutoff && seconds >= nextAdScan;
+            // Timing updates continue between scans, including with published chapters.
+            if (!scanAds) queueAds?.(null, chunkAt);
             if (stalled || !separated || dec.duration < 900 || seconds < 480 || seconds >= dec.duration ||
                 (!embeddings && remaining < 90) || !(wantChapters || canName || scanAds)) return;
             try {
@@ -778,7 +781,7 @@ async function runPipeline(cover = "", id = null) {
                     });
                     naming = { result, final, chapters };
                 }
-                if (windows) queueAds?.(windows);
+                if (windows) queueAds?.(windows, chunkAt);
             } catch (error) {
                 log("Waiting for the complete transcript. " + error.message);
             }
@@ -944,6 +947,8 @@ async function runPipeline(cover = "", id = null) {
                     failedCandidates: failed,
                     count: state.ads.length,
                     adSeconds: Math.round(adSec * 10) / 10,
+                    maxSpeechSlowdown: llmRes.adSlowdown || 0,
+                    deferredForSpeech: !!llmRes.adsDeferred,
                     earlyAttempts: llmRes.earlyAdAttempts || 0,
                     earlyMs: Math.round(llmRes.earlyAdMs || 0),
                     reused: llmRes.reusedAdWindows || 0,
