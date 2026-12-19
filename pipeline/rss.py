@@ -104,6 +104,7 @@ def parse_rss_context(source: str, episode: str | None = None) -> dict:
         raise ValueError("Invalid RSS feed: missing <channel>")
 
     show = {
+        "language": (channel.findtext("language") or channel.get("{http://www.w3.org/XML/1998/namespace}lang") or "").strip(),
         "people": people(channel),
         "title": public_title(channel.findtext("title")),
         "author": (channel.findtext(f"{ITUNES_NS}author") or channel.findtext("author") or channel.findtext("managingEditor") or "").strip(),
@@ -121,6 +122,7 @@ def parse_rss_context(source: str, episode: str | None = None) -> dict:
         or ""
     )
     ep = {
+        "language": (item.findtext("language") or item.get("{http://www.w3.org/XML/1998/namespace}lang") or "").strip(),
         "people": people(item),
         "author": (item.findtext(f"{ITUNES_NS}author") or item.findtext("author") or "").strip(),
         "episode": (item.findtext(f"{ITUNES_NS}episode") or "").strip(),

@@ -48,6 +48,17 @@ TRANSCRIBE_BACKEND_CHOICES = TRANSCRIBE_BACKENDS + tuple(BACKEND_ALIASES.keys())
 COHERE_LANGUAGES = ("ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh")
 
 
+def speech_language(backend, language):
+    if not language:
+        return default_language(backend)
+    if not backend.startswith("cohere-"):
+        return language
+    code = str(language).strip().lower().replace("_", "-").split("-")[0]
+    if code not in ("auto", *COHERE_LANGUAGES):
+        raise SystemExit(f"Unsupported Cohere language {language!r}. Choose auto, a supported language or another backend.")
+    return code
+
+
 def add_language_argument(parser):
     parser.add_argument("--language", help="Speech language code (e.g. fr) or auto. Defaults to auto for Cohere, en otherwise.")
 
@@ -204,6 +215,25 @@ def run_cohere_metal(wav_in: str, duration: float, args) -> dict:
     }
 
 
+def _join_chunks(texts, language):
+    """Only the trimmed boundaries between independently decoded chunks need a separator."""
+    parts = []
+    for text in texts:
+        if not text:
+            continue
+        if parts:
+            continuous = language in ("zh", "ja")
+            if language is None:
+                # Mirror the processor's script choice for automatic language mode.
+                letters = [c for c in text if c.isalpha()]
+                continuous = sum("\u3040" <= c <= "\u30ff" or "\u3400" <= c <= "\u9fff" or
+                                 "\U00020000" <= c <= "\U0002fa1f" for c in letters) * 2 > len(letters)
+            if not continuous:
+                parts.append(" ")
+        parts.append(text)
+    return "".join(parts)
+
+
 def run_cohere_transformers(wav_in: str, duration: float, args) -> dict:
     import soundfile as sf
     import torch
@@ -257,7 +287,7 @@ def run_cohere_transformers(wav_in: str, duration: float, args) -> dict:
         "backend": "cohere-transformers",
         "audio_seconds": audio_s,
         "wall_seconds": round(elapsed, 2),
-        "text": " ".join(t for t in texts if t),
+        "text": _join_chunks(texts, language),
         "words": words,
     }
 
@@ -447,7 +477,7 @@ def main():
 
     backend = normalize_backend(args.backend)
     args.backend = backend
-    args.language = args.language or default_language(backend)
+    args.language = speech_language(backend, args.language)
     if args.batch_size is None:
         args.batch_size = 4 if backend == "cohere-metal" else 8
     if not args.model:

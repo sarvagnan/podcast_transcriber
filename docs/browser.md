@@ -6,9 +6,11 @@ Start the server with `python3 web/serve.py --port 8765` and open [the player](h
 
 Leave **Audio language** on **Detect automatically** for Cohere to identify speech during transcription. This applies to both uploads and RSS episodes, even when the feed declares a language. Choose a language before starting to use it for the whole recording. A manual choice can help when an intro or ad uses a different language from the show.
 
-Browser processing detects the language of each audio chunk and lists the languages in the transcription diagnostics. Native Cohere selects the language internally and saves the requested setting. Neither mode needs a separate detector. Cohere can misidentify speech outside the 14 languages in the menu. The language setting applies to transcription only.
+Browser processing detects the language of each audio chunk and lists the languages in the transcription diagnostics. Native Cohere selects the language internally and saves the requested setting. Neither mode needs a separate detector. Cohere can misidentify speech outside the 14 languages in the menu. Feed language tags such as `fr-CA` appear as a suggestion. Choose **Use French** to lock the language or leave detection on for mixed or mislabeled feeds. Missing or unclear tags leave the current choice alone. When the browser reports a mismatch or uncertain language, listen to a passage before accepting the transcript. For unsupported speech, use a compatible local model such as Whisper in native mode.
 
-Paste a feed URL or type it and press **Load feed**. Search by title or episode number. Selecting **Transcribe** downloads that episode and starts processing. **Play** opens an existing recording and transcript. A feed can list episodes without playable audio.
+The language setting applies to transcription. Generated titles request the language of the excerpt. Published titles are preserved. Speaker naming and ad checks use language-dependent cues, so review their results, especially for mixed-language recordings. See the [language evaluation](development.md#language-detection).
+
+Use **Search** to find a show on Apple Podcasts. Check the two-letter store country and compare the publisher and episode count for similar names. Select a result to see its feed artwork and episodes. Search sends your terms and country through the server to Apple. For private or unlisted podcasts and when search is unavailable, paste the feed URL and press **Load feed**. Search by title or episode number. Selecting **Transcribe** downloads that episode and starts processing. **Play** opens an existing recording and transcript. A feed can list episodes without playable audio.
 
 For a file on disk, expand **Use an audio file**. Optionally add a feed XML file under **Show notes from an RSS file** and enter an episode number or part of the title. Without a selector the first item supplies the notes. Choose **Open player & transcribe**.
 
@@ -39,7 +41,11 @@ In browser mode, words appear as speech recognition progresses. In either mode, 
 
 The time estimate covers speech recognition. Speaker separation runs alongside it and can finish later. Speaker names appear as soon as the player checks them against the complete transcript and feed credits. On longer episodes the default model can check potential ads while speech recognition is still running. You can keep listening and searching while the model finishes chapter titles and any remaining checks. Wait for those stages to finish before exporting the complete results.
 
-Choose **Open episode** to return to the start screen, then expand **Processing details and exports**. Download the transcript as Markdown, chapters as Podcasting 2.0 JSON and any ad results as JSON. Use **Back to player** to resume.
+Choose **Export** next to **Edit episode** after processing. Save or cancel an open draft first. Downloads use the current saved version, including restored originals, without rerunning transcription.
+
+- **Markdown** includes full speaker names, timestamps and chapters. **SRT** uses visible speaker labels. **WebVTT** uses voice tags for caption players.
+- **Podcast JSON** follows [Podcasting 2.0 JSON Chapters](https://podcasting2.org/docs/podcast-namespace/examples/chapters/jsonChapters) with fractional seconds and extra ad information. **Timestamp list** gives one chapter per line with ad markers. Separate ad JSON is still under **Open episode** → **Processing details and exports**.
+- **MP3 with chapters** writes a copy with [ID3 chapter frames](https://id3.org/id3v2-chapters-1.0). It preserves the MP3 audio without re-encoding. For an uncompressed ID3v2.2 tag, the exported copy uses ID3v2.3 and keeps standard metadata and cover art. Unrecognized frames are stored as private data. Compressed ID3v2.2 tags are unsupported. Browser uploads in other formats can use the standalone files. Native processing makes an MP3 for playback even when the source uses another format.
 
 ## Edit an episode
 

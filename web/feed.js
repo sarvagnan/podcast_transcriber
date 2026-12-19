@@ -1,3 +1,4 @@
+import { languageCode, showHint } from "./language.js";
 import { episodeId } from "./library.js";
 import { parsePodcastFeed } from "./rss.js";
 
@@ -111,7 +112,10 @@ export function setupFeed({ setBusy, transcribe, recent, play }) {
                 <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
                   <path d="M3 10v4m4-8v12m5-16v20m5-15v10m4-7v4"/></svg></span>`;
             row.querySelector("b").textContent = ep.title;
-            row.querySelector("small").textContent = [dateLabel(ep.pub_date), duration(ep.duration)].filter(Boolean).join(" · ");
+            const code = languageCode(ep.language);
+            const language = code && code !== languageCode(feed.show.language)
+                ? new Intl.DisplayNames(["en"], {type:"language"}).of(code) : null;
+            row.querySelector("small").textContent = [dateLabel(ep.pub_date), duration(ep.duration), language].filter(Boolean).join(" · ");
             row.disabled = true;
             ep.key ??= episodeId(feed.url, ep).catch(() => null);
             Promise.all([recent.ready, ep.key]).then(([, id]) => {
@@ -151,6 +155,7 @@ export function setupFeed({ setBusy, transcribe, recent, play }) {
             return;
         }
         results.hidden = true;
+        showHint(null);
         status("Loading episodes…");
         setBusy(true);
         try {
@@ -162,6 +167,7 @@ export function setupFeed({ setBusy, transcribe, recent, play }) {
             });
             feed = parsePodcastFeed(xml, base ? decodeURIComponent(base) : url.href);
             feed.url = url.href;
+            showHint(feed);
             if (!feed.episodes.some(ep => ep.audio)) throw new Error("This feed has no episodes with downloadable audio.");
             const art = $("feed-art");
             art.hidden = !feed.art;
@@ -181,8 +187,56 @@ export function setupFeed({ setBusy, transcribe, recent, play }) {
         }
     }
 
+    const shows = $("show-results"), term = $("show-search"), country = $("country");
+    const region = new Intl.Locale(navigator.language).region;
+    if (/^[A-Z]{2}$/.test(region)) country.value = region;
+    $("directory").onsubmit = async event => {
+        event.preventDefault();
+        const query = term.value.trim();
+        if (/^https?:\/\//i.test(query)) {
+            input.value = query;
+            shows.replaceChildren();
+            return loadFeed();
+        }
+        if (query.length < 2) return;
+        shows.textContent = "Searching…";
+        results.hidden = true;
+        status("");
+        setBusy(true);
+        try {
+            const response = await fetch(new URL("./api/directory",import.meta.url), {
+                method:"POST", headers:{"Content-Type":"application/json"}, credentials:"omit",
+                body:JSON.stringify({term:query,country:country.value.toLowerCase()}), signal:AbortSignal.timeout(30000),
+            });
+            const payload = await response.json();
+            if (!response.ok) throw new Error(payload.error);
+            shows.replaceChildren();
+            const seen = new Set();
+            for (const show of payload.results) {
+                if (!/^https:\/\//i.test(show.feedUrl) || seen.has(show.feedUrl)) continue;
+                seen.add(show.feedUrl);
+                const choice = document.createElement("button");
+                choice.type = "button";
+                choice.innerHTML = "<b></b><small></small>";
+                choice.firstChild.textContent = show.collectionName || show.trackName;
+                choice.lastChild.textContent = [show.artistName,show.trackCount && show.trackCount + " episodes"].filter(Boolean).join(" · ");
+                choice.onclick = () => {
+                    input.value = show.feedUrl;
+                    term.value = choice.firstChild.textContent;
+                    shows.replaceChildren();
+                    loadFeed();
+                };
+                shows.append(choice);
+            }
+            if (!shows.childElementCount) shows.textContent = "No public feeds found. Try another country or paste an RSS link.";
+        } catch (err) {
+            shows.textContent = err.message + " Try a direct RSS feed.";
+        } finally { setBusy(false); }
+    };
+    term.oninput = country.oninput = () => shows.replaceChildren();
     $("feed-form").onsubmit = e => { e.preventDefault(); loadFeed(); };
     input.oninput = e => {
+        shows.replaceChildren();
         results.hidden = true;
         status("");
         if (e.inputType === "insertFromPaste") loadFeed();

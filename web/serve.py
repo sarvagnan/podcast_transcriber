@@ -5,7 +5,9 @@ Serves:
   /models/cohere-nano/    -> local HF cache of rjwittams/cohere-transcribe-2-nano-onnx-q4
   /models/nemotron-diar/  -> local HF cache of NealCaren/Nemotron-3-Diarization-ONNX
   /samples/               -> runs/podcasts/
-  /api/native             -> local job status and submission (with --native)
+  /api/native             -> player job controls (with --native)
+  /api/v1/jobs            -> local client submission and status (with --native)
+  /api/directory          -> public podcast title search
 
 Sets COOP/COEP headers (credentialless) so SharedArrayBuffer + multithreaded WASM work
 alongside Hugging Face model downloads.
@@ -296,10 +298,11 @@ class Handler(SimpleHTTPRequestHandler):
                 self._send_json(502, {"error": "Could not fetch the podcast. Check the link and try again."})
 
     def _native_post(self, path, jobs):
-        if (self.headers.get("Origin") != "http://" + self.headers["Host"]
-                or self.headers.get("Sec-Fetch-Site", "same-origin") != "same-origin"
-                or self.headers.get_content_type() != "application/octet-stream"):
-            return self._send_json(403, {"error": "Start native processing from the local player."})
+        client = path == "/api/v1/jobs" and "Origin" not in self.headers and "Sec-Fetch-Site" not in self.headers
+        same_origin = (self.headers.get("Origin") == "http://" + self.headers["Host"]
+                       and self.headers.get("Sec-Fetch-Site", "same-origin") == "same-origin")
+        if not (client or same_origin) or self.headers.get_content_type() != "application/octet-stream":
+            return self._send_json(403, {"error": "Use a local client and application/octet-stream."})
         if path == "/api/native/cancel":
             if not jobs.cancel(self.headers.get("X-Job-Id")):
                 return self._send_json(409, {"error": "This job is no longer running."})
@@ -346,14 +349,30 @@ class Handler(SimpleHTTPRequestHandler):
             return self._send_json(500, {"error": "Could not save edits."})
         self._send_json(200, {"saved": True})
 
+    def _directory(self, term, country):
+        if (not isinstance(term, str) or not 2 <= len(term.strip()) <= 120 or "://" in term
+                or not isinstance(country, str) or not re.fullmatch("[a-z]{2}", country)):
+            return self._send_json(400, {"error": "Enter a podcast name."})
+        query = urllib.parse.urlencode(dict(term=term.strip(), country=country, media="podcast", entity="podcast", limit=12))
+        try:
+            with _connect("https://itunes.apple.com/search?" + query) as response:
+                if response.status in (403, 429):
+                    return self._send_json(429, {"error": "Directory busy. Try again later or paste the RSS feed."})
+                if response.status != 200:
+                    raise ValueError()
+                result = json.loads(response.read(1024 * 1024))
+                self._send_json(200, {"results": result["results"]})
+        except (PodcastError, OSError, KeyError, TypeError, ValueError, http.client.HTTPException):
+            self._send_json(502, {"error": "Search unavailable. Paste the RSS feed instead."})
+
     def do_POST(self):
         path = urlsplit(self.path).path
         match = re.fullmatch(r"/api/episodes/([^/]+)/edits", path)
         if match:
             return self._save_edits(unquote(match[1]))
-        if path in ("/api/native", "/api/native/cancel") and getattr(self.server, "jobs", None):
+        if path in ("/api/native", "/api/native/cancel", "/api/v1/jobs") and getattr(self.server, "jobs", None):
             return self._native_post(path, self.server.jobs)
-        if path not in ("/api/rss", "/api/audio"):
+        if path not in ("/api/rss", "/api/audio", "/api/directory"):
             return self._send_json(404, {"error": "Unknown endpoint."})
         if self.headers.get_content_type() != "application/json" or self.headers.get("Sec-Fetch-Site") == "cross-site":
             return self._send_json(403, {"error": "Use the local podcast player."})
@@ -361,7 +380,10 @@ class Handler(SimpleHTTPRequestHandler):
             length = int(self.headers.get("Content-Length", 0))
             if not 0 < length <= 32768:
                 raise ValueError
-            url = json.loads(self.rfile.read(length))["url"]
+            payload = json.loads(self.rfile.read(length))
+            if path == "/api/directory":
+                return self._directory(payload["term"], payload["country"])
+            url = payload["url"]
             if not isinstance(url, str) or not url.strip():
                 raise ValueError
         except (ValueError, KeyError, TypeError):
@@ -371,6 +393,15 @@ class Handler(SimpleHTTPRequestHandler):
     def do_GET(self):
         parts = urlsplit(self.path)
         clean = unquote(parts.path)
+        match = re.fullmatch(r"/api/v1/jobs/(native-[0-9a-f]{32})", clean)
+        if match and getattr(self.server, "jobs", None):
+            job_id = match[1]
+            current = self.server.jobs.status()
+            if current and current["id"] == job_id:
+                return self._send_json(200, current)
+            if (SAMPLES_DIR / job_id / "episode_meta.json").is_file():
+                return self._send_json(200, {"id": job_id, "state": "complete", "stage": "complete"})
+            return self._send_json(404, {"error": "Unknown job or expired failure status."})
         if clean == "/api/native":
             jobs = getattr(self.server, "jobs", None)
             return self._send_json(200, {"enabled": bool(jobs), "job": jobs.status() if jobs else None,

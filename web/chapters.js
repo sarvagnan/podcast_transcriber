@@ -1,6 +1,7 @@
 // Client-side Adaptive-Lambda BGE-small Penalized DP Chapterization.
 // Mirrors pipeline/chapterize.py's adaptive_dp_segment() in pure JS + Float32Array.
 
+import { wordsText } from "./transcript.js";
 import { fmtTime } from "./rss.js";
 
 // Match a list of topics, not time references scattered through a paragraph.
@@ -35,7 +36,7 @@ export function chaptersFromNotes(notes, duration = Infinity) {
 function splitSentences(text) {
     return (text || "")
         .trim()
-        .split(/(?<=[.!?])\s+(?=[A-Z0-9"'“‘(\[])/)
+        .split(/(?<=[。！？؟])\s*|(?<=[.!?])\s+(?=[A-Z0-9"'“‘(\[])/)
         .map((s) => s.trim())
         .filter(Boolean);
 }
@@ -51,9 +52,9 @@ export function buildBeats(turns, speakerMap = null, targetWords = 45) {
         const text = (turn.text || "").trim();
         if (!text) continue;
         const dur = Number(turn.end) - Number(turn.start);
-        const words = text.split(/\s+/);
+        const count = turn.words?.length || text.split(/\s+/).length;
 
-        if (dur <= 25.0 && words.length <= targetWords + 15) {
+        if (dur <= 25.0 && count <= targetWords + 15) {
             beats.push({
                 id: beats.length,
                 turn: tidx,
@@ -78,53 +79,40 @@ export function buildBeats(turns, speakerMap = null, targetWords = 45) {
             continue;
         }
 
-        // Seek to the actual first word, even after a long pause or a change in speaking rate.
-        // Retain proportional timing for external transcripts with no aligned words.
-        const aligned = turn.words?.length === words.length &&
-            turn.words.every((w, i) => w.text === words[i] && Number.isFinite(w.start));
-        const totalChars = Math.max(1, sentences.reduce((acc, s) => acc + s.length, 0));
-        let charPos = 0, wordPos = 0;
-        const sentStarts = sentences.map((s) => {
-            const st = aligned ? turn.words[wordPos].start : Number(turn.start) + dur * (charPos / totalChars);
-            wordPos += s.split(/\s+/).length;
-            charPos += s.length;
-            return st;
+        // Locate sentences in the source string. A sentence can contain many
+        // timestamped tokens even when it has no spaces at all.
+        const words = turn.words || [];
+        const aligned = words.length && words.every(w => Number.isFinite(w.start)) && wordsText(words) === text;
+        let cursor = 0, index = 0, end = 0;
+        const spans = sentences.map(sentence => {
+            const at = text.indexOf(sentence, cursor);
+            cursor = at + sentence.length;
+            if (!aligned) return { at, start: Number(turn.start) + dur * at / text.length };
+            while (end <= at && index < words.length) {
+                const w = words[index];
+                end += (index ? (w.before ?? " ").length : 0) + w.text.length;
+                index++;
+            }
+            return { at, start: words[index - 1].start, word: index - 1 };
         });
 
-        let bufSents = [];
-        let bufStart = sentStarts[0];
-        let bufWords = 0;
-
-        for (let si = 0; si < sentences.length; si++) {
-            const sent = sentences[si];
-            const sw = sent.split(/\s+/).length;
-            if (bufSents.length && (bufWords + sw > targetWords || (sentStarts[si] - bufStart) >= 18.0)) {
+        let first = 0, size = 0;
+        for (let i = 0; i < spans.length; i++) {
+            const sw = aligned ? (spans[i + 1]?.word ?? words.length) - spans[i].word : sentences[i].split(/\s+/).length;
+            if (i > first && (size + sw > targetWords || spans[i].start - spans[first].start >= 18)) {
                 beats.push({
-                    id: beats.length,
-                    turn: tidx,
-                    speaker,
-                    start: bufStart,
-                    end: sentStarts[si],
-                    text: bufSents.join(" "),
+                    id: beats.length, turn: tidx, speaker, start: spans[first].start, end: spans[i].start,
+                    text: text.slice(spans[first].at, spans[i].at).trimEnd(),
                 });
-                bufSents = [sent];
-                bufStart = sentStarts[si];
-                bufWords = sw;
-            } else {
-                bufSents.push(sent);
-                bufWords += sw;
+                first = i;
+                size = 0;
             }
+            size += sw;
         }
-        if (bufSents.length) {
-            beats.push({
-                id: beats.length,
-                turn: tidx,
-                speaker,
-                start: bufStart,
-                end: Number(turn.end),
-                text: bufSents.join(" "),
-            });
-        }
+        beats.push({
+            id: beats.length, turn: tidx, speaker, start: spans[first].start, end: Number(turn.end),
+            text: text.slice(spans[first].at),
+        });
     }
     return beats;
 }

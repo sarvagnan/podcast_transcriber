@@ -47,7 +47,7 @@ from transcribe import (
     DEFAULT_MODELS as DEFAULT_TRANSCRIBE_MODELS,
     TRANSCRIBE_BACKEND_CHOICES,
     add_language_argument,
-    default_language,
+    speech_language,
     default_transcribe_backend,
     ensure_cohere_c_binary,
     normalize_backend as normalize_transcribe_backend,
@@ -670,8 +670,10 @@ def main() -> None:
         raise SystemExit("No stages selected.")
 
     tr_backend = normalize_transcribe_backend(args.transcribe_backend)
-    args.language = args.language or default_language(tr_backend)
+    args.language = speech_language(tr_backend, args.language)
     jobs = _load_jobs(args)
+    for job in jobs:
+        job.language = speech_language(tr_backend, job.language)
     tr_model = args.transcribe_model or DEFAULT_TRANSCRIBE_MODELS[tr_backend]
     batch_size = args.batch_size if args.batch_size is not None else (4 if tr_backend == "cohere-metal" else 8)
 

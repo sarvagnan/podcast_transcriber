@@ -1,6 +1,8 @@
 // Pure-JS port of pipeline/combine.py: align ASR words to Nemotron-3 10 ms frame probabilities
 // and smooth stray 1–2 word speaker flickers inside sentences.
 
+import { wordsText } from "./transcript.js";
+
 const NUM_SPEAKERS = 8;
 const FRAME_SEC = 0.01;
 const MAX_GAP = 2;
@@ -72,7 +74,7 @@ function assignWordSpeaker(word, probs, numFrames, minProb = 0.3) {
 
 function endsSentence(text) {
     const t = text.replace(/["'”’)\]]+$/, "");
-    return /[.!?]$/.test(t);
+    return /[.!?。！？؟]$/.test(t);
 }
 
 export function combineTranscript(words, diarResult, { minProb = 0.3, maxFlipRun = 2 } = {}) {
@@ -149,7 +151,7 @@ export function combineTranscript(words, diarResult, { minProb = 0.3, maxFlipRun
         }
     }
     for (const t of turns) {
-        t.text = t.words.map((w) => w.text).join(" ");
+        t.text = wordsText(t.words);
     }
 
     return { turns, wordCount: assigned.length, lowConfCount, smoothed };

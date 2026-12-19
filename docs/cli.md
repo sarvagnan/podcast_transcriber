@@ -71,7 +71,7 @@ uv run python pipeline/run.py episode.mp3 --rss feed.xml \
 
 Run `uv run python pipeline/run.py --list-models` to see speech presets and text providers. The batch runner accepts the same flag. Choose the transcription backend and model separately from the language models. The optional Parakeet and Moondream backends need extra packages.
 
-Cohere 2B and Nano detect the spoken language by default on Metal and Transformers. The single-episode, batch and standalone transcription commands accept `--language auto` or a fixed code such as `--language es`. A batch manifest’s `language` field overrides the command-line setting for that episode. Use `--force` or a fresh output directory to transcribe again with a different setting. Other backends retain their existing defaults.
+Cohere 2B and Nano detect the spoken language by default on Metal and Transformers. The single-episode, batch and standalone transcription commands accept `--language auto` or a fixed code such as `--language es`. Cohere CLI commands normalize regional tags such as `pt-BR` to `pt` and reject unsupported overrides. Feed metadata is advisory. If language detection seems uncertain, listen to a sample and supply an explicit code. A batch manifest’s `language` field overrides the command-line setting for that episode. Use `--force` or a fresh output directory to transcribe again with a different setting. Other backends retain their existing defaults.
 
 Cohere supports Arabic (`ar`), Chinese (`zh`), Dutch (`nl`), English (`en`), French (`fr`), German (`de`), Greek (`el`), Italian (`it`), Japanese (`ja`), Korean (`ko`), Polish (`pl`), Portuguese (`pt`), Spanish (`es`) and Vietnamese (`vi`). For other languages, choose a speech model that supports the recording.
 

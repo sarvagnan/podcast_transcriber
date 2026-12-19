@@ -87,6 +87,7 @@ export function parsePodcastFeed(xmlString, base = "") {
     const channel = doc.querySelector("channel");
     if (!channel) throw new Error("This link isn’t a podcast RSS feed. Check the feed address.");
     const show = {
+        language: firstText(channel, "language") || channel.getAttribute("xml:lang") || "",
         title: publicTitle(firstText(channel, "title")) || "Untitled podcast",
         people: people(channel),
         author: firstText(channel, "itunes:author", "author", "managingEditor"),
@@ -97,6 +98,7 @@ export function parsePodcastFeed(xmlString, base = "") {
     if (!items.length) throw new Error("This feed has no episodes.");
     const episodes = items.map(item => {
         const episode = {
+            language: firstText(item, "language") || item.getAttribute("xml:lang") || "",
             episode: firstText(item, "itunes:episode"),
             title: firstText(item, "title") || "Untitled episode",
             pub_date: firstText(item, "pubDate"),

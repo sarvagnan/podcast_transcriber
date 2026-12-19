@@ -57,7 +57,8 @@ def player_models(options):
         raise ValueError("Select a supported speech model and speaker backend.")
     backend = SPEECH[speech][1]
     language = options.get("language", default_language(backend))
-    if "language" in options and (backend != COHERE or language not in ("auto", *COHERE_LANGUAGES)):
+    if "language" in options and not (backend == "whisper" and language == "auto") and (
+            backend != COHERE or language not in ("auto", *COHERE_LANGUAGES)):
         raise ValueError("Choose automatic detection or a supported Cohere language.")
     result = dict(speech=speech, language=language, precision=precision, diarization=diarization)
     external = speech == "deepgram"

@@ -13,6 +13,7 @@ import threading
 import unittest
 from unittest.mock import patch
 
+from pipeline.client import transcribe as submit_recording
 from pipeline.native_jobs import Job, NativeJobs, NativeError
 from web import serve
 
@@ -56,6 +57,35 @@ class NativePlayer(unittest.TestCase):
         self.assertEqual(self.call("POST", body=self.meta + b"x", Origin="http://example.org")[0], 403)
         self.assertEqual(self.call("POST", body=self.meta + b"x", **{"Sec-Fetch-Site": "cross-site"})[0], 403)
         self.assertIsNone(self.jobs.status())
+
+    def test_client_api_rejects_wrong_origin_and_invalid_jobs(self):
+        self.assertEqual(self.call("POST", "/api/v1/jobs", self.meta + b"x", Origin="https://example.org")[0], 403)
+        self.assertEqual(self.call("POST", "/api/v1/jobs", self.meta)[0], 400)
+        self.assertEqual(self.call(path="/api/v1/jobs/native-" + "a"*32)[0], 404)
+        self.assertIsNone(self.jobs.status())
+
+    def test_client_status_survives_restart_for_completed_jobs(self):
+        slug = "native-" + "a"*32
+        self.library.mkdir(exist_ok=True)
+        (self.library / slug).mkdir()
+        (self.library / slug / "episode_meta.json").write_text("{}")
+        code, job = self.call(path="/api/v1/jobs/" + slug)
+        self.assertEqual((code, job["id"], job["state"]), (200, slug, "complete"))
+
+    def test_local_directory_is_fixed_and_validates_queries(self):
+        def lookup(term):
+            return self.call("POST", "/api/directory", json.dumps(dict(term=term, country="es")),
+                             **{"Content-Type": "application/json"})
+        with patch.object(serve, "_connect") as connect:
+            self.assertEqual(lookup("https://example.org/private")[0], 400)
+            connect.assert_not_called()
+            response = connect.return_value.__enter__.return_value
+            response.status = 429
+            self.assertEqual(lookup("News")[0], 429)
+            response.status = 200
+            response.read.return_value = b'{"results":[{"collectionName":"Test"}]}'
+            self.assertEqual(lookup("Noticias")[1]["results"][0]["collectionName"], "Test")
+            self.assertTrue(connect.call_args.args[0].startswith("https://itunes.apple.com/search?"))
 
     def test_bounds_and_interrupted_upload(self):
         for body in (b"", self.meta, b"?" * (len(self.meta) + 1)):
@@ -197,7 +227,11 @@ class NativePlayer(unittest.TestCase):
     def test_optional_provider_failure_preserves_playable_result(self):
         self.check_result({"correct": {"adapter": "ollama", "model": "unavailable"}, "allowExternal": True})
 
-    def check_result(self, models):
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "requires ffmpeg")
+    def test_loopback_client_upload_and_result(self):
+        self.check_result({"speech":"nano"}, client=True)
+
+    def check_result(self, models, client=False):
         audio = subprocess.check_output(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
                                          "sine=frequency=440:duration=2", "-f", "mp3", "-"])
         original = Job.command
@@ -221,8 +255,17 @@ class NativePlayer(unittest.TestCase):
 
         meta = json.dumps({**json.loads(self.meta), "models": models}).encode()
         with patch.object(Job, "command", fixture):
-            code, result = self.call("POST", body=meta + audio, **{"X-Metadata-Bytes": str(len(meta))})
-            self.assertEqual(code, 202)
+            if client:
+                path = self.library.parent / "test.mp3"
+                path.write_bytes(audio)
+                episode = submit_recording(path, port=self.port, title="Un épisode", models=models)
+                self.assertEqual(episode["title"], "Un épisode")
+                self.assertEqual(episode["turns"][0]["text"], "Hello")
+                self.assertEqual(episode["chapters"][0]["startTime"], 0)
+                result = self.jobs.status()
+            else:
+                code, result = self.call("POST", body=meta + audio, **{"X-Metadata-Bytes": str(len(meta))})
+                self.assertEqual(code, 202)
             self.jobs.current.thread.join(10)
         self.assertEqual(self.jobs.status()["state"], "complete")
         self.assertEqual(commands[0][-2:], ["--stages", "transcribe,diarize,combine"])

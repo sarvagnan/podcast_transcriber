@@ -36,6 +36,7 @@ from pathlib import Path
 import numpy as np
 
 from adapters import ADAPTERS, run_agent
+from transcript_text import words_text
 
 
 # Common abbreviations that end with '.' without terminating a sentence.
@@ -60,6 +61,7 @@ _NON_SPONSOR_DOMAINS = {
 }
 
 _STRONG_AD_PATTERNS: list[tuple[str, re.Pattern[str], float]] = [
+    ("sponsor_offer", re.compile(r"patrocinad[oa] por|código de descuento|código promocional|sponsorisé par|sponsorisée par|code promo|gesponsert von|rabattcode|sponsorizzato da|codice sconto|gesponsord door|kod rabatowy|χορηγός της εκπομπής|برعاية|كود الخصم|本期由.{1,24}赞助|折扣码|この番組は.{1,24}の提供|割引コード|할인 코드|được tài trợ bởi", re.I), 2.4),
     ("brought_to_you", re.compile(r"\b(?:brought to you by|sponsored by|support for (?:the|this) show comes from|is a sponsor of|our sponsor(?:s)? (?:today|for this))\b", re.I), 2.2),
     ("thanks_sponsor", re.compile(r"\bthanks?(?: again| so much)? to .{1,60} for sponsoring\b", re.I), 2.5),
     ("promo_code", re.compile(r"\b(?:promo code|use code|discount code|offer code|redeem code|coupon code|enter code)\b", re.I), 2.4),
@@ -164,7 +166,7 @@ def _is_sentence_end(tok: str) -> bool:
     stripped = raw.rstrip("\"'”’)]")
     if not stripped:
         return False
-    if stripped[-1] in ("?", "!"):
+    if stripped[-1] in "?!。！？؟":
         return True
     if stripped[-1] != ".":
         return False
@@ -203,7 +205,7 @@ def segment_sentences(turns: list[dict], *, pause_split_s: float = 1.8, max_word
                             "speaker_name": spk_name,
                             "start": float(buf[0]["start"]),
                             "end": float(buf[-1]["end"]),
-                            "text": " ".join(str(x["text"]).strip() for x in buf),
+                            "text": words_text(buf),
                         })
                         buf = []
                 buf.append(w)
@@ -215,7 +217,7 @@ def segment_sentences(turns: list[dict], *, pause_split_s: float = 1.8, max_word
                         "speaker_name": spk_name,
                         "start": float(buf[0]["start"]),
                         "end": float(buf[-1]["end"]),
-                        "text": " ".join(str(x["text"]).strip() for x in buf),
+                        "text": words_text(buf),
                     })
                     buf = []
             if buf:
@@ -226,7 +228,7 @@ def segment_sentences(turns: list[dict], *, pause_split_s: float = 1.8, max_word
                     "speaker_name": spk_name,
                     "start": float(buf[0]["start"]),
                     "end": float(buf[-1]["end"]),
-                    "text": " ".join(str(x["text"]).strip() for x in buf),
+                    "text": words_text(buf),
                 })
         else:
             text = str(turn.get("text", "")).strip()

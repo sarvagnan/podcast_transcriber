@@ -1,3 +1,4 @@
+import { restoreText, wordsText } from "./transcript.js";
 import { tagTurnsAndChaptersWithAds } from "./ads.js";
 import { speakerLabel } from "./player.js";
 
@@ -10,41 +11,67 @@ export function chapterTime(value) {
 
 // Anchor unchanged words. Interpolate only the gaps between anchors. Bound the
 // alignment matrix for very long monologues, keeping their common ends intact.
-export function retime(turn, text) {
-    const old = turn.words, words = text.trim().split(/\s+/);
+function matchedIndices(old, words) {
     const result = new Array(words.length);
     let a = 0, b = old.length, end = words.length;
-    while (a < b && a < end && old[a].text === words[a]) {
-        result[a] = old[a];
+    while (a < b && a < end && old[a] === words[a]) {
+        result[a] = a;
         a++;
     }
-    while (b > a && end > a && old[b - 1].text === words[end - 1]) result[--end] = old[--b];
+    while (b > a && end > a && old[b - 1] === words[end - 1]) result[--end] = --b;
     if (b > a && end > a && (b - a) * (end - a) <= 1_000_000) {
         const width = end - a + 1, lengths = new Uint16Array((b - a + 1) * width);
         for (let i = a; i < b; i++) {
             for (let j = a; j < end; j++) {
                 const k = (i - a + 1) * width + j - a + 1;
-                lengths[k] = old[i].text === words[j] ? 1 + lengths[k - width - 1]
+                lengths[k] = old[i] === words[j] ? 1 + lengths[k - width - 1]
                     : Math.max(lengths[k - 1], lengths[k - width]);
             }
         }
         for (let i = b, j = end; i > a && j > a;) {
             const k = (i - a) * width + j - a;
-            if (old[i - 1].text === words[j - 1]) result[--j] = old[--i];
+            if (old[i - 1] === words[j - 1]) result[--j] = --i;
             else if (lengths[k - 1] > lengths[k - width]) j--;
             else i--;
         }
     }
+    return result;
+}
+
+// Map the original token boundaries through edits in a continuous run of
+// text. A whitespace split alone would turn a whole paragraph into one word.
+function editedTokens(old, text) {
+    if (!old.some(w => w.before === "")) return text.split(/\s+/);
+    const original = wordsText(old);
+    const positions = matchedIndices(text, original);
+    const tokens = [];
+    let cursor = 0, offset = 0;
+    for (const [i, word] of old.entries()) {
+        if (i) offset += (word.before ?? " ").length;
+        const start = positions[offset];
+        offset += word.text.length;
+        if (start == null || positions[offset - 1] !== start + word.text.length - 1 ||
+            !text.startsWith(word.text, start)) continue;
+        tokens.push(...(text.slice(cursor, start).match(/\S+/g) ?? []), word.text);
+        cursor = start + word.text.length;
+    }
+    return tokens.concat(text.slice(cursor).match(/\S+/g) ?? []);
+}
+
+export function retime(turn, text) {
+    const old = turn.words, words = editedTokens(old, text.trim());
+    const matches = matchedIndices(old.map(w => w.text), words);
+    const result = matches.map(i => old[i]);
     let source = 0;
     for (let i = 0; i < words.length;) {
         if (result[i]) {
-            source = old.indexOf(result[i], source) + 1;
+            source = matches[i] + 1;
             i++;
             continue;
         }
         let j = i + 1;
         while (j < words.length && !result[j]) j++;
-        const next = result[j] ? old.indexOf(result[j], source) : old.length;
+        const next = matches[j] ?? old.length;
         const replacing = next > source;
         const boundary = result[j]?.start ?? turn.end;
         const right = replacing ? Math.min(old[next - 1].end ?? boundary, boundary) : boundary;
@@ -57,7 +84,7 @@ export function retime(turn, text) {
         source = next;
         i = j;
     }
-    return result;
+    return restoreText(result, text.trim());
 }
 
 export function draftEpisode({ combined, speakerMap, chapters }) {

@@ -168,3 +168,21 @@ test("the mounted runtime serves precompressed WASM without re-encoding or maski
     assert.equal(missing.status, 404);
     assert.equal(missing.headers.get("Content-Encoding"), null);
 });
+
+test("directory proxy limits queries to Apple Podcasts and handles throttling", async t => {
+    const req = term => new Request(base+"/api/directory", {method:"POST",
+        headers:{Origin:origin,"Content-Type":"application/json"},body:JSON.stringify({term,country:"es"})});
+    let count=0;
+    upstream(t,async (url,opts)=>{
+        const u=new URL(url);
+        assert.equal(u.hostname,"itunes.apple.com");
+        assert.equal(u.searchParams.get("term"),"Hoy en EL PAÍS");
+        assert.equal(u.searchParams.get("country"),"es");
+        assert.equal(opts.headers.Cookie,undefined);
+        return count++ ? new Response("",{status:429}) : Response.json({results:[{collectionName:"Hoy",feedUrl:"https://example.org/feed"}]});
+    });
+    assert.equal((await worker.fetch(req("https://private.example/"),env)).status,400);
+    const result=await worker.fetch(req("Hoy en EL PAÍS"),env);
+    assert.equal((await result.json()).results[0].collectionName,"Hoy");
+    assert.equal((await worker.fetch(req("Hoy en EL PAÍS"),env)).status,429);
+});

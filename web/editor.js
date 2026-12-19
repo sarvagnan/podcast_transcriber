@@ -78,7 +78,7 @@ export function editEpisode(root, player, state, { base, history, storage, save,
             }
         };
         field.onblur = () => {
-            const text = field.value.trim().replace(/\s+/g, " ") || value;
+            const text = (field.tagName === "TEXTAREA" ? field.value.trim() : field.value.trim().replace(/\s+/g, " ")) || value;
             field.value = text;
             done();
             if (text !== value) {
@@ -116,12 +116,18 @@ export function editEpisode(root, player, state, { base, history, storage, save,
             // One long turn may span several player paragraphs. Keep the other
             // paragraphs intact and align the full turn against its original.
             const parts = [...reader.querySelectorAll(`article[data-turn="${index}"] p`)];
-            const full = parts.map(part => part === p ? text : part.textContent).join(" ");
+            const full = parts.map((part, i) => (i ? part.dataset.before ?? " " : "") +
+                (part === p ? text : part.textContent)).join("");
             change(d => { d.texts[index] = full; });
+            // An edit can cross a paragraph break inside an unspaced run.
+            if (parts.length > 1 && base.combined.turns[index].words.some(w => w.before === "")) {
+                preservePosition(renderTranscript);
+                return;
+            }
             const words = retime(base.combined.turns[index], full);
             let offset = 0;
             for (const part of parts) {
-                const length = (part === p ? text : part.textContent).split(/\s+/).length;
+                const length = parts.length === 1 ? words.length : (part === p ? text : part.textContent).split(/\s+/).length;
                 player.replacePassage(part, words.slice(offset, offset + length));
                 offset += length;
             }
@@ -254,6 +260,13 @@ export function editEpisode(root, player, state, { base, history, storage, save,
                 row.querySelector(".voice").after(element("small", "ad-label", "Ad"));
         }
     }
+    function renderTranscript() {
+        const updated = preview();
+        player.transcript(updated.combined.turns.map(t => ({
+            ...t, speaker_name: updated.speakerMap.get(t.speaker)?.name,
+        })));
+        prepareReader();
+    }
     function move(action) {
         document.activeElement.blur();
         const changes = log[action]();
@@ -265,11 +278,7 @@ export function editEpisode(root, player, state, { base, history, storage, save,
         preservePosition(() => {
             if (fields.has("chapter")) renderChapters();
             if (fields.has("text")) {
-                const updated = preview();
-                player.transcript(updated.combined.turns.map(t => ({
-                    ...t, speaker_name: updated.speakerMap.get(t.speaker)?.name,
-                })));
-                prepareReader();
+                renderTranscript();
             } else {
                 if (fields.has("name")) renderNames();
                 if (fields.has("chapter")) renderAdLabels();

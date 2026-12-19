@@ -52,3 +52,25 @@ For timing comparisons, `window.__podcastBench.stages.ads` records `earlyAttempt
 - Keep credentials in your environment. Avoid copying private feed URLs into commands, logs or issues.
 - Model weights, native builds, local environments and Wrangler state are ignored. Review `git status` and `git diff --cached --stat` before committing. Check [third-party notices](third-party.md) when updating vendored code.
 - The loopback server can read local episodes and cached models. Keep it bound to loopback. The Worker serves only the browser files and its own two endpoints.
+
+## Podcast directory
+
+The player uses the [Apple Search API](https://performance-partners.apple.com/search-api) for public podcast search. It has country-specific catalogs, needs no API key and returns publisher names and feed URLs. Apple documents an approximate limit of 20 calls per minute, subject to change. Search is explicit, with no request per keystroke. The interface credits Apple Podcasts and uses the publisher's RSS artwork after selection. It avoids reusing Apple's promotional artwork or previews.
+
+Both servers proxy `POST api/directory` to the fixed search endpoint, avoiding browser cross-origin restrictions. The Worker also applies its existing rate limiter. Results without HTTPS feeds and duplicate URLs are removed. Users can compare publishers and counts before selecting a show. Selection follows the same RSS, redirect and audio validations as a pasted feed. On empty results, try another storefront. On throttling, try later or paste the feed. Private links belong in the feed field.
+
+[Podcast Index](https://github.com/Podcastindex-org/docs-api) is an alternative open podcast catalog with feed addresses and search beyond a single storefront. Its [signed requests](https://github.com/Podcastindex-org/example-code) need a registered key and secret on each server. Keep the secret out of the browser. The [API terms](https://github.com/Podcastindex-org/legal/blob/main/TermsOfService.md) allow service-specific limits. Check the current quota and branding requirements before adding it, and credit the source. Apple avoids distributing credentials for local installs. Neither directory guarantees every show.
+
+In a live check, The Daily (US), Hoy en EL PAÍS (ES) and Accidental Tech Podcast (US) each resolved to an HTTPS feed. FFmpeg decoded the first second of one enclosure per feed through the local audio proxy. The integration test substitutes synthetic feeds so normal checks never depend on this catalog.
+
+## Language detection
+
+The browser and native pipelines leave Cohere language detection on by default. The RSS hint helps users choose an override. Forcing every feed declaration would break mislabeled and multilingual episodes. A Spanish recording in an English-tagged test feed produced Spanish in automatic mode. Native Cohere handles the choice internally and does not expose a confidence score. The browser can list chunk languages. Neither path treats a returned code as proof that the source language is supported.
+
+In the earlier 19-show comparison, 14 shows used supported languages. Browser Cohere Nano identified 40 of 42 sampled 30-second windows and EAR identified 39. Both matched all 14 by majority across three windows per show. EAR took a median 1.09 seconds per supported window in that browser run. This is a small sample of language identification, not a measure of transcript or ad accuracy.
+
+[EAR](https://huggingface.co/desert-ant-labs/ear) covers 102 languages with a reliability signal and about 14 MB of weights. It ran in browser WebAssembly and on Apple Core ML. It has its own source-available license. We omitted that extra download and pass because Cohere already detects language during transcription. Reconsider EAR if automatic routing to other models for unsupported speech becomes a priority.
+
+## Test search and downloads
+
+Run `node tests/features-playwright.cjs http://127.0.0.1:8787/apps/podcast_transcriber/` against the local Worker mount. It uses a synthetic podcast directory and feed to test show selection, language hints and downloads after editing an episode. Install FFmpeg and FFprobe for the independent caption, chapter and decoded audio checks in `tests/exports.test.mjs`.

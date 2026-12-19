@@ -16,6 +16,7 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 
 import speakers
+from transcript_text import words_text
 from published_chapters import published_chapters
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -40,13 +41,13 @@ def turns(rows, names):
         # Long one-speaker turns need more than one jump target. Keep corrected
         # turns intact if the displayed text no longer matches word timings.
         words = row.get("words", [])
-        if len(words) > 75 and text == " ".join(w["text"] for w in words):
+        if len(words) > 75 and text == words_text(words):
             for i in range(0, len(words), 55):
                 result.append(
                     [
                         words[i]["start"],
                         speaker,
-                        clean(" ".join(w["text"] for w in words[i : i + 55])),
+                        clean(words_text(words[i : i + 55])),
                     ]
                 )
         else:

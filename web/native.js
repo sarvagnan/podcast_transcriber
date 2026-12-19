@@ -107,6 +107,7 @@ function modelSettings(catalog) {
         precision.hidden = item.backend !== "cohere-metal";
         $("speech-note").textContent = ["moondream", "parakeet"].includes(item.id)
             ? "This model needs additional Python packages on the server." : item.model;
+        if (speech.value === "whisper") $("speech-note").textContent += " · Automatic language detection";
         const active = tasks.map(([stage]) => $("provider-" + stage).value).filter(Boolean);
         const destinations = [...new Set(active.map(v => providers[v]))];
         const send = [];
@@ -128,6 +129,7 @@ function modelSettings(catalog) {
     function read() {
         const options = { speech: speech.value, precision: precision.value, diarization: diar.value };
         if (!$("language-choice").hidden) options.language = $("speech-language").value;
+        else if (speech.value === "whisper") options.language = "auto";
         for (const [stage, label] of tasks) {
             const adapter = $("provider-" + stage).value;
             if (!adapter) continue;

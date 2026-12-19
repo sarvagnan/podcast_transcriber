@@ -332,7 +332,7 @@ export function resolveSpeakers(rows, people, turns, context = {}) {
             const name = useCredit ? credited[0] : exact[0] || choices[0];
             if (!credited.includes(name) && (!name.includes(" ") ||
                     (before.endsWith("this is ") && after.includes(", host of ")))) continue;
-            if (/\b(?:im|i am|my name is|this is)\s+(?:(?:your |the )?(?:co-?)?(?:host|friend)[, ]+)?(?:(?:dr|prof|brigadier) )?$/.test(before)
+            if (/\b(?:im|i am|my name is|this is|soy|me llamo|je suis|je mappelle|ich bin|mein name ist|sono|eu sou|ik ben|nazywam sie)\s+(?:(?:your |the )?(?:co-?)?(?:host|friend)[, ]+)?(?:(?:dr|prof|brigadier) )?$/.test(before)
                     && (exact.length || (i < 40 && !before.endsWith("this is ") && (people.some(p => p.name === name) || proposed.get(id) === name)))) {
                 record(id, name, exact.length && !useCredit && name.includes(" ") ? 5 : 4, i);
                 continue;

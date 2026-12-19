@@ -360,17 +360,19 @@ export function createPlayer(root, onTools, onEdit) {
         matches.hidden = !q;
         if (!q) return;
         following(false);
-        const text = entries.map(w => w.el.textContent.toLowerCase()).join(' ');
-        let offset = 0, i = 0;
+        let text = '';
+        const starts = entries.map(({ before, el }) => {
+            if (text && before) text += ' ';
+            const start = text.length;
+            text += el.textContent.toLowerCase().replace(/\s+/g, ' ');
+            return start;
+        });
+        let i = 0;
         for (let pos = text.indexOf(q); pos >= 0; pos = text.indexOf(q, pos+q.length)) {
-            while (i < entries.length && offset + entries[i].el.textContent.toLowerCase().length <= pos)
-                offset += entries[i++].el.textContent.toLowerCase().length + 1;
+            while (i + 1 < entries.length && starts[i + 1] <= pos) i++;
             hits.push(entries[i].el);
-            let p = offset;
-            for (let j = i; j < entries.length && p < pos+q.length; j++) {
+            for (let j = i; j < entries.length && starts[j] < pos + q.length; j++)
                 entries[j].el.classList.add('match');
-                p += entries[j].el.textContent.toLowerCase().length + 1;
-            }
         }
         for (const label of reader.querySelectorAll(".voice")) {
             if (label.title.toLowerCase().includes(q)) {
@@ -408,10 +410,12 @@ export function createPlayer(root, onTools, onEdit) {
         el.textContent = w.text;
         el.dataset.at = w.start;
         el.title = 'Play from ' + clock(w.start);
-        if (sentence.firstChild || sentence.previousSibling) sentence.append(' ');
+        const before = w.before ?? ' ';
+        if (sentence.firstChild || sentence.previousSibling) sentence.append(before);
+        else paragraph.dataset.before = before;
         sentence.append(el);
-        destination.push({ start: w.start, el, sentence });
-        return /[.!?]["'”’)]?$/.test(w.text) ? null : sentence;
+        destination.push({ start: w.start, before, el, sentence });
+        return /[.!?。！？؟]["'”’)]?$/.test(w.text) ? null : sentence;
     }
 
     // Keep playback and search attached to the words when a passage changes.

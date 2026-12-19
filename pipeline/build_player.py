@@ -10,17 +10,44 @@ from email.utils import parsedate_to_datetime
 from pathlib import Path
 
 if __package__:
+    from .transcript_text import restore_text, words_text
     from .published_chapters import published_chapters
 else:
+    from transcript_text import restore_text, words_text
     from published_chapters import published_chapters
 
 WEB = Path(__file__).resolve().parents[1] / "web"
 
 
+def _edited_tokens(words, original, text):
+    if not any(w.get("before") == "" for w in words):
+        return text.split()
+    # Keep timestamp anchors inside unchanged runs, including those without spaces.
+    matches = difflib.SequenceMatcher(None, original, text, autojunk=False)
+    positions = {i + k: j + k for i, j, size in matches.get_matching_blocks() for k in range(size)}
+    tokens = []
+    offset = cursor = 0
+    for i, word in enumerate(words):
+        if i:
+            offset += len(word.get("before", " "))
+        start = positions.get(offset)
+        offset += len(word["text"])
+        if (start is None or positions.get(offset - 1) != start + len(word["text"]) - 1
+                or not text.startswith(word["text"], start)):
+            continue
+        tokens.extend(text[cursor:start].split())
+        tokens.append(word["text"])
+        cursor = start + len(word["text"])
+    return tokens + text[cursor:].split()
+
+
 def timed_words(turn):
     """Retain corrected spelling, aligning only changed runs to their original times."""
     words = turn["words"]
-    text = turn["text"].split()
+    raw = words_text(words)
+    if raw == turn["text"]:
+        return [{k: w[k] for k in ("text", "start", "before") if k in w} for w in words]
+    text = _edited_tokens(words, raw, turn["text"])
     original = [w["text"] for w in words]
     matcher = difflib.SequenceMatcher(None, original, text, autojunk=False)
     result = []
@@ -32,7 +59,7 @@ def timed_words(turn):
             end = words[j - 1]["end"] if j > i else start
             for k in range(a, b):
                 result.append({"text": text[k], "start": round(start + (k-a)*(end-start)/(b-a), 3)})
-    return result
+    return restore_text(result, turn["text"])
 
 
 def episode_data(source, *, embedded_chapters=None):

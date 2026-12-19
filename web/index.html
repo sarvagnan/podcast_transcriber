@@ -83,6 +83,16 @@
   </header>
 
   <section class="card" id="feed-card">
+    <form id="directory">
+      <label for="show-search">Find a podcast</label>
+      <div class="row">
+        <input id="show-search" type="search" placeholder="Search by show name" maxlength="120" required minlength="2">
+        <input id="country" aria-label="Store country code" title="Two-letter Apple Podcasts country code" value="US" maxlength="2" pattern="[a-zA-Z]{2}" required>
+        <button type="submit" class="primary">Search</button>
+      </div>
+      <p class="muted">Search Apple Podcasts by country, or paste an RSS feed below.</p>
+      <div id="show-results" aria-live="polite"></div>
+    </form>
     <form id="feed-form" novalidate>
       <label for="rss-url">Podcast RSS feed</label>
       <div class="row">
@@ -96,6 +106,7 @@
       <select id="speech-language">
         <option value="auto">Detect automatically</option>
       </select>
+      <span id="language-hint" class="muted" role="status"></span>
     </div>
     <label class="save-choice"><input type="checkbox" id="save-episode" checked>
       Save audio and results in this browser</label>

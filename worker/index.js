@@ -85,6 +85,19 @@ async function feedResponse(body, url) {
     } });
 }
 
+async function directory(term, country) {
+    if (typeof term !== "string" || term.trim().length < 2 || term.length > 120 || term.includes("://") ||
+        typeof country !== "string" || !/^[a-z]{2}$/.test(country)) return error(400, "Enter a podcast name.");
+    const query = new URLSearchParams({term:term.trim(),country,media:"podcast",entity:"podcast",limit:12});
+    const response = await fetch("https://itunes.apple.com/search?" + query, {
+        redirect:"error", signal:AbortSignal.timeout(15000), headers:{"User-Agent":"PodcastTranscriber/1.0"},
+    });
+    if ([403,429].includes(response.status)) return error(429, "Directory busy. Try again later or paste the RSS feed.");
+    if (!response.ok) return error(502, "Directory unavailable. Paste the RSS feed instead.");
+    const data = await new Response(limited(response.body, MiB)).json();
+    return Response.json({results:data.results}, { headers });
+}
+
 async function podcast(request, site, audio, env) {
     if (request.method !== "POST") return error(405, "POST required.");
     if (request.headers.get("Origin") !== site.origin ||
@@ -95,7 +108,8 @@ async function podcast(request, site, audio, env) {
     if (!(await env.DOWNLOADS.limit({ key })).success) return error(429, "Too many requests. Try again in a minute.");
     let target;
     try {
-        const { url } = await new Response(limited(request.body, 32768)).json();
+        const { url, term, country } = await new Response(limited(request.body, 32768)).json();
+        if (site.pathname === mount + "/api/directory") return directory(term, country);
         if (typeof url !== "string") throw new TypeError();
         target = new URL(url);
     } catch {
@@ -152,7 +166,7 @@ export default {
         }
         if (!site.pathname.startsWith(mount + "/")) return error(404, "Unknown path.");
         const path = site.pathname.slice(mount.length);
-        if (path === "/api/rss" || path === "/api/audio") {
+        if (path === "/api/rss" || path === "/api/audio" || path === "/api/directory") {
             try {
                 return await podcast(request, site, path === "/api/audio", env);
             } catch (err) {

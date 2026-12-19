@@ -89,14 +89,17 @@ export function isChineseOrJapanese(text) {
     const letters = [...text].filter((c) => /\p{L}/u.test(c));
     return 2 * letters.filter((c) => isCJChar(c.codePointAt(0))).length > letters.length;
 }
+export function usesTokenTiming(text, language) {
+    return language ? NO_SPACE_LANGS.has(language) : isChineseOrJapanese(text);
+}
 /**
- * The words to time. Spaced languages: whitespace-separated words of the NFKC text. Chinese and Japanese:
+ * The words to time. Spaced languages: original words (only CTC labels are normalized). Chinese and Japanese:
  * the generated tokens, as the processor times them token by token (byte-fallback tokens are grouped
  * until they form whole characters).
  */
 export function splitWords(text, tokens, tokenizer, noSpace, { groupBytes = true } = {}) {
     if (!noSpace)
-        return text.normalize("NFKC").split(" ").filter(Boolean);
+        return text.split(/\s+/).filter(Boolean);
     const words = [];
     let bytes = [];
     for (const t of tokens) {
@@ -262,7 +265,7 @@ export function placeWordBoundaries(startScores, endScores, anchors, window = WI
 }
 /** Which words get which labels: [{ text, labels }] and the flat label list. */
 export function alignmentTargets(text, tokens, language, tokenizer, ctcTokenizer, opts) {
-    const noSpace = (!!language && NO_SPACE_LANGS.has(language)) || (!language && isChineseOrJapanese(text));
+    const noSpace = usesTokenTiming(text, language);
     const words = splitWords(text, tokens, tokenizer, noSpace, opts).map((w) => ({ text: w, labels: ctcTokenizer.labels(w) }));
     const labels = words.flatMap((w) => w.labels);
     let repeats = 0;

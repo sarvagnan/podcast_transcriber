@@ -1,6 +1,6 @@
 import { publicTitle } from "./rss.js";
 
-export const fullIntro = /\b(?:I['’]m|I am|[Mm]y name is|[Ii]t is me,) (?:your host[, ]+)?(?:Dr\. |Prof\. |Brigadier )?([A-Z][\p{L}’'-]+(?: [A-Z][\p{L}’'-]+){1,2})\b/u;
+export const fullIntro = /\b(?:I['’]m|I am|[Mm]y name is|[Ii]t is me,|[Ss]oy|[Mm]e llamo|[Jj]e suis|[Jj]e m[’']appelle|[Ii]ch bin|[Mm]ein Name ist|[Ss]ono|[Ee]u sou|[Ii]k ben|[Nn]azywam się) (?:your host[, ]+)?(?:Dr\. |Prof\. |Brigadier )?([A-Z][\p{L}’'-]+(?: [A-Z][\p{L}’'-]+){1,2})\b/u;
 
 // Keep the feed credits and evidence for every voice when the full prompt
 // doesn't fit. A prefix cut would preferentially drop later speakers.

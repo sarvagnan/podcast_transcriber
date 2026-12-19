@@ -21,6 +21,7 @@ import time
 from pathlib import Path
 
 from adapters import ADAPTERS, run_agent
+from transcript_text import words_text
 from published_chapters import published_chapters
 from rss import format_context_block, parse_rss_context
 
@@ -37,7 +38,7 @@ def _norm_tok(word: str) -> str:
 
 
 def _split_sentences(text: str) -> list[str]:
-    parts = re.split(r"(?<=[.!?])\s+(?=[A-Z0-9\"'“‘(\[])", text.strip())
+    parts = re.split(r"(?<=[。！？؟])\s*|(?<=[.!?])\s+(?=[A-Z0-9\"'“‘(\[])", text.strip())
     return [p.strip() for p in parts if p.strip()]
 
 
@@ -107,7 +108,7 @@ def build_segments(turns: list[dict], *, target_words: int = 45) -> list[dict]:
         if not text:
             continue
         dur = float(turn["end"]) - float(turn["start"])
-        wc = len(text.split())
+        wc = len(turn.get("words") or text.split())
 
         if dur <= 25.0 and wc <= target_words + 15:
             segments.append(
@@ -136,44 +137,43 @@ def build_segments(turns: list[dict], *, target_words: int = 45) -> list[dict]:
             )
             continue
 
-        sent_starts = _align_sentence_starts(turn, sentences)
-        # Group short consecutive sentences into beats of ~target_words while preserving sentence starts
-        buf_sents: list[str] = []
-        buf_start = sent_starts[0]
-        buf_words = 0
+        # A whitespace count cannot locate sentence starts in continuous text.
+        words = turn.get("words") or []
+        aligned = words and words_text(words) == text
+        offsets, indices = [], []
+        cursor = index = end = 0
+        for sentence in sentences:
+            at = text.index(sentence, cursor)
+            offsets.append(at)
+            cursor = at + len(sentence)
+            if aligned:
+                while end <= at and index < len(words):
+                    word = words[index]
+                    end += (len(word.get("before", " ")) if index else 0) + len(word["text"])
+                    index += 1
+                indices.append(index - 1)
+        if aligned:
+            starts = [float(words[i]["start"]) for i in indices]
+            indices.append(len(words))
+        else:
+            starts = _align_sentence_starts(turn, sentences)
 
-        for si, sent in enumerate(sentences):
-            sw = len(sent.split())
-            if buf_sents and (buf_words + sw > target_words or (sent_starts[si] - buf_start) >= 18.0):
-                seg_end = sent_starts[si]
-                segments.append(
-                    {
-                        "id": len(segments),
-                        "turn": tidx,
-                        "speaker": speaker,
-                        "start": buf_start,
-                        "end": seg_end,
-                        "text": " ".join(buf_sents),
-                    }
-                )
-                buf_sents = [sent]
-                buf_start = sent_starts[si]
-                buf_words = sw
-            else:
-                buf_sents.append(sent)
-                buf_words += sw
-
-        if buf_sents:
-            segments.append(
-                {
-                    "id": len(segments),
-                    "turn": tidx,
-                    "speaker": speaker,
-                    "start": buf_start,
-                    "end": float(turn["end"]),
-                    "text": " ".join(buf_sents),
-                }
-            )
+        first = size = 0
+        for i, sentence in enumerate(sentences):
+            count = indices[i + 1] - indices[i] if aligned else len(sentence.split())
+            if i > first and (size + count > target_words or starts[i] - starts[first] >= 18):
+                segments.append({
+                    "id": len(segments), "turn": tidx, "speaker": speaker,
+                    "start": starts[first], "end": starts[i],
+                    "text": text[offsets[first]:offsets[i]].rstrip(),
+                })
+                first = i
+                size = 0
+            size += count
+        segments.append({
+            "id": len(segments), "turn": tidx, "speaker": speaker,
+            "start": starts[first], "end": float(turn["end"]), "text": text[offsets[first]:],
+        })
 
     return segments
 
@@ -259,7 +259,7 @@ CHAPTER_SCHEMA = {
     },
 }
 
-CHAPTER_SYSTEM_PROMPT = """You are generating podcast chapters for a full episode transcript.
+CHAPTER_SYSTEM_PROMPT = """You are generating podcast chapters for a full episode transcript. Use the language of the transcript for titles and summaries.
 
 Rules:
 - Cover the entire episode in chronological order, starting with segment_id 0 (the opening of the show).
@@ -321,6 +321,7 @@ SINGLE_TITLE_SCHEMA = {
 }
 
 SINGLE_TITLE_SYSTEM_PROMPT = """Write a concise podcast chapter title and 1-sentence summary for ONLY the specific topic discussed in the Transcript Excerpt.
+Use the spoken language of the excerpt for both fields. Keep names in their original spelling.
 
 Rules:
 - `title`: 3-7 words naming the SPECIFIC subject discussed in the Transcript Excerpt (like a human podcast producer).

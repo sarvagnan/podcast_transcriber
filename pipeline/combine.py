@@ -6,6 +6,7 @@ import sys
 
 import numpy as np
 from speaker_recovery import MIN_PROB, retry, stalls
+from transcript_text import restore_text, words_text
 
 UNKNOWN = -1
 MAX_GAP = 2.0
@@ -26,7 +27,7 @@ def smooth_within_sentences(words, speakers, leads=None):
     """
     changed, start = 0, 0
     for i, word in enumerate(words):
-        if not (word["text"].endswith((".", "?", "!")) or i == len(words) - 1):
+        if not (word["text"].endswith((".", "?", "!", "。", "！", "？", "؟")) or i == len(words) - 1):
             continue
         sentence = range(start, i + 1)
         start = i + 1
@@ -134,7 +135,7 @@ def main():
     )
     frame = diarization["frame_seconds"]
 
-    words = transcript["words"]
+    words = restore_text(transcript["words"], transcript.get("text"))
     regions = stalls(words, probs, frame)
     metadata = {"smoothing": args.smoothing}
     if regions:
@@ -173,7 +174,7 @@ def main():
     for turn in turns:
         if turn["speaker"] == UNKNOWN:
             turn["speaker_name"] = "Unknown speaker"
-        turn["text"] = " ".join(w["text"] for w in turn["words"])
+        turn["text"] = words_text(turn["words"])
 
     with open(args.out, "w") as f:
         json.dump({"turns": turns, **metadata}, f, indent=1)

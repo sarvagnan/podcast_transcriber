@@ -47,7 +47,7 @@ from transcribe import (
     DEFAULT_MODELS as DEFAULT_TRANSCRIBE_MODELS,
     TRANSCRIBE_BACKEND_CHOICES,
     add_language_argument,
-    default_language,
+    speech_language,
     default_transcribe_backend,
     normalize_backend as normalize_transcribe_backend,
 )
@@ -235,7 +235,7 @@ def main():
     viewer_path = out_dir / "viewer.html"
 
     tr_backend = normalize_transcribe_backend(args.transcribe_backend)
-    args.language = args.language or default_language(tr_backend)
+    args.language = speech_language(tr_backend, args.language)
     tr_model = args.transcribe_model or DEFAULT_TRANSCRIBE_MODELS[tr_backend]
     correction, chapters, ads = resolve_models(args)
     args.adapter, args.model, args.effort = correction

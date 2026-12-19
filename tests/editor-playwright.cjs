@@ -156,6 +156,22 @@ const fs = require("node:fs/promises");
         assert.deepEqual(await labels(),["Ada Lovelace","Grace Hopper","Ada"]);
         assert.equal(await page.locator(".reader").getByText("beautiful",{exact:true}).count(),1);
         assert.equal(await page.locator(".chapter-list .ad-label").count(),1);
+        await page.click('[data-id="export"]');
+        for (const format of ["vtt", "srt", ...(local ? ["mp3"] : [])]) {
+            const [file] = await Promise.all([page.waitForEvent("download"),
+                page.click('[data-file="' + format + '"]')]);
+            const bytes = await fs.readFile(await file.path());
+            if (format === "mp3") {
+                const {embeddedMetadata} = await import("../web/artwork.js");
+                const metadata = await embeddedMetadata(new Blob([bytes]));
+                assert.deepEqual(metadata.chapters.map(c=>[c.startTime,c.title]),[[0,"Opening"],[6,"Break"],[12,"News"]]);
+            } else {
+                assert.match(bytes.toString(), /Ada Lovelace/);
+                // Two seconds of silence separate these cues.
+                assert.match(bytes.toString(), /Hello[\s\S]*00:00:03[.,]000 --> 00:00:05[.,]000[\s\S]*beautiful world/);
+            }
+        }
+        await page.keyboard.press("Escape");
         await page.click('[data-id="tools"]');
         async function download(id) {
             const [download] = await Promise.all([page.waitForEvent("download"),
@@ -229,6 +245,38 @@ const fs = require("node:fs/promises");
                     original.combined.turns[0].text, original.speakerMap.has(0), original.chapters.length];
             });
             assert.deepEqual(result,[85,87,true,"Hello there",false,1]);
+
+            const continuous = await page.evaluate(async () => {
+                const {createPlayer} = await import("./player.js");
+                const {editEpisode} = await import("./editor.js");
+                const {restoreText} = await import("./transcript.js");
+                const root = document.createElement("main");
+                document.body.append(root);
+                const player = createPlayer(root,()=>{},()=>{});
+                const text = "あ".repeat(84) + "今日は晴れ。";
+                const words = restoreText([...text.slice(0,-1)].map((text,start)=>({text,start,end:start+1})),text);
+                const turns = [{speaker:0,start:0,end:90,words,text}];
+                const state = {combined:{turns},speakerMap:new Map(),chapters:[],ads:[],audioSeconds:90};
+                player.transcript(turns);
+                const search = root.querySelector(".find input");
+                search.value = "今日は";
+                search.dispatchEvent(new Event("input"));
+                const matches = [...root.querySelectorAll("article p .match")].map(el=>el.textContent);
+                let saved;
+                editEpisode(root,player,state,{base:state,storage:"Test",save:async e=>{saved=e},close:()=>{}});
+                root.querySelectorAll("article p")[1].click();
+                const field = root.querySelector("textarea");
+                field.value = field.value.replace("晴れ","雨");
+                field.dispatchEvent(new Event("input",{bubbles:true}));
+                field.blur();
+                const rendered = [...root.querySelectorAll("article p")].map(el=>el.textContent).join("");
+                root.querySelector(".save").click();
+                await Promise.resolve();
+                root.remove();
+                return [matches, rendered, saved.texts[0][1]];
+            });
+            const expected = "あ".repeat(84) + "今日は雨。";
+            assert.deepEqual(continuous,[["今","日","は"],expected,expected]);
         }
         assert.deepEqual(errors,[]);
         console.log("Editor, persistence, search, playback and exports passed",base.pathname,local?"local":"browser");

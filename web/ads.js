@@ -2,6 +2,7 @@
 // Mirrors pipeline/ads.py in pure JS so the existing WebLLM worker can verify candidates
 // in the same single model load used for Speaker ID and Chapter Titling.
 
+import { wordsText } from "./transcript.js";
 import { fmtTime } from "./rss.js";
 
 const ABBREVS = new Set([
@@ -24,6 +25,7 @@ const NON_SPONSOR_DOMAINS = new Set([
 ]);
 
 const STRONG_AD_PATTERNS = [
+    ["sponsor_offer", /patrocinad[oa] por|código de descuento|código promocional|sponsorisé par|sponsorisée par|code promo|gesponsert von|rabattcode|sponsorizzato da|codice sconto|gesponsord door|kod rabatowy|χορηγός της εκπομπής|برعاية|كود الخصم|本期由.{1,24}赞助|折扣码|この番組は.{1,24}の提供|割引コード|할인 코드|được tài trợ bởi/iu, 2.4],
     ["brought_to_you", /\b(?:brought to you by|sponsored by|support for [^.!?]{1,50} comes from|is a sponsor of|our sponsor(?:s)? (?:today|for this))\b/i, 2.2],
     ["thanks_sponsor", /\bthanks?(?: again| so much)? to .{1,60} for sponsoring\b/i, 2.5],
     ["promo_code", /\b(?:promo code|use code|discount code|offer code|redeem code|coupon code|enter code)\b/i, 2.4],
@@ -70,7 +72,7 @@ function isSentenceEnd(tok) {
     const stripped = raw.replace(/["'”’)\]]+$/, "");
     if (!stripped) return false;
     const last = stripped[stripped.length - 1];
-    if (last === "?" || last === "!") return true;
+    if ("?!。！？؟".includes(last)) return true;
     if (last !== ".") return false;
     const low = stripped.toLowerCase();
     if (ABBREVS.has(low)) return false;
@@ -97,7 +99,7 @@ export function segmentSentences(turns, speakerMap = null, { pauseSplitSec = 1.8
                     speakerName: spkName,
                     start: Number(buf[0].start),
                     end: Number(buf[buf.length - 1].end),
-                    text: buf.map((w) => String(w.text || "").trim()).join(" "),
+                    text: wordsText(buf),
                 });
                 buf = [];
             };

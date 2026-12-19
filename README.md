@@ -14,13 +14,13 @@ cd podcast_transcriber
 python3 web/serve.py
 ```
 
-1. Open [Podcast Transcriber](http://127.0.0.1:8765/). Paste a podcast RSS feed URL or choose **Use an audio file**.
+1. Open [Podcast Transcriber](http://127.0.0.1:8765/). Search Apple Podcasts by name, paste a podcast RSS feed URL or choose **Use an audio file**.
 2. Select an episode. The first run downloads the models and can use several gigabytes of storage. Keep the tab open while it works.
 3. Search the transcript, jump to a chapter or turn on **Follow** to keep the current passage in view. Once processing finishes, choose [**Edit episode**](docs/browser.md#edit-an-episode) to identify speakers, correct text, add chapters or label ads.
 4. Choose **Open episode** to find **Recently transcribed** and resume playback. Completed episodes include the original audio and results in this browser. Clear **Save audio and results in this browser** before transcribing to skip saving.
-5. For a permanent copy, download the Markdown transcript and chapter JSON from **Processing details and exports**. Clearing site data removes saved episodes.
+5. Choose [**Export**](docs/browser.md#listen-and-export) for Markdown, SRT, WebVTT, chapter JSON, timestamps or a chaptered MP3. Clearing site data removes saved episodes.
 
-The browser runs the models on your device. The server fetches the requested feed and episode, so use the local version for private feed links. Files you open from disk stay on your device. Check important quotes and speaker names against the recording.
+The browser runs the models on your device. The server fetches the requested feed and episode, so use the local version for private feed links. Opening a file in browser mode keeps it on your device. Check important quotes and speaker names against the recording.
 
 ## Run native transcription from the player
 
@@ -30,7 +30,7 @@ On an Apple Silicon Mac with [the native tools](docs/cli.md#requirements) instal
 uv run --locked python web/serve.py --native
 ```
 
-Open [the local player](http://127.0.0.1:8765/), leave **Process audio** set to **On this computer · Native**, choose an audio file and click **Transcribe locally**. You can also select a feed episode. The Python pipeline saves the audio, transcript and chapters on disk and opens the completed episode in the player. See [native processing](docs/browser.md#native-processing) for model downloads, storage and limits.
+Open [the local player](http://127.0.0.1:8765/), leave **Process audio** set to **On this computer · Native**, choose an audio file and click **Transcribe locally**. You can also select a feed episode. The Python pipeline saves the audio, transcript and chapters on disk and opens the completed episode in the player. See [native processing](docs/browser.md#native-processing) for model downloads, storage and limits. Other local apps can [submit recordings and fetch transcript and chapter JSON](docs/native-api.md).
 
 Expand **Native models** to change transcription models or select separate providers for speaker names, proofreading, chapter titles and ad checks. The player defaults to local processing. Deepgram receives audio when selected. Text providers can receive transcript excerpts and show notes. See [model selection and credentials](docs/cli.md#choosing-backends-and-models) or run `uv run python pipeline/run.py --list-models`.
 

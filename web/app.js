@@ -1,3 +1,6 @@
+import { wordsText } from "./transcript.js";
+import { showHint, languageHint } from "./language.js";
+import { setupExports, exportMarkdown, exportChaptersJson } from "./exports.js";
 import { readEpisode, saveEpisode } from "./library.js";
 import { setupRecent } from "./recent.js";
 import { runSpeechTasks } from "./speech.js";
@@ -90,7 +93,7 @@ const state = {
     playSrc: null,
 };
 
-let episodeUrl, artworkUrl;
+let episodeUrl, artworkUrl, recording;
 function episodePath(slug) {
     const url = new URL(location.href);
     if (slug) url.searchParams.set("episode", slug);
@@ -101,6 +104,7 @@ function episodePath(slug) {
 async function episodeMedia(file) {
     const { cover, chapters } = await embeddedMetadata(file).catch(() => ({ chapters: [] }));
     artworkUrl = cover ? URL.createObjectURL(cover) : null;
+    recording = file;
     episodeUrl = URL.createObjectURL(file);
     return { src: episodeUrl, art: artworkUrl, cover, ...(chapters.length ? { chapters } : {}) };
 }
@@ -127,6 +131,7 @@ async function openSaved(slug) {
         $("rss-file").value = "";
         $("audio-label").textContent = "Choose audio";
         $("rss-label").textContent = "none";
+        showHint(null);
         const media = await episodeMedia(file);
         state.audioSeconds = data.duration;
         state.context = { show: { title: data.show }, episode: { title: data.title, show_notes: data.notes } };
@@ -140,7 +145,7 @@ async function openSaved(slug) {
             : data.method === "local-dp" ? "native" : data.method || "local";
         const talkTime = {};
         for (const turn of data.turns) {
-            turn.text ??= turn.words.map(w => w.text).join(" ");
+            turn.text ??= wordsText(turn.words);
             if (turn.speaker_name && !state.speakerMap.has(turn.speaker)) {
                 state.speakerMap.set(turn.speaker, { name: turn.speaker_name });
             }
@@ -174,6 +179,7 @@ const player = createPlayer($("player"), () => {
 const audio = $("player").querySelector("audio");
 const recent = setupRecent({ audio, play: playRecent, message: inputMessage });
 
+const exportButton = setupExports($("player"), state, () => recording);
 let editSession;
 // Processing details can be edited while another model is still running.
 const beforeQuickEdit = new WeakMap();
@@ -196,6 +202,7 @@ function enableEditing(edits, localId, base = episodeBase()) {
     if (edits) Object.assign(state, applyEdits(base, edits, state.audioSeconds));
     editSession.saved = draftEpisode(state);
     player.enableEditing();
+    exportButton.hidden = false;
 }
 
 function renderEpisode() {
@@ -256,6 +263,7 @@ async function playRecent(id) {
         Object.assign(state, data, { audioSeconds: row.duration, audioFile: file });
         $("audio-label").textContent = file.name;
         $("rss-label").textContent = row.show || "none";
+        recording = file;
         episodeUrl = URL.createObjectURL(file);
         artworkUrl = row.art ? URL.createObjectURL(row.art) : null;
         const ep = data.context?.episode;
@@ -306,7 +314,8 @@ function resetEpisode() {
     episodePath(null);
     if (artworkUrl) URL.revokeObjectURL(artworkUrl);
     if (episodeUrl) URL.revokeObjectURL(episodeUrl);
-    episodeUrl = null;
+    episodeUrl = recording = null;
+    exportButton.hidden = true;
     if (state.playSrc) state.playSrc.stop();
     Object.assign(state, { combined: null, audioBuffer16k: null, audioSeconds: 0,
         asrResult: null, diarResult: null, speakerMap: new Map(), chapters: [], chapterSource: null, ads: [], llmResult: null });
@@ -519,31 +528,6 @@ function exportAdsJson() {
     a.click();
 }
 
-function exportChaptersJson() {
-    if (!state.chapters?.length) return;
-    const payload = {
-        version: "1.2.0",
-        method: state.chapterSource === "embedded" ? "embedded (ID3 CHAP)"
-            : state.chapterSource === "native" ? "local-dp (native)"
-            : state.chapterSource === "show-notes" ? "show notes"
-            : state.chapterSource === "local" ? "local" : "local-dp (browser WebGPU/WASM)",
-        duration: Math.round(state.audioSeconds * 100) / 100,
-        chapters: state.chapters.map((c) => ({
-            startTime: c.startTime,
-            endTime: c.endTime,
-            title: c.title,
-            summary: c.summary || "",
-            ...(c.is_ad ? { is_ad: true, ad_sponsor: c.ad_sponsor, ad_type: c.ad_type } : {}),
-        })),
-        ...(state.ads?.length ? { ads: state.ads } : {}),
-    };
-    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
-    const a = document.createElement("a");
-    a.href = URL.createObjectURL(blob);
-    a.download = "chapters.json";
-    a.click();
-}
-
 function renderSpeakersAndTranscript({ namesOnly = false } = {}) {
     if (!state.combined) return;
     $("diagnostics").hidden = false;
@@ -625,28 +609,6 @@ function renderTranscriptOnly() {
         );
     }
     out.innerHTML = html.join("");
-}
-
-function exportMarkdown() {
-    if (!state.combined) return;
-    const lines = [];
-    if (state.context?.episode?.title) lines.push(`# ${state.context.episode.title}\n`);
-    if (state.chapters?.length) {
-        lines.push("## Chapters\n");
-        for (const ch of state.chapters) {
-            lines.push(`- **${fmtTime(ch.startTime)}** — ${ch.is_ad ? "[Ad] " : ""}**${ch.title}**${ch.summary ? `: ${ch.summary}` : ""}`);
-        }
-        lines.push("\n## Transcript\n");
-    }
-    for (const t of state.combined.turns) {
-        const name = state.speakerMap.get(t.speaker)?.name || `Speaker ${t.speaker}`;
-        lines.push(`**[${fmtTime(t.start)}] ${name}:** ${t.text}\n`);
-    }
-    const blob = new Blob([lines.join("\n")], { type: "text/markdown" });
-    const a = document.createElement("a");
-    a.href = URL.createObjectURL(blob);
-    a.download = "transcript.md";
-    a.click();
 }
 
 async function loadSample(slug) {
@@ -1076,6 +1038,15 @@ async function runPipeline(cover = "", id = null) {
         if (result.recovery?.status === "unresolved") {
             warnings.push("Speaker separation was incomplete. Uncertain passages are marked Unknown speaker.");
         }
+        const hint = languageHint(state.context);
+        const { language, languages = [] } = bench.stages.asr ?? {};
+        if (language === "auto" && hint.code && !hint.supported) {
+            warnings.push("The feed reports an unsupported language. Check the transcript before using it.");
+        } else if (language === "auto" && !languages.length) {
+            warnings.push("Language unclear. Check the transcript or select the language manually.");
+        } else if (language === "auto" && hint.supported && !languages.includes(hint.code)) {
+            warnings.push("Speech differs from the feed language. Used " + languages.join(", ") + ".");
+        }
         const missed = bench.stages.ads?.failedCandidates?.length;
         if (missed) warnings.push(`Ad detection incomplete. Could not check ${missed} of ${adPrompts.length} passages.`);
         const base = episodeBase();
@@ -1133,6 +1104,7 @@ $("audio-file").addEventListener("change", (e) => {
         state.context = null;
         $("rss-file").value = "";
         $("rss-label").textContent = "none";
+        showHint(null);
     }
     state.audioFile = f;
     $("audio-label").textContent = `${f.name} (${(f.size / 1e6).toFixed(1)} MB)`;
@@ -1148,6 +1120,7 @@ $("rss-file").addEventListener("change", async (e) => {
     catch (err) { inputMessage(err.message); return; }
     resetEpisode();
     state.context = context;
+    showHint(context);
     $("rss-label").textContent = `${state.context.show.title} — ${state.context.episode.title}`;
     log(`Loaded RSS file: ${state.context.show.title} — ${state.context.episode.title}`);
 });
@@ -1193,8 +1166,8 @@ $("load-sample-btn").addEventListener("click", async () => {
 $("run-btn").addEventListener("click", () => startProcessing());
 $("search-box").addEventListener("input", renderTranscriptOnly);
 $("hide-ads")?.addEventListener("change", renderTranscriptOnly);
-$("export-md-btn").addEventListener("click", exportMarkdown);
-$("export-chapters-btn").addEventListener("click", exportChaptersJson);
+$("export-md-btn").addEventListener("click", () => exportMarkdown(state));
+$("export-chapters-btn").addEventListener("click", () => exportChaptersJson(state));
 $("export-ads-btn")?.addEventListener("click", exportAdsJson);
 
 // Expose helper for automated browser testing

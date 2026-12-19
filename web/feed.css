@@ -76,3 +76,14 @@
     .replay strong { grid-column: 2 }
   }
 }
+#directory label { display: block; font: 600 20px var(--heading); margin-bottom: 12px }
+#directory .row { flex-wrap: nowrap }
+#directory input { font-size: 16px; background: var(--paper); color: var(--ink); border-radius: 10px; border: 1px solid var(--line); min-height: 44px; padding: 0 10px }
+#directory #show-search { width: 100%; min-width: 0 }
+#directory #country { width: 54px; text-align: center; text-transform: uppercase }
+#directory .primary { min-height: 44px; border-radius: 24px; padding-inline: 18px }
+#directory .muted { margin-top: 7px }
+#show-results:not(:empty) { margin: 12px 0; overflow: auto; max-height: 320px; font-size: 14px }
+#show-results button { width: 100%; display: block; text-align: left; border: none; border-bottom: 1px solid var(--line); padding: 11px }
+#show-results button:hover { background: var(--wash) }
+#show-results small { display: block; color: var(--muted); font-size: 13px }

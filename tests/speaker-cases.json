@@ -1,5 +1,12 @@
 [
   {
+    "case": "Spanish and German introductions retain credited spellings",
+    "notes": "Hosts: Ana Torres, Lukas Weber",
+    "turns": [[0, "Hola. Me llamo Ana Torres."], [1, "Ich bin Lukas Weber."]],
+    "proposals": ["Speaker 0", "Speaker 1"],
+    "expected": ["Ana Torres", "Lukas Weber"]
+  },
+  {
     "case": "a merged roll call cannot veto independent replies or justify a leftover name",
     "notes": "Hosts: Alex Cole, Jamie Ross, Pat Green",
     "turns": [[0, "We're your hosts. I'm Alex. I'm Jamie. And I'm Pat."], [1, "Pat, what do you got?"], [2, "My answer."], [1, "Take it away, Jamie."], [3, "Here goes."], [4, "Welcome."]],

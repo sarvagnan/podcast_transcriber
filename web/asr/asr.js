@@ -1,9 +1,10 @@
 // Adapted for Podcast Transcriber from rjwittams/earshot (Apache-2.0). See LICENSE.
 // Cohere Transcribe 2 Nano in the browser with onnxruntime-web.
+import { restoreText } from "../transcript.js";
 import * as ort from "./ort.js";
 import { logMel, SAMPLE_RATE } from "./features.js";
 import { Tokenizer } from "./tokenizer.js";
-import { CtcTokenizer, alignmentTargets, ctcFrames, timeWords } from "./align.js";
+import { CtcTokenizer, usesTokenTiming, alignmentTargets, ctcFrames, timeWords } from "./align.js";
 import { GpuDecoder } from "./gpu_decoder.js";
 import { exclusive } from "./ortlock.js";
 import { CACHE_NAME, fetchCached, pickFiles, pruneStore, storeName } from "./modelstore.js";
@@ -301,7 +302,7 @@ export class Transcriber {
                     const ctc = r.ctc.data instanceof Float32Array ? r.ctc.data : (await r.ctc.getData());
                     const boundary = r.boundary.data instanceof Float32Array ? r.boundary.data : (await r.boundary.getData());
                     const timed = timeWords(targets, ctc, S, boundary, frames);
-                    result.words = timed.words;
+                    result.words = restoreText(timed.words, text);
                     result.alignmentError = timed.error;
                 }
                 else
@@ -343,6 +344,10 @@ export class Transcriber {
             const seg = { start, end, text: r.text, timing: r.timing, ...(r.language ? { language: r.language } : {}) };
             if (r.words)
                 seg.words = r.words.map((w) => ({ ...w, start: w.start + start, end: w.end + start }));
+            // Each decoded chunk has trimmed edges, so only this boundary has
+            // no source separator. Use the same convention as the aligner.
+            if (start && seg.words?.length && usesTokenTiming(r.text, r.language))
+                seg.words[0].before = "";
             const at = segments.findIndex((x) => x.start > start);
             segments.splice(at < 0 ? segments.length : at, 0, seg);
             await waitFor; // the previous chunk's follow-up work (it ran alongside this chunk)

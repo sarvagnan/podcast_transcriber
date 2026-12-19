@@ -127,7 +127,7 @@ body { margin: 0; background: var(--paper) }
 .episode-player .v1 { color: var(--speaker) }
 .episode-player .v2 { color: #a768b8 }
 .episode-player .v3 { color: var(--ink) }
-.episode-player article p { font-size: 16px; line-height: 1.68; margin-top: 2px }
+.episode-player article p { white-space: pre-wrap; font-size: 16px; line-height: 1.68; margin-top: 2px }
 .episode-player .current { background: var(--wash); border-radius: 3px; box-decoration-break: clone; -webkit-box-decoration-break: clone }
 .episode-player .now { color: var(--primary); text-decoration: underline; text-underline-offset: 3px }
 .episode-player article span[data-at] { cursor: pointer; border-radius: 3px }
@@ -343,3 +343,10 @@ body { margin: 0; background: var(--paper) }
 @media (max-width: 360px), (max-height: 520px) {
   .episode-player.editing .identity .art, .episode-player.editing .guidance { display: none }
 }
+.episode-player [data-id=export] { color: var(--primary); font-size: 13px; padding: 0 7px; margin-left: 4px }
+.episode-player.editing [data-id=export] { display: none }
+.episode-player .exports div { display: flex; gap: 8px; flex-wrap: wrap; align-items: center }
+.episode-player .exports h2 { margin-right: auto }
+.episode-player .exports button { padding: 4px 12px; color: var(--primary); background: var(--wash); font-size: 14px }
+.episode-player .exports h3 { margin: 16px 0 8px; font-size: 15px }
+.episode-player .exports p { font-size: 14px; color: var(--muted); margin-top: 8px; overflow-wrap: anywhere }
