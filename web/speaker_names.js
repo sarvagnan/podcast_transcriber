@@ -1,5 +1,5 @@
 import { publicTitle } from "./rss.js";
-import { fullIntro } from "./speaker_prompts.js";
+import { creditLine, fullIntro, signOff, introducesCreditedName } from "./speaker_evidence.js";
 
 // Keep the feed spelling for display. Normalize only for comparison.
 const key = name => name.normalize("NFKD").replace(/\p{M}/gu, "").toLowerCase()
@@ -43,6 +43,8 @@ export function speakerCandidates(context) {
     const hosted = new RegExp(String.raw`\bwas hosted by ${fullName}(?=[.,]|$)`, "u");
     const interview = new RegExp(String.raw`\b${fullName}(?: \([^)]*\))? (?:speaks|talks) with (?:Prof\. |Dr\. )?${fullName}`, "u");
     const interviewer = new RegExp(String.raw`\b${fullName} talks with\b`, "u");
+    // Episode-specific roles take precedence over a show's rotating roster.
+    const conversation = new RegExp(fullName + "\\s+(?:conversa com|conversa con|interviews|sits down with)\\b", "u");
     let guests = false;
     for (const raw of notes.split(/\r?\n/)) {
         const line = raw.trim();
@@ -51,7 +53,11 @@ export function speakerCandidates(context) {
             add(line.slice(2).split(",")[0], "guest");
             continue;
         }
-        guests = line.toLowerCase() === "guests:";
+        const role = creditLine(line, add);
+        guests = role === "guest" && /[:：]$/.test(line);
+        const conversationHost = line.match(conversation);
+        if (conversationHost) add(conversationHost[1], "host");
+        if (role) continue;
         const hosts = line.match(pair);
         if (hosts) {
             add(hosts[1], "host");
@@ -82,6 +88,10 @@ export function speakerCandidates(context) {
     const titleGuest = episode.title?.match(new RegExp(`, with ${fullName}$`, "u"));
     if (titleGuest) add(titleGuest[1], "guest");
     addAuthors(episode.author);
+    for (const line of (show.description || "").split(/\r?\n/)) creditLine(line.trim(), add);
+    // A French roster can follow an introductory phrase such as "Chaque matin,".
+    const presenters = show.description?.match(/((?:\p{Lu}[\p{L}’'-]+ \p{Lu}[\p{L}’'-]+(?:, | et ))+\p{Lu}[\p{L}’'-]+ \p{Lu}[\p{L}’'-]+) reçoivent\b/u);
+    if (presenters) for (const name of presenters[1].split(/, | et /)) add(name, "host");
     const hosts = show.description?.match(/\bhosted by\s+([^.!?\n]{2,200})/i);
     if (hosts) addAuthors(hosts[1]);
     const cohosts = show.description?.match(new RegExp("\\bco-hosts " + fullName + " and " + fullName + "\\b", "u"));
@@ -114,6 +124,30 @@ function closeWord(x, y) {
     return x.slice(i + (x.length === y.length ? 1 : 0)) === y.slice(i + 1);
 }
 
+function sound(s) {
+    return s.replace(/ph/g, "f").replace(/ck/g, "k").replace(/y/g, "i").replace(/(.)\1+/g, "$1");
+}
+
+// Compare full names within this feed only. Ignore middle initials and
+// word breaks in surnames. A sound-alike alone cannot identify a speaker.
+function similarName(first, last, given, surname) {
+    const compact = s => s.replace(/(?:^| )\p{L} (?=\p{L})/gu, "").replace(/[ -]/g, "");
+    const a = compact(last), b = compact(surname);
+    if (!a || !b) return false;
+    if (first === given && (a === b || closeWord(a, b))) return true;
+    const stem = first.replace(/[aeiou]/g, "");
+    if (a === b && (similarGiven(first, given) ||
+            (first.length >= 5 && stem.length >= 3 && stem === given.replace(/[aeiou]/g, "")))) return true;
+    if (first === given && a.length >= 5 && sound(a) === sound(b)) return true;
+    // Longer surnames may have multiple vowel changes and variant spellings
+    // of the same consonant. A shared ending alone is too weak.
+    const consonants = s => sound(s).replace(/cz|sz|sh/g, "s").replace(/[aeiou]/g, "");
+    if (first === given && Math.min(a.length, b.length) >= 7 && a.slice(-3) === b.slice(-3) &&
+            consonants(a).length >= 5 && consonants(a) === consonants(b)) return true;
+    return Math.min(first.length, given.length) >= 5 && Math.min(a.length, b.length) >= 6 &&
+        first[0] === given[0] && a[0] === b[0] && closeWord(first, given) && closeWord(sound(a), sound(b));
+}
+
 export function resolveSpeakerName(entry, id, candidates, matchRole = true) {
     const fallback = `Speaker ${id}`;
     const raw = String(entry.name || "").trim();
@@ -128,15 +162,15 @@ export function resolveSpeakerName(entry, id, candidates, matchRole = true) {
     const [given, ...rest] = typed.split(" ");
     const matches = pool.filter(p => {
         const [first, ...surname] = key(p.name).split(" ");
-        return (first === given && (!rest.length || closeWord(rest.join(" "), surname.join(" ")))) ||
-            (rest.length && rest.join(" ") === surname.join(" ") && similarGiven(first, given));
+        return (first === given && !rest.length) || similarName(given, rest.join(" "), first, surname.join(" "));
     });
     return matches.length === 1 ? matches[0].name : raw || fallback;
 }
 
 function directNames(turns, people, metadata, title, labels, roles, record) {
     const intros = new RegExp(fullIntro.source, "gu");
-    const matches = turns.map(t => [...t.text.matchAll(intros)]);
+    const signOffs = new RegExp(signOff.source, "gu");
+    const matches = turns.map(t => [...t.text.matchAll(intros), ...t.text.matchAll(signOffs)]);
     // Anchor a short roll call to the show's name or a credited host.
     const hosts = new Set();
     matches.forEach((list, i) => {
@@ -153,28 +187,30 @@ function directNames(turns, people, metadata, title, labels, roles, record) {
             }
         }
     });
+    const escapeName = name => name.replace(/[.*+?^$()|[\]{}\\]/g, "\\$&");
     const contains = (text, name) => new RegExp("(?<![\\p{L}\\p{N}_])" +
-        name.replace(/[.*+?^$()|[\]{}\\]/g, "\\$&") + "(?![\\p{L}\\p{N}_])", "u").test(text);
+        escapeName(name) + "(?![\\p{L}\\p{N}_])", "u").test(text);
     turns.forEach(({ speaker, text }, i) => {
         const id = Number(speaker);
         if (id < 0) return;
         const prev = Number(turns[i-1]?.speaker);
         const previous = prev >= 0 && prev !== id ? key(turns[i-1].text.slice(-200)) : "";
+        for (const p of people) {
+            if (introducesCreditedName(text, p.name)) record(id, p.name, 5, i);
+        }
         for (const match of matches[i]) {
             const spoken = match[1];
-            const [first, ...rest] = key(spoken).split(" "), last = rest.join(" ");
-            const similar = people.filter(p => key(p.name).startsWith(first + " "));
-            const sameSurname = people.filter(p => key(p.name).split(" ").slice(1).join(" ") === last);
-            let name = sameSurname.length === 1 ? resolveSpeakerName({ name: spoken, role: "guest" }, id, sameSurname, false) : spoken;
-            if (similar.length === 1 && last.length >= 5) {
-                const surname = key(similar[0].name).slice(first.length + 1);
-                if (closeWord(last, surname) || (surname[0] === last[0] && surname.slice(-3) === last.slice(-3))) name = similar[0].name;
-            }
+            const name = resolveSpeakerName({ name: spoken, role: "guest" }, id, people, false);
             if (publisherLabel(name, labels)) continue;
             const full = key(name), given = full.split(" ")[0];
-            const host = hosts.has(i) || title.startsWith(full + " ") ||
+            // An explicit host introduction needs a second voice addressing
+            // them by name, or supporting feed evidence. Avoid promo monologues.
+            const addressedHost = /your host[, ]/i.test(match[0]) && turns.some(t =>
+                t.speaker >= 0 && Number(t.speaker) !== id &&
+                new RegExp(", " + escapeName(given) + "(?:[,!?]|$)", "u").test(key(t.text)));
+            const host = addressedHost || hosts.has(i) || title.startsWith(full + " ") ||
                 /\bwelcome (?:back )?to\b/.test(key(text.slice(0, match.index).slice(-120)));
-            if (!(contains(metadata, full) || contains(previous, full) || hosts.has(i) ||
+            if (!(addressedHost || people.some(p => p.name === name) || contains(metadata, full) || contains(previous, full) || hosts.has(i) ||
                     title.startsWith(full + " ") || (host && contains(metadata, given)))) continue;
             if (!roles.has(name)) roles.set(name, host ? "host" : "guest");
             record(id, name, 5, i);
@@ -188,9 +224,15 @@ function directNames(turns, people, metadata, title, labels, roles, record) {
             }
         }
         // A panel introduction must address the person again by first name or initials.
-        const handoff = text.match(/\b(?:[Ll]ast but not least,? |introduce |[Tt]hat is ([A-Z]{2,3}), )(?:Mr\. |Ms\. |Dr\. )?([A-Z][\p{L}’'-]+ [A-Z][\p{L}’'-]+)[.!] (?:Hello|Hi|Hey|What's up),? ([\p{L}’'-]+)[.!?]$/u);
+        const handoff = text.match(/\b(?:[Ll]ast but not least,? |[Jj]oining us [^.!?]{0,85}?\bis |introduce |[Tt]hat is ([A-Z]{2,3}), )(?:Mr\. |Ms\. |Dr\. )?([A-Z][\p{L}’'-]+ [A-Z][\p{L}’'-]+)[.!] (?:Hello|Hi|Hey|What's up),? ([\p{L}’'-]+)[.!?]$/u);
         const next = Number(turns[i + 1]?.speaker);
         if (!(next >= 0) || next === id) return;
+        // A named welcome followed by the respondent, e.g. a Dutch interview.
+        const welcomeGuest = text.match(/(\p{Lu}[\p{L}’-]+ (?:de |van )?\p{Lu}[\p{L}’-]+), (?:(?:jij|je) [^!?]{1,150}[.] )?[Ww]elkom[.!]$/u);
+        if (welcomeGuest) {
+            const name = resolveSpeakerName({ name: welcomeGuest[1], role: "guest" }, next, people);
+            if (people.some(p => p.role === "guest" && p.name === name)) record(next, name, 3, i);
+        }
         if (handoff) {
             const [, alias, spoken, address] = handoff;
             if (address === (alias || spoken.split(" ")[0]) && (!alias || alias === spoken.split(" ").map(w => w[0]).join(""))) {
@@ -300,6 +342,7 @@ export function resolveSpeakers(rows, people, turns, context = {}) {
         if (id < 0) return;
         counts.set(id, (counts.get(id) || 0) + 1);
         const text = key(t.text);
+        const fullNames = [...t.text.matchAll(intros)].map(m => key(m[1]));
         // Only repair distinctive variants in direct opening introductions.
         if (i < 40) {
             if (text.includes("your hosts") || text.split("im ").length > 2) {
@@ -332,11 +375,15 @@ export function resolveSpeakers(rows, people, turns, context = {}) {
             const name = useCredit ? credited[0] : exact[0] || choices[0];
             if (!credited.includes(name) && (!name.includes(" ") ||
                     (before.endsWith("this is ") && after.includes(", host of ")))) continue;
+            // A different full surname must not be treated as a first-name-only introduction.
+            if (!exact.length && fullNames.some(n => n.startsWith(first + " ") && after.startsWith(n))) continue;
             if (/\b(?:im|i am|my name is|this is|soy|me llamo|je suis|je mappelle|ich bin|mein name ist|sono|eu sou|ik ben|nazywam sie)\s+(?:(?:your |the )?(?:co-?)?(?:host|friend)[, ]+)?(?:(?:dr|prof|brigadier) )?$/.test(before)
                     && (exact.length || (i < 40 && !before.endsWith("this is ") && (people.some(p => p.name === name) || proposed.get(id) === name)))) {
                 record(id, name, exact.length && !useCredit && name.includes(" ") ? 5 : 4, i);
                 continue;
             }
+            // A voice cannot hand off to its own established name.
+            if (clues.get(id)?.get(name)?.score === 5) continue;
             const prev = Number(turns[i-1]?.speaker);
             if (/^(?:hello|hey|hi)[, ]+$/.test(before) && prev !== id && proposed.get(prev) === name) {
                 record(prev, name, 3, i);
@@ -345,7 +392,14 @@ export function resolveSpeakers(rows, people, turns, context = {}) {
             const other = Number(turns[i+1]?.speaker);
             if (!Number.isFinite(other) || other === id) continue;
             // Direct questions can identify the next voice even late in the show.
-            if (credited.includes(name) && before.endsWith(", ") && after === first + "?") {
+            if (credited.includes(name) &&
+                    /^, (?:youre |you have |can you |how do you |what do you )/.test(after.slice(first.length)) &&
+                    (!before || t.text.includes(". " + name.split(" ")[0] + ","))) {
+                record(other, name, 3, i);
+                continue;
+            }
+            if (credited.includes(name) && before.endsWith(", ") &&
+                    (after === first + "?" || (after.startsWith(first + " you ") && /\byou\b/.test(before.slice(-70))))) {
                 record(other, name, 3, i);
                 continue;
             }
@@ -368,11 +422,22 @@ export function resolveSpeakers(rows, people, turns, context = {}) {
             }
         }
     });
+    const episodeCredits = key([show.author, context?.episode?.author, context?.episode?.title,
+        context?.episode?.show_notes, ...(show.people || []).map(p => p.name),
+        ...(context?.episode?.people || []).map(p => p.name)].join(" "));
+    const description = key(show.description || "");
+    let spoken;
     for (const { id, evidence: i } of rows) {
         const name = proposed.get(id);
         if (!name || (!name.includes(" ") && !people.some(p => p.name === name))) continue;
         if (Number.isInteger(i) && turns[i] && Number(turns[i].speaker) !== id &&
                 Number(turns[i+1]?.speaker) === id && key(turns[i].text).includes(key(name))) record(id, name, 2, i);
+        // A show description may list rotating presenters who are absent
+        // from this episode. A model guess alone cannot place them on a voice.
+        if (description.includes(key(name)) && !episodeCredits.includes(key(name))) {
+            spoken ??= new Set(turns.flatMap(t => (key(t.text).match(/[\p{L}-]+/gu) || []).map(sound)));
+            if (!spoken.has(sound(key(name).split(" ")[0]))) continue;
+        }
         if (name.includes(" ") && (people.some(p => p.name === name) ||
                 (metadata.includes(key(name).replace(/ jr$/, "")) && counts.get(id) > 1))) {
             record(id, name, 1, null);

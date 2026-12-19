@@ -1,5 +1,174 @@
 [
   {
+    "case": "an announcer naming the host does not identify themselves",
+    "notes": "Host: Jamie Ross",
+    "turns": [[0, "Your host is Jamie Ross."]],
+    "proposals": ["Speaker 0"],
+    "expected": ["Speaker 0"]
+  },
+  {
+    "case": "a surname with the same first letter and ending is insufficient",
+    "notes": "Host: John Wilson",
+    "turns": [[0, "I'm John Williamson."]],
+    "proposals": ["Speaker 0"],
+    "expected": ["Speaker 0"]
+  },
+  {
+    "case": "Arabic self-introduction confirms a credited full name",
+    "notes": "تقديم: عمر علي",
+    "turns": [[0, "مرحبًا، اسمي عمر علي."]],
+    "proposals": ["Speaker 0"],
+    "expected": ["عمر علي"]
+  },
+  {
+    "case": "a spoken first name can corroborate a differently spelled host in the show description",
+    "show": {"description": "Hosted by Alex Hill and Myke Hurley."},
+    "notes": "",
+    "turns": [[0, "It's been a while, Mike."], [1, "Yes."]],
+    "proposals": ["Speaker 0", "Myke Hurley"],
+    "expected": ["Speaker 0", "Myke Hurley"]
+  },
+  {
+    "case": "a late second-person address identifies the respondent despite an earlier greeting by the host",
+    "notes": "Co-hosts: Alex Cole and Jamie Ross",
+    "late": true,
+    "turns": [[0, "I'm Alex Cole."], [0, "Hi, Alex."], [1, "Hello."], [0, "Next topic. Jamie, you're leading the team."], [1, "I am."]],
+    "proposals": ["Speaker 0", "Speaker 1"],
+    "expected": ["Alex Cole", "Jamie Ross"]
+  },
+  {
+    "case": "a late address between two second-person sentences identifies the next voice",
+    "notes": "Co-hosts: Ana Lee and Simon Cole",
+    "late": true,
+    "turns": [[1, "You can do this, Simon. You know the drill."], [0, "Sure."]],
+    "proposals": ["Speaker 0", "Speaker 1"],
+    "expected": ["Simon Cole", "Speaker 1"]
+  },
+  {
+    "case": "an explicit host introduction is confirmed by a different speaker addressing them",
+    "notes": "",
+    "turns": [[0, "Welcome back. I'm your host, Sarah Grant."], [1, "Thanks, Sarah!"]],
+    "proposals": ["Speaker 0", "Speaker 1"],
+    "expected": ["Sarah Grant", "Speaker 1"]
+  },
+  {
+    "case": "a show roster alone cannot place rotating hosts on a promo",
+    "show": {"description": "Tous les matins, Thomas Dupont, Sophie Leroy et Claire Roy reçoivent un journaliste."},
+    "notes": "",
+    "turns": [[0, "An ad."], [1, "Another ad."], [2, "Je m'appelle Claire Roy."]],
+    "proposals": ["Thomas Dupont", "Sophie Leroy", "Speaker 2"],
+    "expected": ["Speaker 0", "Speaker 1", "Claire Roy"]
+  },
+  {
+    "case": "a Japanese guest announcement does not name the announcer",
+    "notes": "ゲスト：山田太郎",
+    "turns": [[0, "本日のゲストは山田太郎です。"]],
+    "proposals": ["Speaker 0"],
+    "expected": ["Speaker 0"]
+  },
+  {
+    "case": "a credited Chinese name must not match a longer name",
+    "notes": "主持人：林晓",
+    "turns": [[0, "我是林晓明。"]],
+    "proposals": ["Speaker 0"],
+    "expected": ["Speaker 0"]
+  },
+  {
+    "case": "an episode byline and sign-off can agree despite errors in both parts of a name",
+    "notes": "Neste episódio, Victor Boyadjian conversa com um convidado.",
+    "late": true,
+    "turns": [[0, "Eu sou Vitor Boiadjan e fico por aqui."]],
+    "proposals": ["Speaker 0"],
+    "expected": ["Victor Boyadjian"]
+  },
+  {
+    "case": "localized host and guest credits override incorrect names from show prose",
+    "notes": "Presentatie: Bram Endedijk\nGast: Merijn de Waal\nRedactie: Jan Vos",
+    "turns": [[0, "Ik ben Bram Ender Dijk. Marijn de Waal, welkom."], [1, "Dank je."]],
+    "proposals": ["Merijn de Waal", "Jan Vos"],
+    "expected": ["Bram Endedijk", "Merijn de Waal"]
+  },
+  {
+    "case": "late German signoff matches the person in a production credit",
+    "notes": "Moderation und Produktion: Carla Müller",
+    "turns": [[0, "Das war alles. Carla Müller ist mein Name. Tschüss!"]],
+    "proposals": ["Speaker 0"],
+    "expected": ["Carla Müller"],
+    "late": true
+  },
+  {
+    "case": "Greek host introduction can omit the credited middle initial",
+    "notes": "Παρουσίαση: Γιάννης Θ. Διαμαντής",
+    "turns": [[0, "Ακούτε το βήμα σήμερα. Είμαι ο Γιάννης Διαμαντής."]],
+    "proposals": ["Speaker 0"],
+    "expected": ["Γιάννης Θ. Διαμαντής"]
+  },
+  {
+    "case": "French host uses a unique credited surname with a transcription error",
+    "notes": "Présentation : Claire Leys",
+    "turns": [[0, "Bonjour à tous, je m'appelle Claire Less."]],
+    "proposals": ["Speaker 0"],
+    "expected": ["Claire Leys"]
+  },
+  {
+    "case": "a Portuguese guest credit excludes the profession and affiliation",
+    "notes": "Convidado: Fernando Abrucio, cientista político, professor da FGV",
+    "turns": [[0, "Eu sou Fernando Abruzio."]],
+    "proposals": ["Speaker 0"],
+    "expected": ["Fernando Abrucio"]
+  },
+  {
+    "case": "a first name alone cannot pick between similar surnames",
+    "notes": "Presented by: Claire Leys and Claire Lees",
+    "turns": [[0, "I'm Claire Less."]],
+    "proposals": ["Speaker 0"],
+    "expected": ["Speaker 0"]
+  },
+  {
+    "case": "an unambiguous English sign-off survives a split surname",
+    "notes": "Co-hosts: Priya Campbell and Sam Long",
+    "turns": [[0, "That's all. Priya Camp Bell signing off."]],
+    "proposals": ["Speaker 0"],
+    "expected": ["Priya Campbell"],
+    "late": true
+  },
+  {
+    "case": "a different full surname is not a first-name introduction",
+    "notes": "Host: Alex Miller",
+    "turns": [[0, "I'm Alex Williams."]],
+    "proposals": ["Speaker 0"],
+    "expected": ["Speaker 0"]
+  },
+  {
+    "case": "a credited person mentioned outside an introduction stays unknown",
+    "notes": "Special guest: Peter Yang",
+    "turns": [[0, "A quote from Peter Yang appeared in a newspaper."], [1, "Really?"]],
+    "proposals": ["Speaker 0", "Speaker 1"],
+    "expected": ["Speaker 0", "Speaker 1"]
+  },
+  {
+    "case": "an English panel handoff identifies the repeated name in a late greeting",
+    "notes": "",
+    "turns": [[0, "Joining us from Dallas is Henry Grant. What's up, Henry?"], [1, "Doing well."]],
+    "proposals": ["Speaker 0", "Speaker 1"],
+    "expected": ["Speaker 0", "Henry Grant"],
+    "late": true
+  },
+  {
+    "case": "an explicit speaker introduction in Chinese matches the credited name",
+    "notes": "主持人：林晓",
+    "turns": [[0, "大家好，我是林晓。"]],
+    "proposals": ["Speaker 0"],
+    "expected": ["林晓"]
+  },
+  {
+    "case": "Japanese guest credit requires a self-introduction",
+    "notes": "ゲスト：山田太郎",
+    "turns": [[0, "山田太郎です。"]],
+    "proposals": ["Speaker 0"],
+    "expected": ["山田太郎"]
+  },
+  {
     "case": "Spanish and German introductions retain credited spellings",
     "notes": "Hosts: Ana Torres, Lukas Weber",
     "turns": [[0, "Hola. Me llamo Ana Torres."], [1, "Ich bin Lukas Weber."]],

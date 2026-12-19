@@ -151,7 +151,7 @@ export function fmtTime(sec) {
     return `${h}:${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}`;
 }
 
-export function buildSpeakerPrompt(contextBlock, turns) {
+export function buildSpeakerPrompt(contextBlock, turns, evidence = new Map()) {
     const stats = new Map();
     turns.forEach((t, idx) => {
         const sp = Number(t.speaker);
@@ -169,6 +169,13 @@ export function buildSpeakerPrompt(contextBlock, turns) {
         lines.push(`- Speaker ${sp}: ${st.turns} turns, ${st.seconds.toFixed(1)}s talk time`);
     }
 
+    if (evidence.size) {
+        lines.push("\n## Introductions and exchanges");
+        for (const [i, at] of [...evidence].sort((a, b) => a[0] - b[0])) {
+            const t = turns[i];
+            lines.push("[" + i + "] Speaker " + t.speaker + ": " + t.text.slice(Math.max(0, at - 45), at + 160));
+        }
+    }
     lines.push("\n## Opening Turns");
     for (let i = 0; i < Math.min(20, turns.length); i++) {
         const t = turns[i];

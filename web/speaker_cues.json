@@ -1,0 +1,26 @@
+{
+  "host": [
+    "host", "hosts", "hosted by", "co-host", "co-hosts", "presenter", "presenters", "presented by", "anchor", "moderator",
+    "moderation", "moderation und produktion", "moderiert von", "présentation", "présenté par", "animé par",
+    "presenta", "presentación", "conduce", "conducción", "apresentação", "apresentador", "apresentadora",
+    "conduzione", "presentazione", "presentatie", "presentator", "prowadzenie", "prowadzi",
+    "παρουσίαση", "تقديم", "主持", "主持人", "主播", "司会", "パーソナリティ", "진행", "người dẫn"
+  ],
+  "guest": [
+    "guest", "guests", "special guest", "special guests", "interviewee", "gast", "gäste", "zu gast",
+    "invité", "invitée", "invités", "invitées", "invitado", "invitada", "invitados", "invitadas",
+    "convidado", "convidada", "convidados", "convidadas", "ospite", "ospiti", "gasten", "gość", "goście",
+    "καλεσμένος", "καλεσμένη", "καλεσμένοι", "ضيف", "ضيفة", "嘉宾", "嘉賓", "來賓", "来宾", "ゲスト", "출연", "게스트", "khách mời"
+  ],
+  "self": [
+    "I'm", "I’m", "I am", "my name is", "it is me,", "this has been", "this is",
+    "soy", "me llamo", "je suis", "je m'appelle", "je m’appelle", "ich bin", "mein Name ist",
+    "sono", "mi chiamo", "eu sou", "meu nome é", "ik ben", "mijn naam is", "nazywam się",
+    "είμαι ο", "είμαι η", "ονομάζομαι", "tôi là", "اسمي", "معكم", "我是", "大家好我是", "저는", "私は"
+  ],
+  "signoff": ["ist mein Name", "signing off", "here, signing off", "was your host", "でした", "です", "입니다"],
+  "address": [
+    "joined by", "joining us", "my guest", "our guest", "your host is", "take it away", "over to you", "thanks for joining", "thanks for having me", "thank you for joining", "welcome", "what's up",
+    "hallo", "willkommen", "bonjour", "bienvenue", "hola", "bienvenido", "bienvenida", "converso com", "bem-vindo", "welkom", "benvenuto", "benvenuta", "ευχαριστώ", "καλώς ήρθατε", "参加", "欢迎", "歡迎", "ゲスト", "안녕하세요"
+  ]
+}

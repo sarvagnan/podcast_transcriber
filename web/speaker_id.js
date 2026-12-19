@@ -1,6 +1,7 @@
 // Browser-side Stage 1 Speaker Identification wrapper spawning a dedicated Web Worker
 // so the LLM gets a clean WASM/WebGPU heap and releases 100% of memory upon terminate().
 
+import { speakerEvidence } from "./speaker_evidence.js";
 import { compactSpeakerPrompt } from "./speaker_prompts.js";
 import { speakerCandidates, resolveSpeakers } from "./speaker_names.js";
 import { buildSpeakerPrompt, formatContextBlock } from "./rss.js";
@@ -11,9 +12,10 @@ function speakerInputs(turns, context, doSpeakerId, modelId) {
     if (candidates.length) {
         contextBlock += "\n\n## RSS speaker candidates (use exact spelling)\n" + JSON.stringify(candidates);
     }
-    const userPrompt = doSpeakerId ? buildSpeakerPrompt(contextBlock, turns) : "";
+    const evidence = doSpeakerId ? speakerEvidence(turns) : null;
+    const userPrompt = doSpeakerId ? buildSpeakerPrompt(contextBlock, turns, evidence) : "";
     const alternatives = doSpeakerId && modelId.startsWith("webllm:")
-        ? [false, true].map(short => compactSpeakerPrompt(context, candidates, turns, short)) : [];
+        ? [false, true].map(short => compactSpeakerPrompt(context, candidates, turns, short, evidence)) : [];
     const speakerIds = doSpeakerId
         ? [...new Set(turns.map((t) => Number(t.speaker)).filter(id => id >= 0))].sort((a, b) => a - b)
         : [];

@@ -15,6 +15,20 @@ import speakers
 
 
 class Speakers(unittest.TestCase):
+    def test_late_exchange_and_signoff_keep_original_turn_numbers(self):
+        turns = [
+            {"speaker": i % 2, "start": i, "end": i + 1, "text": "Discussion. " * 50}
+            for i in range(53)
+        ]
+        turns[50]["text"] += "Joining us from London is Henry Grant. What's up, Henry?"
+        turns[51]["text"] = "Glad to be here."
+        turns[52]["text"] += "Carla Müller ist mein Name."
+        for short in (False, True):
+            prompt = speakers.build_prompt({}, turns, [], short)
+            self.assertRegex(prompt, r"\[50\] Speaker 0: .*Henry Grant")
+            self.assertIn("[51] Speaker 1: Glad to be here.", prompt)
+            self.assertRegex(prompt, r"\[52\] Speaker 0: .*Carla Müller ist mein Name")
+
     def test_recovered_names_require_matching_episode_and_turns(self):
         turn = {"speaker": 2, "start": 0, "end": 3, "text": "I'm Jamie Ross."}
         saved = {"turns": [turn]}

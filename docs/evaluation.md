@@ -14,6 +14,8 @@ Select **Recovered** to compare the original transcript with a successful CPU re
 
 Local recordings support direct seeking. Browser recordings are requested from the publisher only when you select **Load audio from publisher**. Expired links and changed ads can affect playback. Run the command without `--serve` to create a private, text-only copy in `runs/episode-review.html`. The copy contains the full transcripts and chapters. Keep it private.
 
+Speaker identification uses only the current transcript and feed. The browser and native pipeline share the role labels and phrases in [speaker_cues.json](../web/speaker_cues.json). They scan the entire episode for introductions, sign-offs and exchanges, keeping the original turn numbers when selecting short excerpts for the model. The resolver can use a unique feed spelling to correct a transcription error. A show description may list rotating hosts, so check that the episode supports each name. The shared [speaker cases](../tests/speaker-cases.json) cover ambiguous matches and voices that should stay numbered.
+
 ## Reviewing speaker changes by ear
 
 The single-episode and batch runners check for frozen speaker scores after speech recognition finishes. If all speaker scores repeat exactly below 0.30 for at least ten seconds with three or more word starts, the combine stage retries speaker separation once. Native runs retry on CPU, and Transformers runs use a fresh Transformers process. Speech recognition does not run again. A healthy retry replaces the speaker assignments for the whole episode because a new run can number voices differently. Its raw output is saved alongside the combined transcript as `combined_recovered.json` and `combined_recovered_probs.npy`. The original scores stay unchanged.

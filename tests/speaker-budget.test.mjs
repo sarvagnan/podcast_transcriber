@@ -1,6 +1,25 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { compactSpeakerPrompt, fittingPrompts, SPEAKER_OUTPUT_TOKENS } from "../web/speaker_prompts.js";
+import { speakerEvidence } from "../web/speaker_evidence.js";
+import { buildSpeakerPrompt } from "../web/rss.js";
+
+test("full and compact prompts retain late exchanges and sign-offs with original turn numbers", () => {
+    const turns = Array.from({ length: 53 }, (_, i) => ({
+        speaker: i % 2, start: i, end: i + 1, text: "Discussion. ".repeat(50),
+    }));
+    turns[50].text += "Joining us from London is Henry Grant. What's up, Henry?";
+    turns[51].text = "Glad to be here.";
+    turns[52].text += "Carla Müller ist mein Name.";
+    for (const prompt of [
+        buildSpeakerPrompt("", turns, speakerEvidence(turns)),
+        compactSpeakerPrompt({}, [], turns), compactSpeakerPrompt({}, [], turns, true),
+    ]) {
+        assert.match(prompt, /\[50\] Speaker 0: .*Henry Grant/);
+        assert.match(prompt, /\[51\] Speaker 1: Glad to be here/);
+        assert.match(prompt, /\[52\] Speaker 0: .*Carla Müller ist mein Name/);
+    }
+});
 
 test("compact speaker prompts retain credits and evidence from late speakers", () => {
     const turns = Array.from({ length: 40 }, (_, i) => ({

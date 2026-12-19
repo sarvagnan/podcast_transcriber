@@ -1,10 +1,9 @@
 import { publicTitle } from "./rss.js";
-
-export const fullIntro = /\b(?:I['’]m|I am|[Mm]y name is|[Ii]t is me,|[Ss]oy|[Mm]e llamo|[Jj]e suis|[Jj]e m[’']appelle|[Ii]ch bin|[Mm]ein Name ist|[Ss]ono|[Ee]u sou|[Ii]k ben|[Nn]azywam się) (?:your host[, ]+)?(?:Dr\. |Prof\. |Brigadier )?([A-Z][\p{L}’'-]+(?: [A-Z][\p{L}’'-]+){1,2})\b/u;
+import { speakerEvidence } from "./speaker_evidence.js";
 
 // Keep the feed credits and evidence for every voice when the full prompt
 // doesn't fit. A prefix cut would preferentially drop later speakers.
-export function compactSpeakerPrompt(context, candidates, turns, short = false) {
+export function compactSpeakerPrompt(context, candidates, turns, short = false, evidence = speakerEvidence(turns)) {
     const { show = {}, episode = {} } = context || {};
     const clip = (text, n) => String(text || "").replace(/https?:\/\/\S+/g, "")
         .replace(/\s+/g, " ").trim().slice(0, n);
@@ -16,28 +15,24 @@ export function compactSpeakerPrompt(context, candidates, turns, short = false) 
     if (!short) lines.push("Show description: " + clip(show.description, 350));
     lines.push("Episode notes: " + clip(episode.show_notes, short ? 250 : 1200), "## Speaker Summary");
     const voices = new Map();
-    const picked = new Set();
+    const picked = new Set(evidence.keys());
     turns.forEach((turn, i) => {
         const id = Number(turn.speaker);
         if (id < 0) return;
         if (!voices.has(id)) voices.set(id, { seconds: 0, first: i });
         const v = voices.get(id);
         v.seconds += Math.max(0, turn.end - turn.start);
-        if (v.named == null && fullIntro.test(turn.text)) v.named = i;
-        if (v.intro == null && /\b(i['’]m|i am|my name is|this is|joined by|welcome back)\b/i.test(turn.text)) v.intro = i;
         if (i < (short ? 3 : 10)) picked.add(i);
     });
     for (const [id, v] of voices) {
         lines.push(`Speaker ${id}: ${Math.round(v.seconds)}s`);
         picked.add(v.first);
-        if (v.named != null || v.intro != null) picked.add(v.named ?? v.intro);
         if (!short && v.first > 0 && turns[v.first - 1].speaker >= 0) picked.add(v.first - 1);
     }
     lines.push("## Excerpts in order");
     for (const i of [...picked].sort((a, b) => a - b)) {
         const { text, speaker } = turns[i];
-        const cue = text.match(fullIntro)?.index ?? text.search(/\b(i['’]m|i am|my name is|this is|joined by)\b/i);
-        const start = Math.max(0, cue - 45);
+        const start = Math.max(0, (evidence.get(i) ?? 0) - (short ? 24 : 45));
         const excerpt = clip(text.slice(start), short ? 90 : 200);
         const tail = !short && text.length > start + 200 && turns[i+1]?.speaker !== speaker
             ? " … " + clip(text.slice(-130), 130) : "";
