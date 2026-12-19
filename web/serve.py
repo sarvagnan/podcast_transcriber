@@ -7,7 +7,6 @@ Serves:
   /samples/               -> runs/podcasts/
   /api/native             -> player job controls (with --native)
   /api/v1/jobs            -> local client submission and status (with --native)
-  /api/directory          -> public podcast title search
 
 Sets COOP/COEP headers (credentialless) so SharedArrayBuffer + multithreaded WASM work
 alongside Hugging Face model downloads.
@@ -349,22 +348,6 @@ class Handler(SimpleHTTPRequestHandler):
             return self._send_json(500, {"error": "Could not save edits."})
         self._send_json(200, {"saved": True})
 
-    def _directory(self, term, country):
-        if (not isinstance(term, str) or not 2 <= len(term.strip()) <= 120 or "://" in term
-                or not isinstance(country, str) or not re.fullmatch("[a-z]{2}", country)):
-            return self._send_json(400, {"error": "Enter a podcast name."})
-        query = urllib.parse.urlencode(dict(term=term.strip(), country=country, media="podcast", entity="podcast", limit=12))
-        try:
-            with _connect("https://itunes.apple.com/search?" + query) as response:
-                if response.status in (403, 429):
-                    return self._send_json(429, {"error": "Directory busy. Try again later or paste the RSS feed."})
-                if response.status != 200:
-                    raise ValueError()
-                result = json.loads(response.read(1024 * 1024))
-                self._send_json(200, {"results": result["results"]})
-        except (PodcastError, OSError, KeyError, TypeError, ValueError, http.client.HTTPException):
-            self._send_json(502, {"error": "Search unavailable. Paste the RSS feed instead."})
-
     def do_POST(self):
         path = urlsplit(self.path).path
         match = re.fullmatch(r"/api/episodes/([^/]+)/edits", path)
@@ -372,7 +355,7 @@ class Handler(SimpleHTTPRequestHandler):
             return self._save_edits(unquote(match[1]))
         if path in ("/api/native", "/api/native/cancel", "/api/v1/jobs") and getattr(self.server, "jobs", None):
             return self._native_post(path, self.server.jobs)
-        if path not in ("/api/rss", "/api/audio", "/api/directory"):
+        if path not in ("/api/rss", "/api/audio"):
             return self._send_json(404, {"error": "Unknown endpoint."})
         if self.headers.get_content_type() != "application/json" or self.headers.get("Sec-Fetch-Site") == "cross-site":
             return self._send_json(403, {"error": "Use the local podcast player."})
@@ -380,10 +363,7 @@ class Handler(SimpleHTTPRequestHandler):
             length = int(self.headers.get("Content-Length", 0))
             if not 0 < length <= 32768:
                 raise ValueError
-            payload = json.loads(self.rfile.read(length))
-            if path == "/api/directory":
-                return self._directory(payload["term"], payload["country"])
-            url = payload["url"]
+            url = json.loads(self.rfile.read(length))["url"]
             if not isinstance(url, str) or not url.strip():
                 raise ValueError
         except (ValueError, KeyError, TypeError):

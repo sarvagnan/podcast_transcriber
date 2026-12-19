@@ -72,21 +72,6 @@ class NativePlayer(unittest.TestCase):
         code, job = self.call(path="/api/v1/jobs/" + slug)
         self.assertEqual((code, job["id"], job["state"]), (200, slug, "complete"))
 
-    def test_local_directory_is_fixed_and_validates_queries(self):
-        def lookup(term):
-            return self.call("POST", "/api/directory", json.dumps(dict(term=term, country="es")),
-                             **{"Content-Type": "application/json"})
-        with patch.object(serve, "_connect") as connect:
-            self.assertEqual(lookup("https://example.org/private")[0], 400)
-            connect.assert_not_called()
-            response = connect.return_value.__enter__.return_value
-            response.status = 429
-            self.assertEqual(lookup("News")[0], 429)
-            response.status = 200
-            response.read.return_value = b'{"results":[{"collectionName":"Test"}]}'
-            self.assertEqual(lookup("Noticias")[1]["results"][0]["collectionName"], "Test")
-            self.assertTrue(connect.call_args.args[0].startswith("https://itunes.apple.com/search?"))
-
     def test_bounds_and_interrupted_upload(self):
         for body in (b"", self.meta, b"?" * (len(self.meta) + 1)):
             self.assertEqual(self.call("POST", body=body)[0], 400)

@@ -14,13 +14,21 @@ const fs = require("node:fs/promises");
         page.setDefaultTimeout(6500);
         await page.route("**/*",async route=>{
             const r=route.request(), url=new URL(r.url());
-            if(url.pathname.endsWith("/api/directory")) {
-                if (r.postDataJSON().term === "Busy") {
-                    return route.fulfill({status:429,json:{error:"Directory busy. Try again later or paste the RSS feed."}});
+            if(url.origin==="https://itunes.apple.com" && url.pathname==="/search") {
+                assert.equal(r.method(), "GET");
+                assert.equal(url.searchParams.get("media"), "podcast");
+                assert.equal(url.searchParams.get("entity"), "podcast");
+                assert.equal(url.searchParams.get("limit"), "12");
+                assert.match(url.searchParams.get("country") || "", /^[a-z]{2}$/);
+                if (url.searchParams.get("term") === "Busy") {
+                    return route.fulfill({status:429,headers:{"Access-Control-Allow-Origin":"*"},body:""});
                 }
-                return route.fulfill({json:{results:[
-                    {collectionName:"Hidden"}, {collectionName:"News",artistName:"Test studio",feedUrl:"https://example.org/news"}
-                ]}});
+                return route.fulfill({
+                    headers:{"Access-Control-Allow-Origin":"*","Content-Type":"text/javascript; charset=utf-8"},
+                    body:JSON.stringify({results:[
+                        {collectionName:"Hidden"}, {collectionName:"News",artistName:"Test studio",feedUrl:"https://example.org/news"}
+                    ]}),
+                });
             }
             if(url.pathname.endsWith("/api/rss")) return route.fulfill({body:'<rss><channel><language>fr-CA</language><title>News</title><item><title>Matin</title><enclosure url="https://example.org/episode.mp3" type="audio/mpeg"/></item></channel></rss>'});
             if(url.origin!==base.origin) return route.abort();

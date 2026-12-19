@@ -202,18 +202,34 @@ export function setupFeed({ setBusy, transcribe, recent, play }) {
             shows.textContent = "Enter at least two characters to search.";
             return;
         }
+        const code = country.value.trim().toLowerCase();
+        if (!/^[a-z]{2}$/.test(code)) {
+            shows.textContent = "Enter a two-letter country code.";
+            country.focus();
+            return;
+        }
         shows.textContent = "Searching…";
         results.hidden = true;
         status("");
         setBusy(true);
         try {
-            const response = await fetch(new URL("./api/directory",import.meta.url), {
-                method:"POST", headers:{"Content-Type":"application/json"}, credentials:"omit",
-                body:JSON.stringify({term:query,country:country.value.toLowerCase()}), signal:AbortSignal.timeout(30000),
+            const params = new URLSearchParams({
+                term: query, country: code, media: "podcast", entity: "podcast", limit: "12",
             });
+            const response = await fetch("https://itunes.apple.com/search?" + params, {
+                credentials: "omit", referrerPolicy: "no-referrer", signal: AbortSignal.timeout(15000),
+            });
+            if ([403, 429].includes(response.status)) {
+                shows.textContent = "Directory busy. Try again later or paste the RSS feed.";
+                return;
+            }
+            if (!response.ok) {
+                shows.textContent = "Directory unavailable. Paste the RSS feed instead.";
+                return;
+            }
             const payload = await response.json().catch(() => null);
-            if (!response.ok || !Array.isArray(payload?.results)) {
-                shows.textContent = payload?.error || "Search unavailable. Try again or paste an RSS feed.";
+            if (!Array.isArray(payload?.results)) {
+                shows.textContent = "Invalid directory response. Try a direct RSS feed.";
                 return;
             }
             shows.replaceChildren();
