@@ -5,16 +5,18 @@
   & > details.card > summary { font-family: var(--body-font); font-weight: 550 }
   & > details.card > summary::marker { color: var(--muted) }
   & > details.card[open] > :not(summary) { margin-top: 15px }
-  #feed-form label { display: block; font: 600 20px/1.3 var(--heading); letter-spacing: -.025em; margin-bottom: 12px }
-  #feed-form .row { flex-wrap: nowrap }
-  #rss-url, #episode-search {
-    font: 400 15px var(--body-font); background: var(--paper); border-radius: 10px;
+  #feed-card form label { display: block; font: 600 20px/1.3 var(--heading); letter-spacing: -.025em; margin-bottom: 12px }
+  #feed-card form .row { flex-wrap: nowrap }
+  #feed-card form input, #episode-search {
+    font: 400 16px var(--body-font); background: var(--paper); border-radius: 10px;
     border: 1px solid var(--line); padding: 0 13px; min-height: 46px; color: var(--ink)
   }
-  #rss-url { width: 100% }
-  #rss-url:focus, #episode-search:focus { outline: 2px solid var(--primary); outline-offset: -1px }
-  #fetch-rss-btn { min-height: 46px; padding-inline: 20px; border-radius: 24px; white-space: nowrap }
+  #show-search, #rss-url { flex: 1; min-width: 0 }
+  #feed-card #country { flex: 0 0 56px; padding: 0 6px; text-align: center; text-transform: uppercase }
+  #feed-card form input:focus, #episode-search:focus { outline: 2px solid var(--primary); outline-offset: -1px }
+  #feed-card form .primary { flex: 0 0 112px; min-height: 46px; border-radius: 24px; white-space: nowrap }
   #feed-card p, #feed-results p { margin: 0 }
+  #feed-card form .muted { margin-top: 8px }
   .episode-toolbar, .show-header, #download-panel { display: flex; gap: 12px; align-items: center }
   .episode-toolbar, #download-panel { justify-content: space-between }
   #feed-message { font-size: 14px; color: var(--muted) }
@@ -46,12 +48,11 @@
   @media(max-width: 520px) {
     & > header h1 { font-size: 23px; gap: 8px }
     & > header h1::before { width: 26px; height: 26px }
-    #feed-form .row { flex-wrap: wrap }
-    #rss-url { flex-basis: 100% }
-    #fetch-rss-btn { width: 100% }
+    #feed-card form .row { flex-wrap: wrap }
+    #feed-card form .primary { flex-basis: 100% }
     #episode-list > button { padding-inline: 0; gap: 7px }
     #episode-list .transcribe { font-size: 12px; gap: 3px }
-    #episode-search, #rss-url { font-size: 16px }
+    #episode-search { font-size: 16px }
   }
 }
 
@@ -76,13 +77,6 @@
     .replay strong { grid-column: 2 }
   }
 }
-#directory label { display: block; font: 600 20px var(--heading); margin-bottom: 12px }
-#directory .row { flex-wrap: nowrap }
-#directory input { font-size: 16px; background: var(--paper); color: var(--ink); border-radius: 10px; border: 1px solid var(--line); min-height: 44px; padding: 0 10px }
-#directory #show-search { width: 100%; min-width: 0 }
-#directory #country { width: 54px; text-align: center; text-transform: uppercase }
-#directory .primary { min-height: 44px; border-radius: 24px; padding-inline: 18px }
-#directory .muted { margin-top: 7px }
 #show-results:not(:empty) { margin: 12px 0; overflow: auto; max-height: 320px; font-size: 14px }
 #show-results button { width: 100%; display: block; text-align: left; border: none; border-bottom: 1px solid var(--line); padding: 11px }
 #show-results button:hover { background: var(--wash) }

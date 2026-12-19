@@ -14,14 +14,43 @@ const fs = require("node:fs/promises");
         page.setDefaultTimeout(6500);
         await page.route("**/*",async route=>{
             const r=route.request(), url=new URL(r.url());
-            if(url.pathname.endsWith("/api/directory")) return route.fulfill({json:{results:[
-                {collectionName:"Hidden"}, {collectionName:"News",artistName:"Test studio",feedUrl:"https://example.org/news"}
-            ]}});
+            if(url.pathname.endsWith("/api/directory")) {
+                if (r.postDataJSON().term === "Busy") {
+                    return route.fulfill({status:429,json:{error:"Directory busy. Try again later or paste the RSS feed."}});
+                }
+                return route.fulfill({json:{results:[
+                    {collectionName:"Hidden"}, {collectionName:"News",artistName:"Test studio",feedUrl:"https://example.org/news"}
+                ]}});
+            }
             if(url.pathname.endsWith("/api/rss")) return route.fulfill({body:'<rss><channel><language>fr-CA</language><title>News</title><item><title>Matin</title><enclosure url="https://example.org/episode.mp3" type="audio/mpeg"/></item></channel></rss>'});
             if(url.origin!==base.origin) return route.abort();
             return route.continue();
         });
         await page.goto(base.href);
+        await page.evaluate(() => document.fonts.ready);
+        for (const width of [970, 521, 520, 320, 390]) {
+            await page.setViewportSize({width,height:820});
+            const [term, country, search, rss, load] = await page.locator("#feed-card form .row > *").evaluateAll(
+                elements => elements.map(el => el.getBoundingClientRect().toJSON()));
+            assert.equal(search.height, term.height);
+            assert.equal(search.height, load.height);
+            assert.equal(search.left, load.left);
+            assert.equal(search.right, load.right);
+            assert.equal(term.top, country.top);
+            assert.equal(term.left, rss.left);
+            assert.ok(search.right <= width);
+            if (width > 520) {
+                assert.equal(search.top, term.top);
+                assert.equal(country.right, rss.right);
+            } else {
+                assert.ok(search.top >= term.bottom);
+                assert.equal(search.left, term.left);
+                assert.equal(search.right, country.right);
+            }
+        }
+        await page.fill("#show-search","Busy");
+        await page.press("#show-search","Enter");
+        await page.getByText("Directory busy. Try again later or paste the RSS feed.", {exact:true}).waitFor();
         await page.fill("#show-search","News");
         await page.click("#directory button");
         await page.click("#show-results button");

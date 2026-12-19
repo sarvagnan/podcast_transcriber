@@ -86,21 +86,21 @@
     <form id="directory">
       <label for="show-search">Find a podcast</label>
       <div class="row">
-        <input id="show-search" type="search" placeholder="Search by show name" maxlength="120" required minlength="2">
+        <input id="show-search" type="search" placeholder="Podcast name" maxlength="120" required minlength="2">
         <input id="country" aria-label="Store country code" title="Two-letter Apple Podcasts country code" value="US" maxlength="2" pattern="[a-zA-Z]{2}" required>
         <button type="submit" class="primary">Search</button>
       </div>
-      <p class="muted">Search Apple Podcasts by country, or paste an RSS feed below.</p>
+      <p class="muted">Search Apple Podcasts using a two-letter country code.</p>
       <div id="show-results" aria-live="polite"></div>
     </form>
     <form id="feed-form" novalidate>
       <label for="rss-url">Podcast RSS feed</label>
       <div class="row">
-        <input type="url" id="rss-url" placeholder="Paste a podcast RSS feed URL" autocomplete="off" spellcheck="false" required>
+        <input type="url" id="rss-url" placeholder="Paste an RSS feed URL" autocomplete="off" spellcheck="false" required>
         <button class="primary" id="fetch-rss-btn" type="submit">Load feed</button>
       </div>
+      <p class="muted" id="feed-hint">Choose an episode to transcribe it in your browser.</p>
     </form>
-    <p class="muted" id="feed-hint">Choose an episode to transcribe it in your browser.</p>
     <div class="row" id="language-choice">
       <label for="speech-language">Audio language</label>
       <select id="speech-language">

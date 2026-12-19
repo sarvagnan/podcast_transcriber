@@ -198,7 +198,10 @@ export function setupFeed({ setBusy, transcribe, recent, play }) {
             shows.replaceChildren();
             return loadFeed();
         }
-        if (query.length < 2) return;
+        if (query.length < 2) {
+            shows.textContent = "Enter at least two characters to search.";
+            return;
+        }
         shows.textContent = "Searching…";
         results.hidden = true;
         status("");
@@ -208,17 +211,20 @@ export function setupFeed({ setBusy, transcribe, recent, play }) {
                 method:"POST", headers:{"Content-Type":"application/json"}, credentials:"omit",
                 body:JSON.stringify({term:query,country:country.value.toLowerCase()}), signal:AbortSignal.timeout(30000),
             });
-            const payload = await response.json();
-            if (!response.ok) throw new Error(payload.error);
+            const payload = await response.json().catch(() => null);
+            if (!response.ok || !Array.isArray(payload?.results)) {
+                shows.textContent = payload?.error || "Search unavailable. Try again or paste an RSS feed.";
+                return;
+            }
             shows.replaceChildren();
             const seen = new Set();
             for (const show of payload.results) {
-                if (!/^https:\/\//i.test(show.feedUrl) || seen.has(show.feedUrl)) continue;
+                if (!/^https:\/\//i.test(show?.feedUrl) || seen.has(show.feedUrl)) continue;
                 seen.add(show.feedUrl);
                 const choice = document.createElement("button");
                 choice.type = "button";
                 choice.innerHTML = "<b></b><small></small>";
-                choice.firstChild.textContent = show.collectionName || show.trackName;
+                choice.firstChild.textContent = show.collectionName || show.trackName || show.feedUrl;
                 choice.lastChild.textContent = [show.artistName,show.trackCount && show.trackCount + " episodes"].filter(Boolean).join(" · ");
                 choice.onclick = () => {
                     input.value = show.feedUrl;
@@ -230,7 +236,8 @@ export function setupFeed({ setBusy, transcribe, recent, play }) {
             }
             if (!shows.childElementCount) shows.textContent = "No public feeds found. Try another country or paste an RSS link.";
         } catch (err) {
-            shows.textContent = err.message + " Try a direct RSS feed.";
+            shows.textContent = err.name === "TimeoutError" ? "Search timed out. Try again or paste an RSS feed." :
+                "Search unavailable. Check your connection or paste an RSS feed.";
         } finally { setBusy(false); }
     };
     term.oninput = country.oninput = () => shows.replaceChildren();

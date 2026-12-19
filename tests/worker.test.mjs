@@ -176,6 +176,7 @@ test("directory proxy limits queries to Apple Podcasts and handles throttling", 
     upstream(t,async (url,opts)=>{
         const u=new URL(url);
         assert.equal(u.hostname,"itunes.apple.com");
+        assert.equal(opts.redirect, "manual"); // Workers rejects the browser's "error" mode.
         assert.equal(u.searchParams.get("term"),"Hoy en EL PAÍS");
         assert.equal(u.searchParams.get("country"),"es");
         assert.equal(opts.headers.Cookie,undefined);
@@ -185,4 +186,23 @@ test("directory proxy limits queries to Apple Podcasts and handles throttling", 
     const result=await worker.fetch(req("Hoy en EL PAÍS"),env);
     assert.equal((await result.json()).results[0].collectionName,"Hoy");
     assert.equal((await worker.fetch(req("Hoy en EL PAÍS"),env)).status,429);
+});
+
+test("directory redirects and upstream failures give search-specific errors", async t => {
+    const failures = [
+        () => Response.redirect("https://example.org/other"),
+        () => Response.json({ results: null }),
+        () => new Response("unavailable"),
+        () => { throw new DOMException("Timed out", "TimeoutError"); },
+    ];
+    upstream(t, async () => failures.shift()());
+    for (const status of [502, 502, 502, 504]) {
+        const req = new Request(base + "/api/directory", {
+            method: "POST", headers: { Origin: origin, "Content-Type": "application/json" },
+            body: JSON.stringify({ term: "Planet Money", country: "us" }),
+        });
+        const response = await worker.fetch(req, env);
+        assert.equal(response.status, status);
+        assert.match((await response.json()).error, /directory|search/i);
+    }
 });
