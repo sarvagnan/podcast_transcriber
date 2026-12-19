@@ -1,5 +1,5 @@
 import { publicTitle } from "./rss.js";
-import { creditLine, fullIntro, signOff, introducesCreditedName } from "./speaker_evidence.js";
+import { creditLine, fullIntro, signOff, introducesCreditedName, vocativeVotes } from "./speaker_evidence.js";
 
 // Keep the feed spelling for display. Normalize only for comparison.
 const key = name => name.normalize("NFKD").replace(/\p{M}/gu, "").toLowerCase()
@@ -399,7 +399,7 @@ export function resolveSpeakers(rows, people, turns, context = {}) {
                 continue;
             }
             if (credited.includes(name) && before.endsWith(", ") &&
-                    (after === first + "?" || (after.startsWith(first + " you ") && /\byou\b/.test(before.slice(-70))))) {
+                    (after === first + "?" || (after.length <= 140 && after.startsWith(first + " you ") && /\byou\b/.test(before.slice(-70))))) {
                 record(other, name, 3, i);
                 continue;
             }
@@ -422,6 +422,23 @@ export function resolveSpeakers(rows, people, turns, context = {}) {
             }
         }
     });
+    // Aggregate direct vocative addresses to uniquely credited first names across the episode.
+    const { votes: vocVotes, addressedBy: vocBy } = vocativeVotes(turns, people);
+    for (const [name, table] of vocVotes) {
+        const selfAddr = vocBy.get(name) || new Map();
+        const ranked = [...table.entries()]
+            .filter(([id, info]) => {
+                const outgoing = selfAddr.get(id) || 0;
+                return outgoing === 0 || info.weight >= outgoing * 3;
+            })
+            .sort((a, b) => b[1].weight - a[1].weight);
+        if (!ranked.length) continue;
+        const [topId, topInfo] = ranked[0];
+        const runnerWeight = ranked[1]?.[1].weight || 0;
+        if (ranked.length === 1 || (topInfo.weight >= 2 && topInfo.weight >= runnerWeight * 2)) {
+            record(topId, name, 3, topInfo.index);
+        }
+    }
     const episodeCredits = key([show.author, context?.episode?.author, context?.episode?.title,
         context?.episode?.show_notes, ...(show.people || []).map(p => p.name),
         ...(context?.episode?.people || []).map(p => p.name)].join(" "));

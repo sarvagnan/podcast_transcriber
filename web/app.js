@@ -759,6 +759,7 @@ async function runPipeline(cover = "", id = null) {
         const modelId = $("llm-model").value;
         const llmOptions = {
             context: state.context || { show: {}, episode: {} },
+            publishedChapters: state.chapterSource ? state.chapters : [],
             signal: controller.signal,
             modelId,
             onProgress: (msg, frac) => {

@@ -1,9 +1,25 @@
-import { publicTitle } from "./rss.js";
-import { speakerEvidence } from "./speaker_evidence.js";
+import { fmtTime, publicTitle } from "./rss.js";
+import { speakerEvidence, uniqueCreditedFirsts } from "./speaker_evidence.js";
+
+function chapterCreditSummary(chapters, candidates) {
+    if (!Array.isArray(chapters) || !chapters.length) return [];
+    const firsts = uniqueCreditedFirsts(candidates);
+    if (!firsts.length) return [];
+    const matched = [];
+    for (const ch of chapters) {
+        const title = String(ch?.title || "").trim();
+        if (!title) continue;
+        if (firsts.some(({ first }) => new RegExp(`(?<![\\p{L}\\p{N}_])${first.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\p{L}\\p{N}_])`, "u").test(title))) {
+            matched.push(ch);
+            if (matched.length >= 5) break;
+        }
+    }
+    return matched;
+}
 
 // Keep the feed credits and evidence for every voice when the full prompt
 // doesn't fit. A prefix cut would preferentially drop later speakers.
-export function compactSpeakerPrompt(context, candidates, turns, short = false, evidence = speakerEvidence(turns)) {
+export function compactSpeakerPrompt(context, candidates, turns, short = false, evidence = speakerEvidence(turns, candidates), chapters = []) {
     const { show = {}, episode = {} } = context || {};
     const clip = (text, n) => String(text || "").replace(/https?:\/\/\S+/g, "")
         .replace(/\s+/g, " ").trim().slice(0, n);
@@ -12,10 +28,18 @@ export function compactSpeakerPrompt(context, candidates, turns, short = false, 
         "Episode: " + clip(episode.title, 150),
         "RSS speaker candidates: " + candidates.map(p => `${p.name} (${p.role})`).join(", "),
     ];
+    const notedChapters = chapterCreditSummary(chapters, candidates);
+    if (notedChapters.length) {
+        lines.push("Published chapters: " + notedChapters.map(c => `${fmtTime(c.startTime)} ${clip(c.title, 60)}`).join("; "));
+    }
     if (!short) lines.push("Show description: " + clip(show.description, 350));
     lines.push("Episode notes: " + clip(episode.show_notes, short ? 250 : 1200), "## Speaker Summary");
     const voices = new Map();
     const picked = new Set(evidence.keys());
+    for (const ch of notedChapters) {
+        const idx = turns.findIndex(t => Number(t.speaker) >= 0 && Number(t.end) >= Number(ch.startTime));
+        if (idx >= 0) picked.add(idx);
+    }
     turns.forEach((turn, i) => {
         const id = Number(turn.speaker);
         if (id < 0) return;

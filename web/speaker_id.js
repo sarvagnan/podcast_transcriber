@@ -6,16 +6,16 @@ import { compactSpeakerPrompt } from "./speaker_prompts.js";
 import { speakerCandidates, resolveSpeakers } from "./speaker_names.js";
 import { buildSpeakerPrompt, formatContextBlock } from "./rss.js";
 
-function speakerInputs(turns, context, doSpeakerId, modelId) {
+function speakerInputs(turns, context, doSpeakerId, modelId, chapters = []) {
     const candidates = doSpeakerId ? speakerCandidates(context) : [];
     let contextBlock = formatContextBlock(context);
     if (candidates.length) {
         contextBlock += "\n\n## RSS speaker candidates (use exact spelling)\n" + JSON.stringify(candidates);
     }
-    const evidence = doSpeakerId ? speakerEvidence(turns) : null;
+    const evidence = doSpeakerId ? speakerEvidence(turns, candidates) : null;
     const userPrompt = doSpeakerId ? buildSpeakerPrompt(contextBlock, turns, evidence) : "";
     const alternatives = doSpeakerId && modelId.startsWith("webllm:")
-        ? [false, true].map(short => compactSpeakerPrompt(context, candidates, turns, short, evidence)) : [];
+        ? [false, true].map(short => compactSpeakerPrompt(context, candidates, turns, short, evidence, chapters)) : [];
     const speakerIds = doSpeakerId
         ? [...new Set(turns.map((t) => Number(t.speaker)).filter(id => id >= 0))].sort((a, b) => a - b)
         : [];
@@ -26,6 +26,7 @@ function speakerInputs(turns, context, doSpeakerId, modelId) {
 export function runLlmTasksInBrowser({
     turns,
     context,
+    publishedChapters = [],
     doSpeakerId = true,
     chapterPrompts = [],
     finalInputs,
@@ -42,7 +43,7 @@ export function runLlmTasksInBrowser({
     onLog,
 }) {
     signal?.throwIfAborted();
-    const initial = speakerInputs(turns, context, doSpeakerId, modelId);
+    const initial = speakerInputs(turns, context, doSpeakerId, modelId, publishedChapters);
     const { candidates } = initial;
     return new Promise((resolve, reject) => {
         const worker = new Worker(new URL("./llm_worker.js", import.meta.url), { type: "module" });
@@ -95,7 +96,7 @@ export function runLlmTasksInBrowser({
             finalInputs.then(final => {
                 turns = final.turns;
                 worker.postMessage({ final: {
-                    ...speakerInputs(turns, context, doSpeakerId, modelId),
+                    ...speakerInputs(turns, context, doSpeakerId, modelId, publishedChapters),
                     adPrompts: final.adPrompts, recovery: final.recovery,
                 } });
             }).catch(err => { cleanup(); reject(err); });

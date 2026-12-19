@@ -2,6 +2,8 @@
 
 import json
 import re
+import unicodedata
+from collections import Counter, defaultdict
 from pathlib import Path
 
 CUES = json.loads((Path(__file__).resolve().parents[1] / "web" / "speaker_cues.json").read_text(encoding="utf-8"))
@@ -50,6 +52,118 @@ ADDRESS = re.compile(r"(?<!\w)" + alternatives(CUES["address"]) + r"(?!\w)")
 DIRECT = re.compile(r"(?:^|[.!?]\s+)[A-Z][\w’'-]+, (?:you|what|how|why|can|do|tell)\b|, [A-Z][\w’'-]+\?$")
 GREETING = re.compile(r"(?:^|[.!?]\s+)(?:Hello|Hey|Hi|Thanks),? [A-Z][\w’'-]+")
 SUFFIX = re.compile(r"[\u3400-\u9fff\uac00-\ud7a3]{2,12}(?:です|でした|입니다)")
+VOCATIVE_STOP_BEFORE = re.compile(
+    r"\b(?:and|or|of|by|about|with|from|like|for|to|as|than|in|on|at|called|named|say|says|said|saying|ask|asked|asking|told|tells|went|go|goes)$",
+    re.I,
+)
+VOCATIVE_ALLOWED_PHRASE = re.compile(r"\b(?:for you|to you|with you|about you|thank you|thanks to you)$", re.I)
+VOCATIVE_SECOND_PERSON = re.compile(
+    r"\b(?:to your point|your point|as you (?:said|were saying|mentioned)|like you (?:said|were saying)|"
+    r"you were saying|for you|to you|with you|agree with you|thank you|hear you|commend you|apologize)$",
+    re.I,
+)
+VOCATIVE_LEAD_IN = re.compile(
+    r"^(?:(?:and|but|so|well|now|hey|oh|ok|okay|all right|alright|uh|um|yeah|yes|no|wait|look|listen|actually|honestly)[,\s]+)*$",
+    re.I,
+)
+VOCATIVE_FOLLOW = re.compile(
+    r"^,\s+(?:you|you['’]re|you['’]ve|you['’]ll|you['’]d|what|how|why|can|could|do|did|don['’]t|tell|are|have|would|where|when|right)\b",
+    re.I,
+)
+
+
+def _norm_key(text):
+    return " ".join(
+        "".join(
+            c
+            for c in unicodedata.normalize("NFKD", str(text or "").casefold())
+            if not unicodedata.combining(c) and c not in ".'’"
+        ).split()
+    )
+
+
+def unique_credited_firsts(candidates=None):
+    counts = Counter()
+    entries = []
+    for p in candidates or []:
+        name = str((p or {}).get("name") or "").strip()
+        raw_first = name.split()[0] if name else ""
+        k = _norm_key(raw_first)
+        if len(k) < 3 or not re.fullmatch(r"[A-ZÀ-ÖØ-ÞĀ-ŽΑ-ΩΆΈΉΊΌΎΏА-Я][\w’'-]{2,}", raw_first):
+            continue
+        counts[k] += 1
+        entries.append((raw_first, k, name))
+    return [(first, k, name) for first, k, name in entries if counts[k] == 1]
+
+
+def find_vocative_hit(text, raw_first):
+    pattern = re.compile(r"(?<!\w)" + re.escape(raw_first) + r"(?![\w’'])")
+    for m in pattern.finditer(text):
+        idx, end = m.start(), m.end()
+        before, after = text[:idx], text[end:]
+        if re.search(r",\s+$", before) and re.match(r"^[.!?](?:\s|$|[\"'”’)\]])", after):
+            pre_comma = re.sub(r",\s+$", "", before).strip()
+            lw_match = re.search(r"[\w’'-]+$", pre_comma)
+            last_word = lw_match.group(0) if lw_match else ""
+            is_cap_name = bool(last_word) and last_word[0].isupper() and last_word.upper() not in ("I", "OK", "FYI", "OMG")
+            if not last_word or is_cap_name:
+                continue
+            if VOCATIVE_STOP_BEFORE.search(pre_comma) and not VOCATIVE_ALLOWED_PHRASE.search(pre_comma):
+                continue
+            return idx, end
+        if re.search(r",\s+$", before) and re.match(r"^,(?:\s|$)", after):
+            pre_comma = re.sub(r",\s+$", "", before).strip()
+            if VOCATIVE_SECOND_PERSON.search(pre_comma):
+                return idx, end
+        if VOCATIVE_FOLLOW.match(after):
+            sentence_start = max(before.rfind("."), before.rfind("!"), before.rfind("?"))
+            lead = before[sentence_start + 1 :].strip()
+            if VOCATIVE_LEAD_IN.match(lead):
+                return idx, end
+    return None
+
+
+def vocative_votes(turns, candidates=None):
+    firsts = unique_credited_firsts(candidates)
+    votes = defaultdict(dict)
+    addressed_by = defaultdict(Counter)
+    hits = []
+    if not firsts:
+        return votes, addressed_by, hits
+    for i, turn in enumerate(turns):
+        sp = int(turn["speaker"])
+        if sp < 0:
+            continue
+        text = turn.get("text") or ""
+        prev = int(turns[i - 1]["speaker"]) if i > 0 else -1
+        nxt = int(turns[i + 1]["speaker"]) if i + 1 < len(turns) else -1
+        for first, _, name in firsts:
+            if first not in text:
+                continue
+            hit = find_vocative_hit(text, first)
+            if not hit:
+                continue
+            idx, end = hit
+            addressed_by[name][sp] += 1
+            target, weight = -1, 0
+            if prev >= 0 and prev == nxt and prev != sp:
+                target, weight = prev, 2
+            else:
+                near_end = len(text) - end <= 140
+                near_start = idx <= 140
+                if near_end and not near_start and nxt >= 0 and nxt != sp:
+                    target, weight = nxt, 1
+                elif near_start and not near_end and prev >= 0 and prev != sp:
+                    target, weight = prev, 1
+                elif near_end and nxt >= 0 and nxt != sp and (prev < 0 or prev == sp):
+                    target, weight = nxt, 1
+                elif near_start and prev >= 0 and prev != sp and (nxt < 0 or nxt == sp):
+                    target, weight = prev, 1
+            hits.append((i, idx, sp, name, target, weight))
+            if target >= 0 and weight > 0:
+                cur_w, cur_i = votes[name].get(target, (0, i))
+                votes[name][target] = (cur_w + weight, cur_i)
+    return votes, addressed_by, hits
 
 
 def introduces_credited_name(text, name):
@@ -66,7 +180,7 @@ def introduces_credited_name(text, name):
     ) is not None
 
 
-def speaker_evidence(turns):
+def speaker_evidence(turns, candidates=None):
     """Find a self-introduction and an exchange per voice, keeping the original turn numbers."""
     introductions, exchanges = {}, {}
     for i, turn in enumerate(turns):
@@ -93,6 +207,18 @@ def speaker_evidence(turns):
     for _, i, at in exchanges.values():
         picks[i] = at
         picks.setdefault(i + 1, 0)
+    _, _, vhits = vocative_votes(turns, candidates)
+    by_name = {}
+    for i, at, sp, name, target, weight in vhits:
+        score = weight or 0.5
+        if name not in by_name or score > by_name[name][0]:
+            by_name[name] = (score, i, at, target)
+    for _, i, at, target in by_name.values():
+        picks.setdefault(i, at)
+        if i + 1 < len(turns) and int(turns[i + 1]["speaker"]) == target:
+            picks.setdefault(i + 1, 0)
+        elif i > 0 and int(turns[i - 1]["speaker"]) == target:
+            picks.setdefault(i - 1, 0)
     for _, i, at in introductions.values():
         picks[i] = at
     return picks

@@ -56,3 +56,27 @@ test("compact prompts prefer a full self-introduction over an earlier generic cu
         assert.match(compactSpeakerPrompt({}, [], turns, short), /I'm Alex Lee/);
     }
 });
+
+test("compact prompts include credited vocatives and published chapters mentioning credited names", () => {
+    const turns = Array.from({ length: 45 }, (_, i) => ({
+        speaker: i % 3, start: i * 10, end: (i + 1) * 10, text: "Topic talk. ".repeat(30),
+    }));
+    turns[0].text = "I'm stressed. Let me tell you why.";
+    turns[39].text = "It really broke everything.";
+    turns[40].text = "I agree with you, Casey. That was rough.";
+    turns[41].text = "Right, totally.";
+    const candidates = [
+        { name: "Marco Example", role: "host" },
+        { name: "Casey Sample", role: "host" },
+        { name: "John Demo", role: "host" },
+    ];
+    const chapters = [
+        { startTime: 0, title: "Casey's stressed" },
+        { startTime: 200, title: "General news" },
+    ];
+    for (const short of [false, true]) {
+        const prompt = compactSpeakerPrompt({}, candidates, turns, short, undefined, chapters);
+        assert.match(prompt, /Published chapters: 0:00:00 Casey's stressed/);
+        assert.match(prompt, /\[40\] Speaker 1: .*I agree with you, Casey/);
+    }
+});

@@ -464,5 +464,56 @@
     "turns": [[0, "So welcome, Kylie Example."], [1, "Hello, everyone."]],
     "proposals": ["Speaker 0", "Speaker 1"],
     "expected": ["Speaker 0", "Kylie"]
+  },
+  {
+    "case": "sandwiched conversational vocatives identify credited co-hosts without formal introductions",
+    "late": true,
+    "show": {"author": "Marco Example, Casey Sample, John Demo"},
+    "notes": "",
+    "turns": [
+      [0, "That server setup was wild."],
+      [1, "I agree with you, Casey. It never should have broken."],
+      [0, "Exactly."],
+      [1, "Hold on, let me check that."],
+      [2, "Well, it's driving me crazy, Marco. Nobody tests this."],
+      [1, "I know!"],
+      [2, "Anyway, let's move on."],
+      [0, "The Mac is gone, John. Sorry to break it to you."],
+      [2, "I refuse to accept that."]
+    ],
+    "proposals": ["Speaker 0", "Speaker 1", "Speaker 2"],
+    "expected": ["Casey Sample", "Marco Example", "John Demo"]
+  },
+  {
+    "case": "mid-monologue mention does not hijack next speaker while sandwiched parenthetical vocatives resolve co-hosts",
+    "late": true,
+    "show": {"author": "Marco Example, Casey Sample, John Demo"},
+    "notes": "",
+    "turns": [
+      [0, "Opening point about assistants."],
+      [2, "Well you talk like to your point, Casey. You talk to it and it talks back to you, and then we keep talking about software architecture and design patterns for a very long time before finishing the thought completely without handing off."],
+      [1, "Right, and here is another angle on that."],
+      [2, "Exactly, and to your point, Marco, about who is driving this shift, it matters."],
+      [1, "Totally agree."],
+      [0, "Like I said earlier."],
+      [2, "And like you were saying, Casey, the details really matter here."],
+      [0, "Yep."]
+    ],
+    "proposals": ["Speaker 0", "Speaker 1", "Speaker 2"],
+    "expected": ["Casey Sample", "Marco Example", "Speaker 2"]
+  },
+  {
+    "case": "split vocative replies stay unnamed without a clear majority",
+    "late": true,
+    "show": {"author": "Sam Writer, Pat Host, Lee Guest"},
+    "notes": "",
+    "turns": [
+      [0, "Let's check in, Pat."],
+      [1, "Hold on a second."],
+      [0, "Right, just FYI, Pat."],
+      [2, "Wait what?"]
+    ],
+    "proposals": ["Speaker 0", "Speaker 1", "Speaker 2"],
+    "expected": ["Speaker 0", "Speaker 1", "Speaker 2"]
   }
 ]
