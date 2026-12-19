@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import json
+import math
 import re
 import sys
 import time
@@ -922,10 +923,103 @@ def tag_chapters_file(path: Path, ads: list[dict]) -> int:
     return tagged
 
 
+CHAPTER_AD_BRACKET = re.compile(
+    r"^(?:[\[(]\s*(?:ads?|sponsors?|sponsored|advertisements?)\s*[\])]\s*(?:[-–—:|]\s*)?(.*)"
+    r"|(.*?)\s*[\[(]\s*(?:ads?|sponsors?|sponsored|advertisements?)\s*[\])])$",
+    re.I,
+)
+CHAPTER_AD_PREFIX = re.compile(
+    r"^(?:sponsored\s+by\s+|(?:ads?|sponsors?|sponsored|advertisements?)"
+    r"(?:\s+(?:break|read|spot|segment|message))?(?:\s*#?\d+)?"
+    r"(?:\s*[:|]\s*|\s+[-–—]\s*|\s*[–—]\s*))(.*)$",
+    re.I,
+)
+CHAPTER_AD_EXACT = re.compile(
+    r"^(?:ads?|sponsors?|advertisements?|(?:ad|sponsor)\s+(?:break|read|spot|segment|message))(?:\s*#?\d+)?$",
+    re.I,
+)
+
+
+def published_chapter_ad_sponsor(title: str) -> str | None:
+    raw = str(title or "").strip()
+    if not raw:
+        return None
+    bracket = CHAPTER_AD_BRACKET.match(raw)
+    prefix = None if bracket else CHAPTER_AD_PREFIX.match(raw)
+    if not bracket and not prefix and not CHAPTER_AD_EXACT.match(raw):
+        return None
+    sponsor = ""
+    if bracket:
+        sponsor = (bracket.group(1) if bracket.group(1) is not None else bracket.group(2) or "").strip()
+    elif prefix:
+        sponsor = (prefix.group(1) or "").strip()
+    if len(sponsor) > 48 or "(" in sponsor:
+        cleaned = sponsor.split("(")[0].split(" - ")[0].strip()
+        if cleaned:
+            sponsor = cleaned
+    return sponsor[:48]
+
+
+def published_chapters_source(chapters_data: dict | None) -> str | None:
+    if not isinstance(chapters_data, dict):
+        return None
+    chapters = chapters_data.get("chapters")
+    if not isinstance(chapters, list) or not chapters:
+        return None
+    method = chapters_data.get("method")
+    if method in ("embedded", "show-notes"):
+        return method
+    sources = {ch.get("snap_source") for ch in chapters if isinstance(ch, dict)}
+    if len(sources) == 1:
+        only = next(iter(sources))
+        if only in ("embedded", "show-notes"):
+            return only
+    return None
+
+
+def ads_from_published_chapters(chapters: list[dict], duration: float = 0.0) -> list[dict]:
+    ads: list[dict] = []
+    for i, ch in enumerate(chapters or []):
+        if not isinstance(ch, dict):
+            continue
+        sponsor = published_chapter_ad_sponsor(ch.get("title", ""))
+        if sponsor is None:
+            continue
+        try:
+            start = float(ch.get("startTime", ch.get("start")))
+        except (TypeError, ValueError):
+            continue
+        end_val = ch.get("endTime", ch.get("end"))
+        if end_val is None:
+            if i + 1 < len(chapters) and isinstance(chapters[i + 1], dict):
+                end_val = chapters[i + 1].get("startTime", chapters[i + 1].get("start"))
+            else:
+                end_val = duration
+        try:
+            end = float(end_val)
+        except (TypeError, ValueError):
+            continue
+        if not (math.isfinite(start) and math.isfinite(end) and end > start):
+            continue
+        ads.append(
+            {
+                "id": len(ads),
+                "start": round(start, 2),
+                "end": round(end, 2),
+                "duration": round(end - start, 2),
+                "ad_type": "sponsor_read",
+                "sponsor": sponsor,
+                "reason": f"Published chapter: {str(ch.get('title') or '').strip()}",
+            }
+        )
+    return ads
+
+
 def detect_ads(
     transcript_data: dict,
     *,
     context: dict | None = None,
+    chapters_data: dict | None = None,
     wav_path: Path | None = None,
     adapter: str = "codex",
     model: str | None = None,
@@ -938,8 +1032,31 @@ def detect_ads(
     t0 = time.time()
     turns = transcript_data.get("turns") or []
     duration = float(transcript_data.get("duration") or (turns[-1]["end"] if turns else 0.0))
-    sentences = segment_sentences(turns)
     sponsors = extract_show_notes_sponsors(context)
+    pub_source = published_chapters_source(chapters_data)
+    if pub_source:
+        chapters = chapters_data.get("chapters") or []
+        ch_dur = float(chapters_data.get("duration") or 0.0)
+        ep_dur = max(duration, ch_dur)
+        ads = ads_from_published_chapters(chapters, ep_dur)
+        ad_seconds = round(sum(a["duration"] for a in ads), 2)
+        return {
+            "method": f"published chapters ({pub_source})",
+            "adapter": None,
+            "model": None,
+            "duration": round(ep_dur, 2),
+            "elapsed_seconds": round(time.time() - t0, 2),
+            "candidate_windows": len(chapters),
+            "llm_calls": 0,
+            "llm_errors": 0,
+            "show_notes_sponsors": [s["name"] for s in sponsors],
+            "ad_count": len(ads),
+            "ad_seconds": ad_seconds,
+            "ad_fraction": round(ad_seconds / ep_dur, 4) if ep_dur > 0 else 0.0,
+            "ads": ads,
+        }
+
+    sentences = segment_sentences(turns)
     windows = propose_ad_candidates(sentences, duration, sponsors, wav_path=wav_path, context=context)
 
     raw_ads: list[dict] = []
@@ -1050,6 +1167,7 @@ def main() -> None:
     parser.add_argument("input", help="combined.json or corrected.json")
     parser.add_argument("out", help="Output ads.json path (ads.md is written alongside it)")
     parser.add_argument("--context", help="Optional context.json (RSS show info & show notes)")
+    parser.add_argument("--chapters", help="Optional chapters.json (uses published Ad/Sponsor chapters deterministically)")
     parser.add_argument("--audio", help="Optional 16 kHz mono WAV for acoustic loudness cues")
     parser.add_argument("--adapter", choices=ADAPTERS, default="codex")
     parser.add_argument("--model", help="LLM model name for Stage B verification")
@@ -1070,11 +1188,13 @@ def main() -> None:
     out_path = Path(args.out)
     transcript_data = json.loads(in_path.read_text())
     context = json.loads(Path(args.context).read_text()) if args.context and Path(args.context).is_file() else None
+    chapters_data = json.loads(Path(args.chapters).read_text()) if args.chapters and Path(args.chapters).is_file() else None
     wav_path = Path(args.audio) if args.audio else None
 
     result = detect_ads(
         transcript_data,
         context=context,
+        chapters_data=chapters_data,
         wav_path=wav_path,
         adapter=args.adapter,
         model=args.model,

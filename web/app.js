@@ -17,6 +17,7 @@ import { fmtTime, parseRssXml } from "./rss.js";
 import { runLlmTasksInBrowser } from "./speaker_id.js";
 import { buildChapterTitlePrompts, chaptersFromNotes, segmentChaptersInBrowser, startChapterEmbeddings } from "./chapters.js";
 import {
+    adsFromPublishedChapters,
     createAdScanner,
     mergeVerifiedAds,
     tagTurnsAndChaptersWithAds,
@@ -513,7 +514,9 @@ function exportAdsJson() {
     const original = state.llmResult?.nativeAdReport;
     const payload = {
         ...original,
-        method: editSession && state.ads !== editSession.base.ads ? "edited" : original?.method || "hybrid (browser WebGPU)",
+        method: editSession && state.ads !== editSession.base.ads ? "edited"
+            : original?.method || (state.chapterSource === "embedded" || state.chapterSource === "show-notes"
+                ? `published chapters (${state.chapterSource})` : "hybrid (browser WebGPU)"),
         duration: Math.round(state.audioSeconds * 100) / 100,
         failed_candidates: original?.failed_candidates || state.llmResult?.failedAdWindows || [],
         ad_count: (state.ads || []).length,
@@ -751,7 +754,8 @@ async function runPipeline(cover = "", id = null) {
         const wantSpeakerId = $("enable-llm").checked;
         const wantChapters = !state.chapterSource && $("enable-chapters").checked;
         const wantAds = $("enable-ads")?.checked ?? false;
-        const adScanner = wantAds && createAdScanner(state.context, dec.duration, dec.pcm);
+        const chapterAds = wantAds && !!state.chapterSource;
+        const adScanner = wantAds && !chapterAds && createAdScanner(state.context, dec.duration, dec.pcm);
         const modelId = $("llm-model").value;
         const llmOptions = {
             context: state.context || { show: {}, episode: {} },
@@ -910,11 +914,32 @@ async function runPipeline(cover = "", id = null) {
         if (!state.chapterSource) renderChapters();
         renderAds();
 
-        // Prepare fast Stage A external ad candidates (<50ms pure JS)
+        // Prepare fast Stage A external ad candidates (<50ms pure JS),
+        // or derive ads deterministically when chapters are already provided.
         let adSents = [];
         let adSponsors = [];
         let adPrompts = [];
-        if (wantAds) {
+        if (chapterAds) {
+            const sourceLabel = state.chapterSource === "embedded" ? "the MP3" : "show notes";
+            state.ads = adsFromPublishedChapters(state.chapters, dec.duration);
+            tagTurnsAndChaptersWithAds(combined.turns, state.chapters, state.ads, dec.duration);
+            const adSec = state.ads.reduce((a, x) => a + x.duration, 0);
+            setStage("ads", 1, state.ads.length
+                ? `${state.ads.length} ad(s) from ${sourceLabel} (${Math.round(adSec)}s)`
+                : `0 ads in chapters from ${sourceLabel}`);
+            bench.stages.ads = {
+                source: state.chapterSource,
+                candidates: state.chapters.length,
+                failedCandidates: [],
+                count: state.ads.length,
+                adSeconds: Math.round(adSec * 10) / 10,
+                ads: state.ads,
+            };
+            log(`Using ${state.ads.length} ad(s) from ${sourceLabel} chapters (${adSec.toFixed(0)}s total). Skipping LLM ad checks.`);
+            renderAds();
+            renderChapters();
+            renderTranscriptOnly();
+        } else if (wantAds) {
             setStage("ads", 0.15, "Scanning ad candidates...");
             ({ sentences: adSents, sponsors: adSponsors, prompts: adPrompts } = adScanner.final(combined.turns, state.speakerMap));
             log(`Ad Stage A: ${adPrompts.length} candidate window(s), ${adSponsors.length} show-notes sponsor(s)`);
@@ -1004,9 +1029,9 @@ async function runPipeline(cover = "", id = null) {
                 renderChapters();
             }
 
-            if (wantAds && adPrompts.length) {
+            if (wantAds && !chapterAds && adPrompts.length) {
                 state.ads = mergeVerifiedAds(llmRes.rawAds || [], adSents, adSponsors);
-                tagTurnsAndChaptersWithAds(combined.turns, state.chapterSource ? [] : state.chapters, state.ads);
+                tagTurnsAndChaptersWithAds(combined.turns, state.chapters, state.ads, dec.duration);
                 const adSec = state.ads.reduce((a, x) => a + x.duration, 0);
                 const failed = llmRes.failedAdWindows || [];
                 const warning = failed.length ? ` · Incomplete checks for candidates ${failed.join(", ")}` : "";

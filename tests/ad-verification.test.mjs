@@ -1,7 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createEarlyAdChecks, verifyAdWindows } from "../web/ad_verification.js";
-import { createAdScanner, mergeVerifiedAds } from "../web/ads.js";
+import {
+    adsFromPublishedChapters,
+    createAdScanner,
+    mergeVerifiedAds,
+    publishedChapterAdSponsor,
+    tagTurnsAndChaptersWithAds,
+} from "../web/ads.js";
 
 const windows = ["first", "second", "last"].map((prompt, i) =>
     ({ prompt, startId: i * 10, endId: i * 10 + 9 }));
@@ -176,4 +182,62 @@ test("final input or the audio cutoff can close the queue during calibration", a
         early.finish();
         assert.equal((await work).earlyAdAttempts, 0);
     }
+});
+
+test("published chapter titles deterministically identify sponsor and ad chapters without editorial false positives", () => {
+    const matched = [
+        ["Sponsor: Zocdoc", "Zocdoc"],
+        ["Sponsor: Aura Frames (code ATP)", "Aura Frames"],
+        ["Sponsor 1: Base44", "Base44"],
+        ["Ad: BetterHelp", "BetterHelp"],
+        ["Ad — Squarespace", "Squarespace"],
+        ["[Ad] Notion", "Notion"],
+        ["Linear (Sponsor)", "Linear"],
+        ["Sponsored by Anthropic", "Anthropic"],
+        ["Sponsor Break", ""],
+        ["Ad Break 2", ""],
+        ["Advertisement", ""],
+    ];
+    for (const [title, expected] of matched) {
+        assert.equal(publishedChapterAdSponsor(title), expected, title);
+    }
+    const editorial = [
+        "Casey’s stressed",
+        "ATP gift memberships",
+        "Apple, apps, and agents",
+        "Ad-free feed",
+        "Ad-supported tier",
+        "Advertising on the web",
+        "Ad blockers in Safari",
+        "Sponsoring open source",
+        "Google Ads antitrust",
+        "Ending theme",
+    ];
+    for (const title of editorial) {
+        assert.equal(publishedChapterAdSponsor(title), null, title);
+    }
+
+    const chapters = [
+        { startTime: 0, title: "Intro" },
+        { startTime: 100, title: "Sponsor: Zocdoc" },
+        { startTime: 220, title: "Apple, apps, and agents" },
+        { startTime: 500, title: "Sponsor: Aura Frames (code ATP)" },
+    ];
+    const ads = adsFromPublishedChapters(chapters, 620);
+    assert.deepEqual(ads.map(a => [a.start, a.end, a.sponsor]), [
+        [100, 220, "Zocdoc"],
+        [500, 620, "Aura Frames"],
+    ]);
+
+    const turns = [
+        { speaker: 0, start: 10, end: 90, text: "Opening" },
+        { speaker: 0, start: 102, end: 218, text: "Zocdoc read" },
+        { speaker: 1, start: 230, end: 490, text: "Editorial about Claude" },
+        { speaker: 0, start: 505, end: 615, text: "Aura Frames read" },
+    ];
+    tagTurnsAndChaptersWithAds(turns, chapters, ads, 620);
+    assert.deepEqual(chapters.map(c => !!c.is_ad), [false, true, false, true]);
+    assert.equal(chapters[1].ad_sponsor, "Zocdoc");
+    assert.equal(chapters[3].ad_sponsor, "Aura Frames");
+    assert.deepEqual(turns.map(t => !!t.is_ad), [false, true, false, true]);
 });

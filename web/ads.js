@@ -566,7 +566,48 @@ export function mergeVerifiedAds(rawAds, sentences, sponsors = []) {
     return merged.map((a, idx) => ({ id: idx, ...a }));
 }
 
-export function tagTurnsAndChaptersWithAds(turns, chapters, ads) {
+const CHAPTER_AD_BRACKET = /^(?:[\[(]\s*(?:ads?|sponsors?|sponsored|advertisements?)\s*[\])]\s*(?:[-–—:|]\s*)?(.*)|(.*?)\s*[\[(]\s*(?:ads?|sponsors?|sponsored|advertisements?)\s*[\])])$/i;
+const CHAPTER_AD_PREFIX = /^(?:sponsored\s+by\s+|(?:ads?|sponsors?|sponsored|advertisements?)(?:\s+(?:break|read|spot|segment|message))?(?:\s*#?\d+)?(?:\s*[:|]\s*|\s+[-–—]\s*|\s*[–—]\s*))(.*)$/i;
+const CHAPTER_AD_EXACT = /^(?:ads?|sponsors?|advertisements?|(?:ad|sponsor)\s+(?:break|read|spot|segment|message))(?:\s*#?\d+)?$/i;
+
+export function publishedChapterAdSponsor(title) {
+    const raw = String(title || "").trim();
+    if (!raw) return null;
+    const bracket = CHAPTER_AD_BRACKET.exec(raw);
+    const prefix = !bracket && CHAPTER_AD_PREFIX.exec(raw);
+    if (!bracket && !prefix && !CHAPTER_AD_EXACT.test(raw)) return null;
+    let sponsor = String((bracket ? (bracket[1] ?? bracket[2]) : prefix ? prefix[1] : "") || "").trim();
+    if (sponsor.length > 48 || sponsor.includes("(")) {
+        const cleaned = sponsor.split("(")[0].split(" - ")[0].trim();
+        if (cleaned) sponsor = cleaned;
+    }
+    return sponsor.slice(0, 48);
+}
+
+export function adsFromPublishedChapters(chapters, duration = 0) {
+    const ads = [];
+    const list = Array.isArray(chapters) ? chapters : [];
+    for (let i = 0; i < list.length; i++) {
+        const ch = list[i];
+        const sponsor = publishedChapterAdSponsor(ch?.title);
+        if (sponsor === null) continue;
+        const start = Number(ch.startTime);
+        const end = Number(ch.endTime ?? list[i + 1]?.startTime ?? duration);
+        if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) continue;
+        ads.push({
+            id: ads.length,
+            start: Math.round(start * 100) / 100,
+            end: Math.round(end * 100) / 100,
+            duration: Math.round((end - start) * 100) / 100,
+            ad_type: "sponsor_read",
+            sponsor,
+            reason: `Published chapter: ${String(ch.title || "").trim()}`,
+        });
+    }
+    return ads;
+}
+
+export function tagTurnsAndChaptersWithAds(turns, chapters, ads, duration = 0) {
     for (const t of turns || []) {
         delete t.is_ad;
         delete t.ad;
@@ -598,7 +639,8 @@ export function tagTurnsAndChaptersWithAds(turns, chapters, ads) {
         delete ch.ad_sponsor;
         delete ch.ad_type;
         const c0 = Number(ch.startTime || 0);
-        const c1 = Number(ch.endTime || (i + 1 < chapters.length ? chapters[i + 1].startTime : c0 + 60));
+        const fallbackEnd = i + 1 < chapters.length ? chapters[i + 1].startTime : (duration > c0 ? duration : c0 + 60);
+        const c1 = Number(ch.endTime || fallbackEnd);
         const cdur = Math.max(0.01, c1 - c0);
         let best = null, bestOv = 0;
         for (const ad of ads || []) {

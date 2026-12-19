@@ -452,6 +452,8 @@ def main():
             cmd += ["--base-url", args.base_url]
         if has_context:
             cmd += ["--context", str(ctx_path)]
+        if ch_path.is_file():
+            cmd += ["--chapters", str(ch_path)]
         if wav_path.is_file():
             cmd += ["--audio", str(wav_path)]
         if args.ads_heuristic_only:

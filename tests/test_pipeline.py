@@ -196,3 +196,71 @@ class Chapters(unittest.TestCase):
             self.assertEqual(result["adapter"], "none")
             self.assertIn("START=10000", (Path(dest) / "chapters.ffmeta").read_text())
             self.assertIn("**B**", (Path(dest) / "chapters.md").read_text())
+
+    def test_published_chapters_drive_ad_detection_without_llm(self):
+        with tempfile.TemporaryDirectory() as dest:
+            out = Path(dest)
+            turns = [
+                {"speaker": 0, "start": 0.0, "end": 95.0, "text": "Intro discussion."},
+                {"speaker": 0, "start": 100.0, "end": 215.0, "text": "Sponsored by Zocdoc."},
+                {"speaker": 1, "start": 220.0, "end": 495.0, "text": "Editorial talk about Claude and Anthropic."},
+                {"speaker": 0, "start": 500.0, "end": 615.0, "text": "Aura Frames code ATP."},
+            ]
+            (out / "combined.json").write_text(json.dumps({"duration": 620.0, "turns": turns}))
+            chapters = {
+                "method": "embedded",
+                "duration": 620.0,
+                "chapters": [
+                    {"startTime": 0.0, "endTime": 100.0, "title": "Ad-free intro"},
+                    {"startTime": 100.0, "endTime": 220.0, "title": "Sponsor: Zocdoc"},
+                    {"startTime": 220.0, "endTime": 500.0, "title": "Apple, apps, and agents"},
+                    {"startTime": 500.0, "endTime": 620.0, "title": "Sponsor: Aura Frames (code ATP)"},
+                ],
+            }
+            (out / "chapters.json").write_text(json.dumps(chapters))
+            subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "pipeline/run.py"),
+                    "--out-dir",
+                    dest,
+                    "--ads",
+                    "--ads-adapter",
+                    "openai",
+                    "--base-url",
+                    "http://127.0.0.1:1",
+                ],
+                check=True,
+                capture_output=True,
+            )
+            ads = json.loads((out / "ads.json").read_text())
+            self.assertEqual(ads["method"], "published chapters (embedded)")
+            self.assertEqual(ads["llm_calls"], 0)
+            self.assertEqual(
+                [(a["start"], a["end"], a["sponsor"]) for a in ads["ads"]],
+                [(100.0, 220.0, "Zocdoc"), (500.0, 620.0, "Aura Frames")],
+            )
+            tagged_chapters = json.loads((out / "chapters.json").read_text())["chapters"]
+            self.assertEqual([bool(c.get("is_ad")) for c in tagged_chapters], [False, True, False, True])
+            tagged_turns = json.loads((out / "combined.json").read_text())["turns"]
+            self.assertEqual([bool(t.get("is_ad")) for t in tagged_turns], [False, True, False, True])
+
+    def test_published_chapters_without_ad_markers_skip_llm_and_return_zero_ads(self):
+        import ads as pipeline_ads
+
+        result = pipeline_ads.detect_ads(
+            {"duration": 120.0, "turns": [{"speaker": 0, "start": 0.0, "end": 120.0, "text": "Sponsored by Example."}]},
+            chapters_data={
+                "method": "show-notes",
+                "duration": 120.0,
+                "chapters": [
+                    {"startTime": 0.0, "endTime": 60.0, "title": "Advertising on the web"},
+                    {"startTime": 60.0, "endTime": 120.0, "title": "Sponsoring open source"},
+                ],
+            },
+            adapter="openai",
+            base_url="http://127.0.0.1:1",
+        )
+        self.assertEqual(result["method"], "published chapters (show-notes)")
+        self.assertEqual(result["llm_calls"], 0)
+        self.assertEqual(result["ads"], [])
