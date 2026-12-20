@@ -163,6 +163,8 @@ def main():
     parser.add_argument("--retries", type=int, default=2, help="Retries per chunk on transient failure/timeout (default: 2)")
     parser.add_argument("--max-chunk-words", type=int, default=2000)
     parser.add_argument("--speakers-only", action="store_true", help="Label speakers without proofreading the transcript")
+    parser.add_argument("--audio", help="Optional 16 kHz mono WAV for pre-Speaker-ID DAI masking")
+    parser.add_argument("--no-dai-mask", action="store_true", help="Disable DAI masking before Speaker ID")
     parser.add_argument("--max-chunks", type=int, help="Limit correction to first N chunks (for testing)")
     parser.add_argument("--dry-run", action="store_true", help="Build prompts & print stats without calling the agent")
     args = parser.parse_args()
@@ -187,16 +189,56 @@ def main():
         return
 
     started = time.time()
+    speaker_turns = turns
+    dai_mask_info = None
+    if args.audio and not args.no_dai_mask and Path(args.audio).is_file():
+        try:
+            import ad_classifier
+            import chapterize
+
+            t_dai0 = time.time()
+            raw_turns = [{k: v for k, v in t.items() if k != "speaker_name"} for t in turns]
+            beats = chapterize.build_segments(raw_turns, target_words=45)
+            if beats:
+                emb = chapterize.embed_segments_bge(beats)
+                pcm = ad_classifier.load_wav_16k(args.audio)
+                dur = float(data.get("duration") or (turns[-1]["end"] if turns else 0.0))
+                show_title = str(((ctx or {}).get("show") or {}).get("title") or "")
+                cls = ad_classifier.classify_ads_from_beats(
+                    beats, turns, emb, pcm16k=pcm, duration=dur, show_title=show_title
+                )
+                if cls["dai_spans"]:
+                    masked_turns, mcnt, mspk = ad_classifier.mask_dai_turns_for_speaker_id(
+                        turns, cls["dai_spans"], dur
+                    )
+                    dai_mask_info = {
+                        "dai_spans": len(cls["dai_spans"]),
+                        "masked_turns": mcnt,
+                        "masked_speakers": mspk,
+                        "seconds": round(time.time() - t_dai0, 2),
+                    }
+                    if mcnt > 0:
+                        speaker_turns = masked_turns
+                        note = f" (promo voices: {', '.join(f'S{s}' for s in mspk)})" if mspk else ""
+                        print(f"Stage 0: DAI mask excluded {mcnt} turn(s){note} before Speaker ID.", flush=True)
+        except Exception as exc:
+            print(f"Stage 0: DAI mask skipped ({exc})", flush=True)
+
     print(f"Stage 1: identifying speakers via {args.adapter} ({args.model or 'default'})...", flush=True)
     raw, spk_usage = speakers.predict(
-        ctx, turns, adapter=args.adapter, model=args.model, effort=args.effort,
+        ctx, speaker_turns, adapter=args.adapter, model=args.model, effort=args.effort,
         base_url=args.base_url, timeout=args.timeout,
     )
     if (spk_usage or {}).get("speaker_error"):
         print(f"Keeping numbered labels: {spk_usage['speaker_error']}", flush=True)
         speaker_list = [{**r, "evidence": ""} for r in raw]
     else:
-        speaker_list = speakers.resolve(raw, people, turns, ctx)
+        speaker_list = speakers.resolve(raw, people, speaker_turns, ctx)
+    # Keep numbered entries for any speakers present in the full transcript that were masked out.
+    seen_ids = {int(s["id"]) for s in speaker_list}
+    for sid in sorted({int(t["speaker"]) for t in turns if int(t["speaker"]) >= 0}):
+        if sid not in seen_ids:
+            speaker_list.append({"id": sid, "name": f"Speaker {sid}", "role": "unknown", "evidence": ""})
     if any(t["speaker"] == -1 for t in turns):
         speaker_list.append({"id": -1, "name": "Unknown speaker", "role": "unknown", "evidence": ""})
     speaker_info = {str(s["id"]): s for s in speaker_list}
@@ -292,6 +334,7 @@ def main():
                 "speakers": speaker_info,
                 "speaker_proposals": raw,
                 "stage1_usage": spk_usage,
+                **({"dai_mask": dai_mask_info} if dai_mask_info else {}),
                 "applied_count": len(applied_edits),
                 "rejected_count": len(rejected_edits),
                 "applied": applied_edits,

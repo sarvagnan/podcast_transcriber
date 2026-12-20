@@ -264,3 +264,79 @@ class Chapters(unittest.TestCase):
         self.assertEqual(result["method"], "published chapters (show-notes)")
         self.assertEqual(result["llm_calls"], 0)
         self.assertEqual(result["ads"], [])
+
+    def test_cli_skips_ads_stage_by_default_and_allows_opt_in(self):
+        import types
+        import run as pipeline_run
+
+        def make_args(**overrides):
+            base = {st: None for st in pipeline_run.ALL_STAGES}
+            base.update(stages=None, ads_adapter=None, ads_model=None, ads_effort=None, ads_heuristic_only=False)
+            base.update(overrides)
+            return types.SimpleNamespace(**base)
+
+        self.assertNotIn("ads", pipeline_run.resolve_stages(make_args()))
+        self.assertIn("ads", pipeline_run.resolve_stages(make_args(ads_model="gpt-5-mini")))
+        self.assertIn("ads", pipeline_run.resolve_stages(make_args(ads_heuristic_only=True)))
+        self.assertNotIn("ads", pipeline_run.resolve_stages(make_args(ads=False, ads_model="gpt-5-mini")))
+        self.assertEqual(pipeline_run.resolve_stages(make_args(ads=True)), {"ads"})
+
+    def test_rust_ad_classifier_python_wasm_parity_and_dai_masking(self):
+        import numpy as np
+        import ad_classifier
+
+        dim = 384
+        beats = [
+            {"start": 0.0, "end": 18.0, "speaker_id": 2, "text": "Listen to Other Show wherever you get your podcasts. New episodes every Tuesday."},
+            {"start": 18.0, "end": 36.0, "speaker_id": 2, "text": "Brought to you by Acme Corp. Use promo code SAVE20 for 20 percent off at acme.com/show."},
+            {"start": 40.0, "end": 180.0, "speaker_id": 0, "text": "Welcome back to Tech Weekly. Today we are talking about compilers and audio."},
+            {"start": 181.0, "end": 360.0, "speaker_id": 1, "text": "Yes, sharing one Rust core across WASM and native avoids subtle drift."},
+        ]
+        turns = [
+            {"speaker": 2, "start": 0.0, "end": 25.0, "text": beats[0]["text"]},
+            {"speaker": 2, "start": 26.0, "end": 36.0, "text": beats[1]["text"]},
+            {"speaker": 0, "start": 40.0, "end": 180.0, "text": beats[2]["text"]},
+            {"speaker": 1, "start": 181.0, "end": 360.0, "text": beats[3]["text"]},
+        ]
+        emb = np.zeros((len(beats), dim), dtype=np.float32)
+        emb[0, 0] = 1.0
+        emb[1, 0] = 1.0
+        emb[2, 1] = 1.0
+        emb[3, 1] = 1.0
+        pcm = (0.05 * np.sin(2.0 * np.pi * 440.0 * np.arange(16000 * 60) / 16000.0)).astype(np.float32)
+
+        py_res = ad_classifier.classify_ads_from_beats(
+            beats, turns, emb, pcm16k=pcm, duration=360.0, show_title="Tech Weekly", sponsors=[{"name": "Acme Corp"}]
+        )
+        kept, mcnt, mspk = ad_classifier.mask_dai_turns_for_speaker_id(turns, [{"start": 0.0, "end": 26.0}], 360.0)
+        self.assertEqual(mcnt, 2)
+        self.assertEqual(mspk, [2])
+        self.assertEqual([t["speaker"] for t in kept], [0, 1])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            meta_p = Path(tmp) / "meta.json"
+            emb_p = Path(tmp) / "emb.f32"
+            pcm_p = Path(tmp) / "pcm.f32"
+            meta_p.write_text(json.dumps({"beats": beats, "turns": turns, "duration": 360.0, "showTitle": "Tech Weekly", "sponsors": [{"name": "Acme Corp"}]}))
+            emb.tofile(emb_p)
+            pcm.tofile(pcm_p)
+            js_code = (
+                "import fs from 'node:fs';"
+                "import { classifyAdsFromBeats, maskDaiTurnsForSpeakerId } from './web/ad_classifier.js';"
+                f"const meta = JSON.parse(fs.readFileSync({json.dumps(str(meta_p))}, 'utf8'));"
+                f"const eb = fs.readFileSync({json.dumps(str(emb_p))});"
+                f"const pb = fs.readFileSync({json.dumps(str(pcm_p))});"
+                "const emb = new Float32Array(eb.buffer, eb.byteOffset, eb.byteLength / 4);"
+                "const pcm = new Float32Array(pb.buffer, pb.byteOffset, pb.byteLength / 4);"
+                "const res = await classifyAdsFromBeats({ beats: meta.beats, turns: meta.turns, embeddings: emb, dim: 384, pcm16k: pcm, duration: meta.duration, showTitle: meta.showTitle, sponsors: meta.sponsors });"
+                "const mask = await maskDaiTurnsForSpeakerId(meta.turns, [{ start: 0, end: 26 }], meta.duration);"
+                "console.log(JSON.stringify({ daiProbs: Array.from(res.daiProbs), allProbs: Array.from(res.allProbs), ads: res.ads, mcnt: mask.maskedTurnCount, mspk: mask.maskedSpeakers }));"
+            )
+            out = subprocess.check_output(["node", "--input-type=module", "-e", js_code], cwd=ROOT, text=True)
+            js_res = json.loads(out)
+
+        self.assertLessEqual(float(np.max(np.abs(py_res["dai_probs"] - np.asarray(js_res["daiProbs"], np.float32)))), 1e-6)
+        self.assertLessEqual(float(np.max(np.abs(py_res["all_probs"] - np.asarray(js_res["allProbs"], np.float32)))), 1e-6)
+        self.assertEqual(py_res["ads"], js_res["ads"])
+        self.assertEqual(mcnt, js_res["mcnt"])
+        self.assertEqual(mspk, js_res["mspk"])

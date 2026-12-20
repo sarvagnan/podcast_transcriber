@@ -1,0 +1,37 @@
+[package]
+name = "ad_classifier"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Shared multimodal podcast DAI and external ad classifier (WASM + native cdylib)"
+
+[lib]
+name = "ad_classifier"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+regex-lite = "0.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+proptest = "1"
+
+[lints.rust]
+unsafe_code = "deny"
+unused_must_use = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "warn"
+panic = "warn"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = "symbols"

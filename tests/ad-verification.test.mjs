@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import test from "node:test";
 import { createEarlyAdChecks, verifyAdWindows } from "../web/ad_verification.js";
 import {
@@ -240,4 +241,13 @@ test("published chapter titles deterministically identify sponsor and ad chapter
     assert.equal(chapters[1].ad_sponsor, "Zocdoc");
     assert.equal(chapters[3].ad_sponsor, "Aura Frames");
     assert.deepEqual(turns.map(t => !!t.is_ad), [false, true, false, true]);
+});
+
+test("browser external ad detection is unchecked by default while published chapter ads stay automatic", () => {
+    const html = fs.readFileSync(new URL("../web/index.html", import.meta.url), "utf8");
+    const app = fs.readFileSync(new URL("../web/app.js", import.meta.url), "utf8");
+    const checkbox = html.match(/<input[^>]*id="enable-ads"[^>]*>/);
+    assert.ok(checkbox, "expected #enable-ads checkbox in web/index.html");
+    assert.doesNotMatch(checkbox[0], /\bchecked\b/);
+    assert.match(app, /const chapterAds = !!state\.chapterSource;/);
 });

@@ -515,5 +515,18 @@
     ],
     "proposals": ["Speaker 0", "Speaker 1", "Speaker 2"],
     "expected": ["Speaker 0", "Speaker 1", "Speaker 2"]
+  },
+  {
+    "case": "two unanchored co-hosts without transcript evidence stay numbered instead of swapping in feed order",
+    "show": {"author": "Kevin Larney & Jason Brennan"},
+    "notes": "This week Jason starts a run of episodes on a historic case.",
+    "turns": [
+      [0, "Welcome back to the show, everybody."],
+      [1, "People really don't like change."],
+      [0, "Right, so today we're diving into part one."],
+      [1, "Let's get into it."]
+    ],
+    "proposals": ["Kevin Larney", "Jason Brennan"],
+    "expected": ["Speaker 0", "Speaker 1"]
   }
 ]

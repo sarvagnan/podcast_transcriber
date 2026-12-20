@@ -705,6 +705,7 @@ def resolve(raw, people, turns, context):
                                    [p["name"] for src in sources for p in src.get("people", [])]))
     description = key(show.get("description") or "")
     spoken = None
+    rss_only: list[tuple[int, str]] = []
     # An uncorroborated quote cannot resolve competing claims to the same name.
     for sp, name in names.items():
         if " " not in name and name not in credits:
@@ -725,10 +726,13 @@ def resolve(raw, people, turns, context):
                 spoken = {_sound(w) for t in turns for w in re.findall(r"[^\W\d_]+(?:-[^\W\d_]+)*", key(t["text"]))}
             if _sound(key(name).split()[0]) not in spoken:
                 continue
-        # A model's unique choice can be supported by the credits or a full
-        # name in the prose. Never break ties using order or speaking time.
         if " " in name and (name in credits or (key(name).removesuffix(" jr") in metadata and counts[sp] > 1)):
-            record(sp, name, 1, None)
+            if not clues.get(sp):
+                rss_only.append((sp, name))
+    # Reject RSS-only fallback whenever two or more voices lack transcript evidence:
+    # without an anchor in the audio, models guess feed order and swap speakers.
+    if len(rss_only) == 1:
+        record(rss_only[0][0], rss_only[0][1], 1, None)
 
     winners = _unique_winners(clues)
     result = []

@@ -251,6 +251,8 @@ class Job:
             self.warnings.append("Some chapters could not be titled. Check the model and credentials.")
         if "ads" in self.models:
             self.optional_stage(command, "ads", "ads.json")
+        elif chapters.get("method") in ("embedded", "show-notes"):
+            self.command([*command, "--ads"], "Published chapter ad tagging failed.")
         wav.unlink()
         (self.folder / "episode_meta.json").write_text(json.dumps({
             "show_title": self.context["episode"]["title"], "probed_duration_seconds": duration,

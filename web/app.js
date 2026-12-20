@@ -15,11 +15,11 @@ import { LANGUAGES } from "./asr/modelstore.js";
 import { combineTranscript, speakerStalls, UNKNOWN } from "./combine.js";
 import { fmtTime, parseRssXml } from "./rss.js";
 import { runLlmTasksInBrowser } from "./speaker_id.js";
-import { buildChapterTitlePrompts, chaptersFromNotes, segmentChaptersInBrowser, startChapterEmbeddings } from "./chapters.js";
+import { buildChapterTitlePrompts, chaptersFromNotes, embedBeatsInBrowser, segmentChaptersFromBeats, startChapterEmbeddings } from "./chapters.js";
+import { classifyAdsFromBeats, maskDaiTurnsForSpeakerId } from "./ad_classifier.js";
 import {
     adsFromPublishedChapters,
-    createAdScanner,
-    mergeVerifiedAds,
+    extractShowNotesSponsors,
     tagTurnsAndChaptersWithAds,
 } from "./ads.js";
 
@@ -754,8 +754,8 @@ async function runPipeline(cover = "", id = null) {
         const wantSpeakerId = $("enable-llm").checked;
         const wantChapters = !state.chapterSource && $("enable-chapters").checked;
         const wantAds = $("enable-ads")?.checked ?? false;
-        const chapterAds = wantAds && !!state.chapterSource;
-        const adScanner = wantAds && !chapterAds && createAdScanner(state.context, dec.duration, dec.pcm);
+        const chapterAds = !!state.chapterSource;
+        const wantEmbeddings = wantChapters || wantSpeakerId || (wantAds && !chapterAds);
         const modelId = $("llm-model").value;
         const llmOptions = {
             context: state.context || { show: {}, episode: {} },
@@ -766,7 +766,6 @@ async function runPipeline(cover = "", id = null) {
                 if (!state.asrResult) return;
                 if (wantSpeakerId) setStage("llm", frac, msg);
                 else if (wantChapters) setStage("chapters", 0.5 + 0.15 * frac, msg);
-                else if (wantAds) setStage("ads", 0.25 + 0.2 * frac, msg);
             },
             onSpeakers(llmRes) {
                 if (controller.signal.aborted || state.combined !== combined || bench.stages.speakerId) return;
@@ -803,29 +802,16 @@ async function runPipeline(cover = "", id = null) {
                 Object.assign(state.chapters[i], title);
                 player.setChapters(state.chapters);
             },
-            onAdProgress: (msg, frac) => setStage("ads", frac, msg),
             onLog: log,
         };
 
-        // Keep the last five minutes of audio free of new speculative requests
-        // so a slow ad check is less likely to delay final speaker names.
-        const adCutoff = dec.duration - 300;
         const webLLM = modelId.startsWith("webllm:");
         let separated, stalled = false;
-        let queueAds, nextAdScan = 0;
         function onPartial(segments, seconds) {
-            const chunkAt = performance.now();
             const canName = wantSpeakerId && !naming && webLLM;
             const remaining = dec.duration - seconds;
-            if (queueAds && seconds > adCutoff) {
-                queueAds([]);
-                queueAds = null;
-            }
-            const scanAds = adScanner && webLLM && seconds <= adCutoff && seconds >= nextAdScan;
-            // Timing updates continue between scans, including with published chapters.
-            if (!scanAds) queueAds?.(null, chunkAt);
             if (stalled || !separated || dec.duration < 900 || seconds < 480 || seconds >= dec.duration ||
-                (!embeddings && remaining < 90) || !(wantChapters || canName || scanAds)) return;
+                (!embeddings && remaining < 90) || !(wantEmbeddings || canName)) return;
             try {
                 const words = segments.flatMap(s => s.words || []);
                 if (!bench.stages.overlap && speakerStalls(words, separated).length) {
@@ -835,17 +821,13 @@ async function runPipeline(cover = "", id = null) {
                 const { turns } = combineTranscript(words, { ...separated, unresolved: [] });
                 bench.stages.overlap ??= { startMs: Math.round(performance.now() - tTotal0), seconds };
                 if (embeddings) embeddings.update(turns);
-                else if (wantChapters) embeddings = startChapterEmbeddings(turns, log, new Map([[UNKNOWN, { name: "Unknown speaker" }]]));
+                else if (wantEmbeddings) embeddings = startChapterEmbeddings(turns, log, new Map([[UNKNOWN, { name: "Unknown speaker" }]]));
                 const startNaming = canName && turns.length > 20 && remaining >= 90;
-                const windows = scanAds && (queueAds || startNaming || !wantSpeakerId)
-                    ? adScanner.partial(turns, seconds) : null;
-                if (windows) nextAdScan = seconds + 90;
-                if (startNaming || (!naming && windows?.length)) {
+                if (startNaming) {
                     const final = Promise.withResolvers(), chapters = Promise.withResolvers();
                     log("Loading the language model during transcription.");
                     const result = runLlmTasksInBrowser({
                         ...llmOptions, turns: turns.slice(0, -1), doSpeakerId: wantSpeakerId,
-                        onAdQueue: windows ? send => { queueAds = send; } : null,
                         finalInputs: final.promise, chapterPrompts: chapters.promise,
                     }).catch(error => {
                         if (controller.signal.aborted) return null;
@@ -855,7 +837,6 @@ async function runPipeline(cover = "", id = null) {
                     });
                     naming = { result, final, chapters };
                 }
-                if (windows) queueAds?.(windows, chunkAt);
             } catch (error) {
                 log("Waiting for the complete transcript. " + error.message);
             }
@@ -910,16 +891,57 @@ async function runPipeline(cover = "", id = null) {
         log(`Combined into ${combined.turns.length} turns in ${combMs.toFixed(0)} ms (${combined.smoothed} smoothed)`);
         renderSpeakersAndTranscript();
 
-        // 4a. Optional Adaptive BGE-small DP Chapter Segmentation (dedicated 33 MB WASM worker)
+        // 4a. Shared BGE-small beat embeddings (reused by chapters, DAI speaker masking, and opt-in external ads)
         let dpRes = null;
         if (!state.chapterSource) renderChapters();
         renderAds();
 
-        // Prepare fast Stage A external ad candidates (<50ms pure JS),
-        // or derive ads deterministically when chapters are already provided.
-        let adSents = [];
-        let adSponsors = [];
-        let adPrompts = [];
+        if (result.recovery) embeddings?.cancel();
+        let embedError = null;
+        const embedPromise = wantEmbeddings
+            ? (async () => {
+                if (wantChapters) setStage("chapters", 0.05, "Loading BGE-small embedder...");
+                else if (wantAds && !chapterAds) setStage("ads", 0.1, "Loading beat embedder...");
+                return embedBeatsInBrowser({
+                    turns: combined.turns,
+                    early: result.recovery ? null : embeddings,
+                    speakerMap: state.speakerMap,
+                    onProgress: (msg, frac) => {
+                        if (wantChapters) setStage("chapters", 0.5 * frac, msg);
+                        else if (wantAds && !chapterAds) setStage("ads", 0.1 + 0.6 * frac, msg);
+                    },
+                    onLog: log,
+                });
+            })().catch(err => {
+                embedError = err;
+                log(`Beat embeddings unavailable: ${err.message}`);
+                return null;
+            })
+            : Promise.resolve(null);
+
+        const sponsors = extractShowNotesSponsors(state.context);
+        const adClassifierPromise = (wantSpeakerId || (wantAds && !chapterAds))
+            ? embedPromise.then(async (embedded) => {
+                if (!embedded?.beats?.length || !embedded.embeddings?.length) return null;
+                const tCls0 = performance.now();
+                const res = await classifyAdsFromBeats({
+                    beats: embedded.beats,
+                    turns: combined.turns,
+                    embeddings: embedded.embeddings,
+                    dim: embedded.dim,
+                    pcm16k: dec.pcm,
+                    duration: dec.duration,
+                    showTitle: state.context?.show?.title || "",
+                    sponsors,
+                });
+                return { ...res, ms: Math.round(performance.now() - tCls0) };
+            }).catch(err => {
+                log(`Ad classifier unavailable: ${err.message}`);
+                return null;
+            })
+            : Promise.resolve(null);
+
+        let adsTask = Promise.resolve();
         if (chapterAds) {
             const sourceLabel = state.chapterSource === "embedded" ? "the MP3" : "show notes";
             state.ads = adsFromPublishedChapters(state.chapters, dec.duration);
@@ -936,19 +958,37 @@ async function runPipeline(cover = "", id = null) {
                 adSeconds: Math.round(adSec * 10) / 10,
                 ads: state.ads,
             };
-            log(`Using ${state.ads.length} ad(s) from ${sourceLabel} chapters (${adSec.toFixed(0)}s total). Skipping LLM ad checks.`);
+            log(`Using ${state.ads.length} ad(s) from ${sourceLabel} chapters (${adSec.toFixed(0)}s total).`);
             renderAds();
             renderChapters();
             renderTranscriptOnly();
         } else if (wantAds) {
-            setStage("ads", 0.15, "Scanning ad candidates...");
-            ({ sentences: adSents, sponsors: adSponsors, prompts: adPrompts } = adScanner.final(combined.turns, state.speakerMap));
-            log(`Ad Stage A: ${adPrompts.length} candidate window(s), ${adSponsors.length} show-notes sponsor(s)`);
-            if (!adPrompts.length) {
-                setStage("ads", 1, "0 external ads");
-            } else {
-                setStage("ads", 0.25, `${adPrompts.length} candidate(s) (waiting for LLM)...`);
-            }
+            setStage("ads", 0.15, "Classifying external ads...");
+            adsTask = adClassifierPromise.then(clsRes => {
+                if (!clsRes) {
+                    setStage("ads", 1, "Ad classifier unavailable");
+                    return;
+                }
+                state.ads = clsRes.ads;
+                tagTurnsAndChaptersWithAds(combined.turns, state.chapters, state.ads, dec.duration);
+                const adSec = state.ads.reduce((a, x) => a + x.duration, 0);
+                setStage("ads", 1, state.ads.length
+                    ? `${state.ads.length} external ad(s) (${Math.round(adSec)}s)`
+                    : "0 external ads");
+                bench.stages.ads = {
+                    method: "classifier",
+                    daiSpans: clsRes.daiSpans.length,
+                    ms: clsRes.ms,
+                    failedCandidates: [],
+                    count: state.ads.length,
+                    adSeconds: Math.round(adSec * 10) / 10,
+                    ads: state.ads,
+                };
+                log(`External ads classified in ${clsRes.ms}ms: ${state.ads.length} ad(s) (${adSec.toFixed(0)}s total)`);
+                renderAds();
+                renderChapters();
+                renderTranscriptOnly();
+            });
         } else {
             setStage("ads", 1, "Skipped");
         }
@@ -959,17 +999,11 @@ async function runPipeline(cover = "", id = null) {
                 if (!state.chapterSource) setStage("chapters", 1, "Skipped");
                 return [];
             }
-            setStage("chapters", 0.05, "Loading BGE-small embedder...");
-            if (result.recovery) embeddings?.cancel();
-            dpRes = await segmentChaptersInBrowser({
-                turns: combined.turns,
-                totalDuration: dec.duration,
-                early: result.recovery ? null : embeddings,
-                speakerMap: state.speakerMap,
-                onProgress: (msg, frac) => setStage("chapters", 0.5 * frac, msg),
-                onLog: log,
-            });
+            const embedded = await embedPromise;
+            if (!embedded) throw embedError || new Error("Chapter embeddings failed");
+            dpRes = segmentChaptersFromBeats({ ...embedded, totalDuration: dec.duration });
             state.chapters = dpRes.chapters;
+            if (state.ads.length) tagTurnsAndChaptersWithAds(combined.turns, state.chapters, state.ads, dec.duration);
             renderChapters();
             log(
                 `BGE-small DP found ${dpRes.chapters.length} chapters ` +
@@ -981,24 +1015,47 @@ async function runPipeline(cover = "", id = null) {
         }
         const chapterPrompts = prepareChapters();
 
-        // 4b. Single-load WebGPU LLM Worker for Speaker ID + per-chapter titling + external ad verification
-        if (naming || wantSpeakerId || wantChapters || (wantAds && adPrompts.length)) {
+        // 4b. Single-load WebGPU LLM Worker for Speaker ID (with DAI masking) + per-chapter titling
+        if (naming || wantSpeakerId || wantChapters) {
             if (wantSpeakerId) setStage("llm", 0.05, naming ? "Checking speaker names…" : `Loading ${modelId}...`);
             else setStage("llm", 1, "Skipped");
 
+            let speakerTurns = combined.turns;
+            let daiMasked = false;
+            if (wantSpeakerId) {
+                const clsRes = await adClassifierPromise;
+                if (clsRes?.daiSpans?.length) {
+                    const masked = await maskDaiTurnsForSpeakerId(combined.turns, clsRes.daiSpans, dec.duration);
+                    if (masked.maskedTurnCount > 0) {
+                        speakerTurns = masked.turns;
+                        daiMasked = true;
+                        const promoNote = masked.maskedSpeakers.length
+                            ? ` (promo voices: ${masked.maskedSpeakers.map(s => `S${s}`).join(", ")})`
+                            : "";
+                        log(`DAI mask excluded ${masked.maskedTurnCount} turn(s)${promoNote} before Speaker ID.`);
+                    }
+                    bench.stages.daiMask = {
+                        daiSpans: clsRes.daiSpans.length,
+                        maskedTurns: masked.maskedTurnCount,
+                        maskedSpeakers: masked.maskedSpeakers,
+                        ms: clsRes.ms,
+                    };
+                }
+            }
+
             const generate = () => runLlmTasksInBrowser({
-                ...llmOptions, turns: combined.turns, doSpeakerId: wantSpeakerId, chapterPrompts, adPrompts,
+                ...llmOptions, turns: speakerTurns, doSpeakerId: wantSpeakerId, chapterPrompts, adPrompts: [],
             });
             let generation;
             if (naming) {
-                naming.final.resolve({ turns: combined.turns, recovery: result.recovery, adPrompts });
+                naming.final.resolve({ turns: speakerTurns, recovery: result.recovery || daiMasked, adPrompts: [] });
                 naming.chapters.resolve(chapterPrompts);
                 generation = naming.result.then(value => value || generate());
             } else {
                 generation = generate();
             }
             // If generation fails early, let segmentation finish so clickable chapters survive.
-            const [outcome] = await Promise.allSettled([generation, chapterPrompts]);
+            const [outcome] = await Promise.allSettled([generation, chapterPrompts, adsTask]);
             if (outcome.status === "rejected") throw outcome.reason;
             const llmRes = outcome.value;
             state.llmResult = llmRes;
@@ -1011,6 +1068,7 @@ async function runPipeline(cover = "", id = null) {
                         state.chapters[i].summary = titled.summary || "";
                     }
                 }
+                if (state.ads.length) tagTurnsAndChaptersWithAds(combined.turns, state.chapters, state.ads, dec.duration);
                 const chTotalMs = dpRes.embedLoadMs + dpRes.embedRunMs + dpRes.dpMs + (llmRes.chapterGenMs || 0);
                 setStage("chapters", 1, `${state.chapters.length} chapters in ${(chTotalMs / 1000).toFixed(1)}s (lam=${dpRes.chosenLam})`);
                 bench.stages.chapters = {
@@ -1029,35 +1087,10 @@ async function runPipeline(cover = "", id = null) {
                 };
                 renderChapters();
             }
-
-            if (wantAds && !chapterAds && adPrompts.length) {
-                state.ads = mergeVerifiedAds(llmRes.rawAds || [], adSents, adSponsors);
-                tagTurnsAndChaptersWithAds(combined.turns, state.chapters, state.ads, dec.duration);
-                const adSec = state.ads.reduce((a, x) => a + x.duration, 0);
-                const failed = llmRes.failedAdWindows || [];
-                const warning = failed.length ? ` · Incomplete checks for candidates ${failed.join(", ")}` : "";
-                setStage("ads", 1, `${state.ads.length} external ad(s) (${Math.round(adSec)}s)${warning}`);
-                bench.stages.ads = {
-                    candidates: adPrompts.length,
-                    failedCandidates: failed,
-                    count: state.ads.length,
-                    adSeconds: Math.round(adSec * 10) / 10,
-                    maxSpeechSlowdown: llmRes.adSlowdown || 0,
-                    deferredForSpeech: !!llmRes.adsDeferred,
-                    earlyAttempts: llmRes.earlyAdAttempts || 0,
-                    earlyMs: Math.round(llmRes.earlyAdMs || 0),
-                    reused: llmRes.reusedAdWindows || 0,
-                    genMs: Math.round(llmRes.adGenMs || 0),
-                    ads: state.ads,
-                };
-                log(`External ads tagged: ${state.ads.length} ad(s) (${adSec.toFixed(0)}s total)`);
-                renderAds();
-                renderChapters();
-                renderTranscriptOnly();
-            }
             bench.memory.afterLlm = memSnapshot();
         } else {
             setStage("llm", 1, "Skipped");
+            await adsTask;
         }
 
         const warnings = [];
@@ -1074,7 +1107,7 @@ async function runPipeline(cover = "", id = null) {
             warnings.push("Speech differs from the feed language. Used " + languages.join(", ") + ".");
         }
         const missed = bench.stages.ads?.failedCandidates?.length;
-        if (missed) warnings.push(`Ad detection incomplete. Could not check ${missed} of ${adPrompts.length} passages.`);
+        if (missed) warnings.push(`Ad detection incomplete. Could not check ${missed} of ${bench.stages.ads?.candidates ?? missed} passages.`);
         const base = episodeBase();
         const early = editHistory(base, draftEpisode(base));
         early.replace(draftEpisode(state));
@@ -1197,7 +1230,7 @@ $("export-chapters-btn").addEventListener("click", () => exportChaptersJson(stat
 $("export-ads-btn")?.addEventListener("click", exportAdsJson);
 
 // Expose helper for automated browser testing
-if (localServer) window.__runSample = async (slug, { enableLlm = true, enableChapters = true, enableAds = true, modelId = "webllm:Qwen3-1.7B-q4f16_1-MLC", diarBackend = "webgpu" } = {}) => {
+if (localServer) window.__runSample = async (slug, { enableLlm = true, enableChapters = true, enableAds = false, modelId = "webllm:Qwen3-1.7B-q4f16_1-MLC", diarBackend = "webgpu" } = {}) => {
     $("enable-llm").checked = enableLlm;
     if ($("enable-chapters")) $("enable-chapters").checked = enableChapters;
     if ($("enable-ads")) $("enable-ads").checked = enableAds;

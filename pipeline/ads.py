@@ -1021,6 +1021,8 @@ def detect_ads(
     context: dict | None = None,
     chapters_data: dict | None = None,
     wav_path: Path | None = None,
+    method: str = "hybrid",
+    embed_model: str = "BAAI/bge-small-en-v1.5",
     adapter: str = "codex",
     model: str | None = None,
     effort: str | None = None,
@@ -1053,6 +1055,43 @@ def detect_ads(
             "ad_count": len(ads),
             "ad_seconds": ad_seconds,
             "ad_fraction": round(ad_seconds / ep_dur, 4) if ep_dur > 0 else 0.0,
+            "ads": ads,
+        }
+
+    if method == "classifier" and not heuristic_only:
+        import ad_classifier
+        import chapterize
+
+        raw_turns = [{k: v for k, v in t.items() if k != "speaker_name"} for t in turns]
+        beats = chapterize.build_segments(raw_turns, target_words=45)
+        emb = chapterize.embed_segments_bge(beats, model_name=embed_model) if beats else np.zeros((0, 384), dtype=np.float32)
+        pcm = ad_classifier.load_wav_16k(wav_path)
+        show_title = str(((context or {}).get("show") or {}).get("title") or "")
+        cls = ad_classifier.classify_ads_from_beats(
+            beats,
+            turns,
+            emb,
+            pcm16k=pcm,
+            duration=duration,
+            show_title=show_title,
+            sponsors=sponsors,
+        )
+        ads = cls["ads"]
+        ad_seconds = round(sum(a["duration"] for a in ads), 2)
+        return {
+            "method": "classifier",
+            "adapter": None,
+            "model": embed_model,
+            "duration": round(duration, 2),
+            "elapsed_seconds": round(time.time() - t0, 2),
+            "candidate_windows": len(beats),
+            "llm_calls": 0,
+            "llm_errors": 0,
+            "dai_spans": cls["dai_spans"],
+            "show_notes_sponsors": [s["name"] for s in sponsors],
+            "ad_count": len(ads),
+            "ad_seconds": ad_seconds,
+            "ad_fraction": round(ad_seconds / duration, 4) if duration > 0 else 0.0,
             "ads": ads,
         }
 
@@ -1168,7 +1207,11 @@ def main() -> None:
     parser.add_argument("out", help="Output ads.json path (ads.md is written alongside it)")
     parser.add_argument("--context", help="Optional context.json (RSS show info & show notes)")
     parser.add_argument("--chapters", help="Optional chapters.json (uses published Ad/Sponsor chapters deterministically)")
-    parser.add_argument("--audio", help="Optional 16 kHz mono WAV for acoustic loudness cues")
+    parser.add_argument("--audio", help="Optional 16 kHz mono WAV for acoustic cues")
+    parser.add_argument("--method", choices=["classifier", "hybrid", "heuristic"], default="hybrid",
+                        help="Detection method when published chapters are absent (default: hybrid)")
+    parser.add_argument("--embed-model", default="BAAI/bge-small-en-v1.5",
+                        help="BGE embedding model for --method classifier")
     parser.add_argument("--adapter", choices=ADAPTERS, default="codex")
     parser.add_argument("--model", help="LLM model name for Stage B verification")
     parser.add_argument("--effort", help="Reasoning effort (low/medium/high)")
@@ -1196,13 +1239,15 @@ def main() -> None:
         context=context,
         chapters_data=chapters_data,
         wav_path=wav_path,
+        method="heuristic" if args.heuristic_only else args.method,
+        embed_model=args.embed_model,
         adapter=args.adapter,
         model=args.model,
         effort=args.effort,
         base_url=args.base_url,
         timeout=args.timeout,
         concurrency=args.concurrency,
-        heuristic_only=args.heuristic_only,
+        heuristic_only=args.heuristic_only or args.method == "heuristic",
     )
 
     out_path.parent.mkdir(parents=True, exist_ok=True)

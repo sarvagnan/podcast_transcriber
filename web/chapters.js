@@ -324,9 +324,8 @@ export function startChapterEmbeddings(turns, onLog, speakerMap) {
     return { update, cancel, take: () => failed ? null : worker };
 }
 
-export function segmentChaptersInBrowser({
+export function embedBeatsInBrowser({
     turns,
-    totalDuration,
     speakerMap = null,
     modelId = "Xenova/bge-small-en-v1.5",
     early,
@@ -334,26 +333,15 @@ export function segmentChaptersInBrowser({
     onLog,
 }) {
     const beats = buildBeats(turns, speakerMap, 45);
-    if (beats.length < 6) {
+    if (!beats.length) {
         early?.cancel();
         return Promise.resolve({
-            chapters: [
-                {
-                    id: 0,
-                    startTime: 0,
-                    endTime: Math.round(totalDuration * 100) / 100,
-                    timestamp: "0:00:00",
-                    title: "Full Episode",
-                    summary: "",
-                    excerpt: spanExcerpt(beats),
-                },
-            ],
-            chosenLam: 0,
-            varEp: 0,
-            beatCount: beats.length,
+            beats,
+            embeddings: new Float32Array(0),
+            dim: 384,
             embedLoadMs: 0,
             embedRunMs: 0,
-            dpMs: 0,
+            reusedBeats: 0,
         });
     }
 
@@ -371,40 +359,13 @@ export function segmentChaptersInBrowser({
             else if (msg.type === "log") onLog?.(msg.msg);
             else if (msg.type === "done") {
                 cleanup();
-                const tDp0 = performance.now();
-                const { cuts, chosenLam, varEp } = adaptiveDpSegment(
-                    msg.embeddings,
-                    msg.dim,
-                    beats,
-                    totalDuration,
-                );
-                const dpMs = performance.now() - tDp0;
-                const starts = [0, ...cuts];
-                const chapters = starts.map((a, idx) => {
-                    const b = idx + 1 < starts.length ? starts[idx + 1] : beats.length;
-                    const startTime = a > 0 ? Math.round(beats[a].start * 100) / 100 : 0;
-                    const endTime = b < beats.length
-                        ? Math.round(beats[b].start * 100) / 100
-                        : Math.round(totalDuration * 100) / 100;
-                    return {
-                        id: idx,
-                        startTime,
-                        endTime,
-                        timestamp: fmtTime(startTime),
-                        title: `Chapter ${idx + 1}`,
-                        summary: "",
-                        excerpt: spanExcerpt(beats.slice(a, b)),
-                    };
-                });
                 resolve({
-                    chapters,
-                    chosenLam: Math.round(chosenLam * 1000) / 1000,
-                    varEp: Math.round(varEp * 10000) / 10000,
-                    beatCount: beats.length,
+                    beats,
+                    embeddings: msg.embeddings,
+                    dim: msg.dim,
                     embedLoadMs: msg.loadMs,
                     embedRunMs: msg.runMs,
                     reusedBeats: msg.reusedBeats || 0,
-                    dpMs,
                 });
             } else if (msg.type === "error") {
                 cleanup();
@@ -419,6 +380,93 @@ export function segmentChaptersInBrowser({
     }).catch(error => {
         if (!started) throw error;
         onLog?.("Retrying chapter embeddings with the complete transcript.");
-        return segmentChaptersInBrowser({ turns, totalDuration, speakerMap, modelId, onProgress, onLog });
+        return embedBeatsInBrowser({ turns, speakerMap, modelId, onProgress, onLog });
     });
+}
+
+export function segmentChaptersFromBeats({
+    beats,
+    embeddings,
+    dim,
+    totalDuration,
+    embedLoadMs = 0,
+    embedRunMs = 0,
+    reusedBeats = 0,
+}) {
+    if (beats.length < 6) {
+        return {
+            chapters: [
+                {
+                    id: 0,
+                    startTime: 0,
+                    endTime: Math.round(totalDuration * 100) / 100,
+                    timestamp: "0:00:00",
+                    title: "Full Episode",
+                    summary: "",
+                    excerpt: spanExcerpt(beats),
+                },
+            ],
+            chosenLam: 0,
+            varEp: 0,
+            beatCount: beats.length,
+            embedLoadMs,
+            embedRunMs,
+            reusedBeats,
+            dpMs: 0,
+        };
+    }
+
+    const tDp0 = performance.now();
+    const { cuts, chosenLam, varEp } = adaptiveDpSegment(
+        embeddings,
+        dim,
+        beats,
+        totalDuration,
+    );
+    const dpMs = performance.now() - tDp0;
+    const starts = [0, ...cuts];
+    const chapters = starts.map((a, idx) => {
+        const b = idx + 1 < starts.length ? starts[idx + 1] : beats.length;
+        const startTime = a > 0 ? Math.round(beats[a].start * 100) / 100 : 0;
+        const endTime = b < beats.length
+            ? Math.round(beats[b].start * 100) / 100
+            : Math.round(totalDuration * 100) / 100;
+        return {
+            id: idx,
+            startTime,
+            endTime,
+            timestamp: fmtTime(startTime),
+            title: `Chapter ${idx + 1}`,
+            summary: "",
+            excerpt: spanExcerpt(beats.slice(a, b)),
+        };
+    });
+    return {
+        chapters,
+        chosenLam: Math.round(chosenLam * 1000) / 1000,
+        varEp: Math.round(varEp * 10000) / 10000,
+        beatCount: beats.length,
+        embedLoadMs,
+        embedRunMs,
+        reusedBeats,
+        dpMs,
+    };
+}
+
+export async function segmentChaptersInBrowser({
+    turns,
+    totalDuration,
+    speakerMap = null,
+    modelId = "Xenova/bge-small-en-v1.5",
+    early,
+    onProgress,
+    onLog,
+}) {
+    const beats = buildBeats(turns, speakerMap, 45);
+    if (beats.length < 6) {
+        early?.cancel();
+        return segmentChaptersFromBeats({ beats, embeddings: new Float32Array(0), dim: 384, totalDuration });
+    }
+    const embedded = await embedBeatsInBrowser({ turns, speakerMap, modelId, early, onProgress, onLog });
+    return segmentChaptersFromBeats({ ...embedded, totalDuration });
 }

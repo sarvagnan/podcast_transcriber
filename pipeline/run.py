@@ -54,6 +54,7 @@ from transcribe import (
 
 PIPELINE_DIR = Path(__file__).resolve().parent
 ALL_STAGES = ("transcribe", "diarize", "combine", "correct", "chapters", "ads", "viewer")
+DEFAULT_STAGES = tuple(s for s in ALL_STAGES if s != "ads")
 
 
 def _log(msg: str, *, to_stderr: bool) -> None:
@@ -92,8 +93,14 @@ def resolve_stages(args) -> set[str]:
         # Positive flags select only the requested stages (opt-in mode)
         selected = explicit_on - explicit_off
     else:
-        # Default: run all stages except those explicitly disabled with --no-<stage>
-        selected = set(ALL_STAGES) - explicit_off
+        # Default: run all stages except optional external ad detection (opt-in via
+        # --ads-adapter/--ads-model/--ads-effort/--ads-heuristic-only, --stages, or --ads).
+        selected = set(DEFAULT_STAGES) - explicit_off
+        if (
+            "ads" not in explicit_off
+            and any(getattr(args, k, None) for k in ("ads_adapter", "ads_model", "ads_effort", "ads_heuristic_only"))
+        ):
+            selected.add("ads")
 
     return selected
 
@@ -268,7 +275,8 @@ def main():
                 ch_adapter, ch_model = "local", args.chapter_embed_model
             _log(f"  chapters:     {ch_path} + {out_dir / 'chapters.md'} ({args.chapter_method}, {ch_adapter}/{ch_model}, {mode})", to_stderr=to_stderr)
         if "ads" in selected:
-            ads_mode = "heuristic-only" if args.ads_heuristic_only else f"{ads_adapter}/{ads_model}"
+            use_llm_ads = bool(args.ads_adapter or args.ads_model or args.ads_effort)
+            ads_mode = "heuristic-only" if args.ads_heuristic_only else (f"{ads_adapter}/{ads_model}" if use_llm_ads else "classifier")
             _log(f"  ads:          {ads_path} + {out_dir / 'ads.md'} ({ads_mode}, non-destructive tag)", to_stderr=to_stderr)
         if "viewer" in selected:
             _log(f"  viewer:       {viewer_path}", to_stderr=to_stderr)
@@ -390,6 +398,8 @@ def main():
             cmd += ["--base-url", args.base_url]
         if has_context:
             cmd += ["--context", str(ctx_path)]
+        if wav_path.is_file():
+            cmd += ["--audio", str(wav_path)]
         _run(cmd, "correct", to_stderr=to_stderr)
 
     # Stage 5: Chapters
@@ -432,11 +442,17 @@ def main():
         ads_input = corr_path if corr_path.is_file() else comb_path
         if not ads_input.is_file():
             raise SystemExit(f"[ads] missing required input {corr_path} or {comb_path}")
+        use_llm_ads = bool(args.ads_adapter or args.ads_model or args.ads_effort)
+        ads_method = "heuristic" if args.ads_heuristic_only else ("hybrid" if use_llm_ads else "classifier")
         cmd = [
             py,
             str(PIPELINE_DIR / "ads.py"),
             str(ads_input),
             str(ads_path),
+            "--method",
+            ads_method,
+            "--embed-model",
+            args.chapter_embed_model,
             "--adapter",
             ads_adapter,
             "--concurrency",

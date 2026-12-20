@@ -444,6 +444,7 @@ export function resolveSpeakers(rows, people, turns, context = {}) {
         ...(context?.episode?.people || []).map(p => p.name)].join(" "));
     const description = key(show.description || "");
     let spoken;
+    const rssOnly = [];
     for (const { id, evidence: i } of rows) {
         const name = proposed.get(id);
         if (!name || (!name.includes(" ") && !people.some(p => p.name === name))) continue;
@@ -457,8 +458,13 @@ export function resolveSpeakers(rows, people, turns, context = {}) {
         }
         if (name.includes(" ") && (people.some(p => p.name === name) ||
                 (metadata.includes(key(name).replace(/ jr$/, "")) && counts.get(id) > 1))) {
-            record(id, name, 1, null);
+            if (!clues.get(id)?.size) rssOnly.push([id, name]);
         }
+    }
+    // Reject RSS-only fallback whenever two or more voices lack transcript evidence:
+    // without an anchor in the audio, models guess feed order and swap speakers.
+    if (rssOnly.length === 1) {
+        record(rssOnly[0][0], rssOnly[0][1], 1, null);
     }
     const strongest = list => {
         const high = Math.max(...list.map(c => c.score));
