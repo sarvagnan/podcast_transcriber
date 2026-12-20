@@ -37,6 +37,10 @@ from pathlib import Path
 import numpy as np
 
 from adapters import ADAPTERS, run_agent
+try:
+    from . import core_native
+except ImportError:
+    import core_native
 from transcript_text import words_text
 
 
@@ -260,96 +264,24 @@ def segment_sentences(turns: list[dict], *, pause_split_s: float = 1.8, max_word
 
 
 def extract_show_notes_sponsors(context: dict | None) -> list[dict]:
-    """Extract likely external sponsors (name, domain) from RSS show notes."""
+    """Extract likely external sponsors (name, domain) from RSS show notes via shared Rust core."""
     if not context:
         return []
     show = context.get("show") or {}
     ep = context.get("episode") or {}
-    show_title = str(show.get("title") or "").strip().lower()
-    own_hosts = {
-        h for h in (_norm_host(show.get("link", "")), _norm_host(ep.get("link", ""))) if h
-    }
-    # Also exclude root domain variants of own_hosts
-    own_roots = {".".join(h.split(".")[-2:]) for h in own_hosts if "." in h}
-    show_words = {w for w in re.findall(r"[a-z0-9]{3,}", show_title)}
-
-    sn = str(ep.get("show_notes") or ep.get("description") or ep.get("summary") or "")
-    if not sn.strip():
-        return []
-
-    sponsors: list[dict] = []
-    seen_keys: set[str] = set()
-
-    def add_sponsor(name: str, domain: str = "") -> None:
-        clean_name = re.sub(r"^[\-\*•\s]+", "", name).strip(" :.,;()[]\"'")
-        clean_name = re.sub(r"\s+", " ", clean_name)
-        host = _norm_host(domain)
-        root = ".".join(host.split(".")[-2:]) if "." in host else host
-        if host and (host in own_hosts or root in own_roots or host in _NON_SPONSOR_DOMAINS or root in _NON_SPONSOR_DOMAINS):
-            return
-        if not clean_name and host:
-            clean_name = host.split(".")[0].title()
-        if not clean_name or len(clean_name) < 2 or len(clean_name) > 50:
-            return
-        low = clean_name.lower()
-        # Reject self-references to the podcast or network membership
-        if low in ("links", "show notes", "chapters", "sponsors", "sponsor", "listener support", "members", "membership"):
-            return
-        if show_title and (low == show_title or (len(low) >= 4 and low in show_title)):
-            return
-        if any(w in low for w in ("podcast network", "feedback", "patreon", "membership", "patreon")):
-            return
-        key = host or low
-        if key in seen_keys:
-            return
-        seen_keys.add(key)
-        sponsors.append({"name": clean_name, "domain": host})
-
-    # Isolate sponsor section(s) from show notes
-    section_starts = [
-        m.start()
-        for m in re.finditer(
-            r"(?:this episode(?: of .{1,60})? is |today'?s (?:episode|show) is |show is )?(?:sponsored by|brought to you by|sponsors\s*:)",
-            sn,
-            re.I,
-        )
-    ]
-    for pos in section_starts:
-        chunk = sn[pos : pos + 1600]
-        # Cut at obvious next heading or horizontal rule like "---", "Links and Show Notes", "Follow us on socials:"
-        stop = re.search(
-            r"\n\s*(?:---+|\*\*\*+|(?:links(?:\s+and\s+show\s+notes)?|show\s+notes|chapters|follow\s+us[^\n]*|subscribe|credits|hosts|hosted\s+on|join\s+the\s+discord|intro/outro|learn\s+more\s+about\s+your\s+ad)\b)",
-            chunk,
-            re.I,
-        )
-        if stop and stop.start() > 15:
-            chunk = chunk[: stop.start()]
-
-        # Pattern 1: "- Fitbod (http://fitbod.me/analogue): ..."
-        for m in re.finditer(r"(?:^|\n|\s)[\-\*•]\s*([A-Z0-9][A-Za-z0-9 &'.+\-]{1,40}?)\s*\((https?://[^\s)]+)\)", chunk):
-            add_sponsor(m.group(1), m.group(2))
-
-        # Pattern 2: "Base44: https://www.base44.com/wave" or "Base44 - https://..."
-        for m in re.finditer(r"(?:^|\n|\s)([A-Z0-9][A-Za-z0-9 &'.+\-]{1,35}?)\s*[:\-–]\s*(https?://[^\s)]+)", chunk):
-            name_cand = m.group(1).strip()
-            if not re.search(r"\b(?:sponsored by|brought to you by|sponsors)\b", name_cand, re.I):
-                add_sponsor(name_cand, m.group(2))
-
-        # Pattern 3: inline "brought to you by State Farm." / "sponsored by Apple Card"
-        for m in re.finditer(r"(?:brought to you by|sponsored by)\s+([A-Z][A-Za-z0-9 &'.+\-]{1,38}?)(?=[.,;\n\)]|\s+(?:and\s+listener|use\s+code|get\s+|save\s+|visit\s+|go\s+to\s+|create\s+))", chunk):
-            raw = m.group(1).strip()
-            # Split "X and Y" if short
-            for part in re.split(r"\s+and\s+", raw):
-                add_sponsor(part, "")
-
-        # Pattern 4: bare URLs inside the sponsor section
-        for m in re.finditer(r"https?://([^\s\)\"'>]+)", chunk):
-            host = _norm_host("https://" + m.group(1))
-            if host and host not in seen_keys:
-                # Ignore own show slug check; add_sponsor filters non-sponsor domains
-                add_sponsor(host.split(".")[0].title(), host)
-
-    return sponsors
+    res = core_native.call_json(
+        "pc_extract_sponsors_json",
+        {
+            "show": {"title": str(show.get("title") or ""), "link": str(show.get("link") or "")},
+            "episode": {
+                "link": str(ep.get("link") or ""),
+                "show_notes": str(ep.get("show_notes") or ""),
+                "description": str(ep.get("description") or ""),
+                "summary": str(ep.get("summary") or ""),
+            },
+        },
+    )
+    return (res or {}).get("sponsors", [])
 
 
 def _compute_orphan_speakers(sentences: list[dict], duration: float) -> dict[int, list[tuple[float, float]]]:
@@ -923,41 +855,9 @@ def tag_chapters_file(path: Path, ads: list[dict]) -> int:
     return tagged
 
 
-CHAPTER_AD_BRACKET = re.compile(
-    r"^(?:[\[(]\s*(?:ads?|sponsors?|sponsored|advertisements?)\s*[\])]\s*(?:[-–—:|]\s*)?(.*)"
-    r"|(.*?)\s*[\[(]\s*(?:ads?|sponsors?|sponsored|advertisements?)\s*[\])])$",
-    re.I,
-)
-CHAPTER_AD_PREFIX = re.compile(
-    r"^(?:sponsored\s+by\s+|(?:ads?|sponsors?|sponsored|advertisements?)"
-    r"(?:\s+(?:break|read|spot|segment|message))?(?:\s*#?\d+)?"
-    r"(?:\s*[:|]\s*|\s+[-–—]\s*|\s*[–—]\s*))(.*)$",
-    re.I,
-)
-CHAPTER_AD_EXACT = re.compile(
-    r"^(?:ads?|sponsors?|advertisements?|(?:ad|sponsor)\s+(?:break|read|spot|segment|message))(?:\s*#?\d+)?$",
-    re.I,
-)
-
-
 def published_chapter_ad_sponsor(title: str) -> str | None:
-    raw = str(title or "").strip()
-    if not raw:
-        return None
-    bracket = CHAPTER_AD_BRACKET.match(raw)
-    prefix = None if bracket else CHAPTER_AD_PREFIX.match(raw)
-    if not bracket and not prefix and not CHAPTER_AD_EXACT.match(raw):
-        return None
-    sponsor = ""
-    if bracket:
-        sponsor = (bracket.group(1) if bracket.group(1) is not None else bracket.group(2) or "").strip()
-    elif prefix:
-        sponsor = (prefix.group(1) or "").strip()
-    if len(sponsor) > 48 or "(" in sponsor:
-        cleaned = sponsor.split("(")[0].split(" - ")[0].strip()
-        if cleaned:
-            sponsor = cleaned
-    return sponsor[:48]
+    res = core_native.call_json("pc_published_chapter_ad_sponsor_json", {"title": str(title or "")})
+    return (res or {}).get("sponsor")
 
 
 def published_chapters_source(chapters_data: dict | None) -> str | None:
@@ -978,41 +878,30 @@ def published_chapters_source(chapters_data: dict | None) -> str | None:
 
 
 def ads_from_published_chapters(chapters: list[dict], duration: float = 0.0) -> list[dict]:
-    ads: list[dict] = []
-    for i, ch in enumerate(chapters or []):
+    items = []
+    for ch in chapters or []:
         if not isinstance(ch, dict):
             continue
-        sponsor = published_chapter_ad_sponsor(ch.get("title", ""))
-        if sponsor is None:
+        start_val = ch.get("startTime", ch.get("start"))
+        if start_val is None:
             continue
         try:
-            start = float(ch.get("startTime", ch.get("start")))
+            start = float(start_val)
         except (TypeError, ValueError):
             continue
+        item = {"title": str(ch.get("title") or ""), "startTime": start}
         end_val = ch.get("endTime", ch.get("end"))
-        if end_val is None:
-            if i + 1 < len(chapters) and isinstance(chapters[i + 1], dict):
-                end_val = chapters[i + 1].get("startTime", chapters[i + 1].get("start"))
-            else:
-                end_val = duration
-        try:
-            end = float(end_val)
-        except (TypeError, ValueError):
-            continue
-        if not (math.isfinite(start) and math.isfinite(end) and end > start):
-            continue
-        ads.append(
-            {
-                "id": len(ads),
-                "start": round(start, 2),
-                "end": round(end, 2),
-                "duration": round(end - start, 2),
-                "ad_type": "sponsor_read",
-                "sponsor": sponsor,
-                "reason": f"Published chapter: {str(ch.get('title') or '').strip()}",
-            }
-        )
-    return ads
+        if end_val is not None:
+            try:
+                item["endTime"] = float(end_val)
+            except (TypeError, ValueError):
+                pass
+        items.append(item)
+    res = core_native.call_json(
+        "pc_ads_from_published_chapters_json",
+        {"chapters": items, "duration": float(duration or 0.0)},
+    )
+    return (res or {}).get("ads", [])
 
 
 def detect_ads(

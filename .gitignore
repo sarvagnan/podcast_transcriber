@@ -38,7 +38,7 @@ test-results/
 /diarize_c/diarize_portable
 /diarize_c/*.o
 /diarize_c/shaders.h
-/ad_classifier_rs/target/
+/podcast_core/target/
 
 # Beads / Dolt files (added by bd init)
 .dolt/

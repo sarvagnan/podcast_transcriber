@@ -1,18 +1,19 @@
 [package]
-name = "ad_classifier"
+name = "podcast_core"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-description = "Shared multimodal podcast DAI and external ad classifier (WASM + native cdylib)"
+description = "Shared Rust core for Podcast Transcriber (WASM + native cdylib)"
 
 [lib]
-name = "ad_classifier"
+name = "podcast_core"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-regex-lite = "0.1"
+regex = { version = "1", default-features = false, features = ["std", "perf-cache", "perf-backtrack", "unicode-case", "unicode-gencat", "unicode-perl", "unicode-script"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+unicode-normalization = "0.1"
 
 [dev-dependencies]
 proptest = "1"

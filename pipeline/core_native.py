@@ -1,0 +1,113 @@
+"""Shared ctypes bridge to the single Rust core library (`podcast_core`).
+
+Loads `podcast_core/target/release/libpodcast_core.{dylib,so,dll}` once and provides
+zero-copy `f32` buffer helpers matching `web/core_wasm.js`.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import json
+import sys
+from pathlib import Path
+
+import numpy as np
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+_LIB: ctypes.CDLL | None = None
+_BOUND: set[str] = set()
+
+
+def _default_lib_path() -> Path:
+    release_dir = REPO_ROOT / "podcast_core" / "target" / "release"
+    if sys.platform == "darwin":
+        return release_dir / "libpodcast_core.dylib"
+    if sys.platform == "win32":
+        return release_dir / "podcast_core.dll"
+    return release_dir / "libpodcast_core.so"
+
+
+def load_lib() -> ctypes.CDLL:
+    global _LIB
+    if _LIB is not None:
+        return _LIB
+    lib_path = _default_lib_path()
+    if not lib_path.is_file():
+        raise FileNotFoundError(
+            f"Shared Rust core library not found at {lib_path}. "
+            "Build it with: make -C podcast_core native"
+        )
+    lib = ctypes.CDLL(str(lib_path))
+    lib.pc_dealloc_u8.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+    lib.pc_dealloc_u8.restype = None
+    lib.pc_set_ad_weights_json.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
+    lib.pc_set_ad_weights_json.restype = ctypes.c_int32
+    _LIB = lib
+    return lib
+
+
+def _bind_json(lib: ctypes.CDLL, name: str, n_f32: int):
+    fn = getattr(lib, name)
+    if name not in _BOUND:
+        args: list = [ctypes.c_char_p, ctypes.c_size_t]
+        for _ in range(n_f32):
+            args.extend([ctypes.POINTER(ctypes.c_float), ctypes.c_size_t])
+        args.append(ctypes.POINTER(ctypes.c_uint32))
+        fn.argtypes = args
+        fn.restype = ctypes.c_void_p
+        _BOUND.add(name)
+    return fn
+
+
+def _read_and_free(lib: ctypes.CDLL, out_ptr: int | None, out_len: int):
+    if not out_ptr:
+        return None
+    try:
+        return json.loads(ctypes.string_at(out_ptr, out_len).decode("utf-8"))
+    finally:
+        lib.pc_dealloc_u8(out_ptr, out_len)
+
+
+def _as_f32_ptr(arr):
+    if arr is None or len(arr) == 0:
+        return None, ctypes.POINTER(ctypes.c_float)(), 0
+    buf = np.ascontiguousarray(arr, dtype=np.float32).reshape(-1)
+    return buf, buf.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), len(buf)
+
+
+def set_ad_weights_bytes(raw: bytes) -> None:
+    lib = load_lib()
+    rc = lib.pc_set_ad_weights_json(raw, len(raw))
+    if rc != 0:
+        raise RuntimeError(f"Failed to load ad classifier weights (rc={rc})")
+
+
+def call_json(fn_name: str, payload: dict):
+    lib = load_lib()
+    fn = _bind_json(lib, fn_name, 0)
+    raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    out_len = ctypes.c_uint32(0)
+    out_ptr = fn(raw, len(raw), ctypes.byref(out_len))
+    return _read_and_free(lib, out_ptr, int(out_len.value))
+
+
+def call_json_f32(fn_name: str, payload: dict, arr):
+    lib = load_lib()
+    fn = _bind_json(lib, fn_name, 1)
+    raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    _keep, ptr, length = _as_f32_ptr(arr)
+    out_len = ctypes.c_uint32(0)
+    out_ptr = fn(raw, len(raw), ptr, length, ctypes.byref(out_len))
+    return _read_and_free(lib, out_ptr, int(out_len.value))
+
+
+def call_json_f32x2(fn_name: str, payload: dict, arr1, arr2):
+    lib = load_lib()
+    fn = _bind_json(lib, fn_name, 2)
+    raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    _k1, p1, l1 = _as_f32_ptr(arr1)
+    _k2, p2, l2 = _as_f32_ptr(arr2)
+    out_len = ctypes.c_uint32(0)
+    out_ptr = fn(raw, len(raw), p1, l1, p2, l2, ctypes.byref(out_len))
+    return _read_and_free(lib, out_ptr, int(out_len.value))

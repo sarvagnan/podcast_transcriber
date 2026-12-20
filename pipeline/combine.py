@@ -5,6 +5,10 @@ import json
 import sys
 
 import numpy as np
+try:
+    from . import core_native
+except ImportError:
+    import core_native
 from speaker_recovery import MIN_PROB, retry, stalls
 from transcript_text import restore_text, words_text
 
@@ -61,41 +65,41 @@ def assign_words(
     words, probs, frame, measure_leads=True, *, legacy=False, unresolved=()
 ):
     """Return the original speaker IDs, confidence margins and fallback count."""
-    speakers, previous, low_confidence = [], None, 0
-    last_end = None
-    leads = []
-    for word in words:
-        lo = max(0, int(word["start"] / frame))
-        hi = max(lo + 1, int(np.ceil(word["end"] / frame)))
-        span = probs[lo:hi]
-        speaker, confidence = None, 0.0
-        lead = 0.0
-        if len(span):
-            mean = span.mean(axis=0)
-            speaker, confidence = int(mean.argmax()), float(mean.max())
-            if confidence >= MIN_PROB and measure_leads:
-                second = np.partition(mean, -2)[-2] if mean.size > 1 else 0.0
-                lead = confidence - float(second)
-        if any(a <= word["start"] < b for a, b in unresolved):
-            speaker, lead, previous, last_end = UNKNOWN, 0.0, None, None
-            low_confidence += 1
-        elif speaker is None or not np.isfinite(confidence) or confidence < MIN_PROB:
-            low_confidence += 1
-            if legacy:  # Reproduce historical listening experiments.
-                speaker = previous if previous is not None else speaker
-            else:
-                speaker = (
-                    previous
-                    if last_end is not None and word["end"] <= last_end + MAX_GAP
-                    else UNKNOWN
-                )
-        else:
-            last_end = word["end"]
-        leads.append(lead)
-        speakers.append(speaker)
-        previous = speaker
-
-    return speakers, leads, low_confidence
+    arr = np.asarray(probs, dtype=np.float32)
+    frames = int(arr.shape[0]) if arr.ndim >= 1 else 0
+    num_speakers = int(arr.shape[1]) if arr.ndim == 2 else 8
+    res = core_native.call_json_f32(
+        "pc_combine_transcript_json",
+        {
+            "words": [
+                {
+                    **w,
+                    "text": str(w.get("text", "")),
+                    "start": float(w.get("start", 0.0)),
+                    "end": float(w.get("end", 0.0)),
+                }
+                for w in words
+            ],
+            "frames": frames,
+            "num_speakers": num_speakers,
+            "frame_sec": float(frame),
+            "min_prob": MIN_PROB,
+            "max_flip_run": MAX_STRAY_RUN,
+            "smoothing": "none",
+            "min_majority": 0.0,
+            "max_turn_gap": None,
+            "strip_closing_quotes": False,
+            "legacy": bool(legacy),
+            "measure_leads": bool(measure_leads),
+            "unresolved": [list(r) for r in unresolved],
+        },
+        arr,
+    )
+    if not res:
+        return [], [], 0
+    speakers = [int(s) for s in res["speakers"]]
+    leads = [float(v) for v in res["leads"]] if measure_leads else [0.0] * len(speakers)
+    return speakers, leads, int(res["lowConfCount"])
 
 
 def smooth(words, speakers, leads, mode):

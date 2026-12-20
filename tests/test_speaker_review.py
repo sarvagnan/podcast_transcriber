@@ -33,7 +33,7 @@ class Smoothing(unittest.TestCase):
         ids, leads, fallback = combine.assign_words(words, probs, 1)
         self.assertEqual(ids, [1, 0, 0, 0])
         self.assertEqual(fallback, 2)
-        np.testing.assert_allclose(leads, [1, 0.05, 0, 0])
+        np.testing.assert_allclose(leads, [1, 0.05, 0, 0], rtol=1e-6)
 
 
 class Review(unittest.TestCase):

@@ -9,6 +9,11 @@ from pathlib import Path
 
 import numpy as np
 
+try:
+    from . import core_native
+except ImportError:
+    import core_native
+
 MIN_PROB = 0.3
 
 
@@ -24,15 +29,23 @@ def flat_regions(probs, frame):
 
 
 def stalls(words, probs, frame):
-    regions = flat_regions(probs, frame)
-    if not regions:
+    if probs is None or len(probs) == 0:
         return []
-    starts = np.array([w["start"] for w in words])
-    return [
-        (a * frame, b * frame)
-        for a, b in regions
-        if np.count_nonzero((starts >= a * frame) & (starts < b * frame)) >= 3
-    ]
+    arr = np.asarray(probs, dtype=np.float32)
+    frames = int(arr.shape[0])
+    num_speakers = int(arr.shape[1]) if arr.ndim == 2 else 8
+    res = core_native.call_json_f32(
+        "pc_speaker_stalls_json",
+        {
+            "word_starts": [float(w["start"]) for w in words],
+            "frames": frames,
+            "num_speakers": num_speakers,
+            "frame_sec": float(frame),
+            "min_prob": MIN_PROB,
+        },
+        arr,
+    )
+    return [tuple(r) for r in (res or {}).get("regions", [])]
 
 
 def recovered_path(combined):

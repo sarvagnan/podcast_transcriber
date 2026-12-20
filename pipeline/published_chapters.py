@@ -2,36 +2,20 @@
 
 import json
 import math
-import re
 import subprocess
 
-STAMP = r"(?:\d{1,2}:[0-5]\d|\d{1,3}):[0-5]\d(?:\.\d{1,3})?"
-TIME_FIRST = re.compile(rf"^[(\[]?({STAMP})(?!:\d)(?:[)\]]|\s+|[-–—:|])\s*(?:[-–—:|]\s*)?(.+)$")
-TITLE_FIRST = re.compile(rf"^(.+?)\s+(?:[-–—|]\s+|(?=[(\[]))[(\[]?({STAMP})[)\]]?$")
+try:
+    from . import core_native
+except ImportError:
+    import core_native
 
 
 def from_notes(notes, duration):
-    chapters = []
-    for raw in (notes or "").splitlines():
-        line = re.sub(r"\(https?://\S+\)", "", raw, flags=re.IGNORECASE).strip()
-        line = re.sub(r"^(?:[-*•▪]|\d+[.)])\s+", "", line)
-        if match := TIME_FIRST.match(line):
-            stamp, title = match.groups()
-        elif match := TITLE_FIRST.match(line):
-            title, stamp = match.groups()
-        else:
-            continue
-        start = 0.0
-        for part in stamp.split(":"):
-            start = start * 60 + float(part)
-        if start >= duration or not any(c.isalnum() for c in title):
-            continue
-        if chapters and start <= chapters[-1]["startTime"]:
-            continue
-        if chapters:
-            chapters[-1]["endTime"] = start
-        chapters.append({"startTime": start, "endTime": duration, "title": title.strip()})
-    return chapters if len(chapters) >= 2 else []
+    payload = {"notes": str(notes or "")}
+    if duration is not None and math.isfinite(duration):
+        payload["duration"] = float(duration)
+    res = core_native.call_json("pc_chapters_from_notes_json", payload)
+    return (res or {}).get("chapters", [])
 
 
 def published_chapters(audio, notes, duration):

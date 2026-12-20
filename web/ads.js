@@ -3,6 +3,7 @@
 // in the same single model load used for Speaker ID and Chapter Titling.
 
 import { wordsText } from "./transcript.js";
+import { callJson } from "./core_wasm.js";
 import { fmtTime } from "./rss.js";
 
 const ABBREVS = new Set([
@@ -147,56 +148,15 @@ export function extractShowNotesSponsors(context) {
     if (!context) return [];
     const show = context.show || {};
     const ep = context.episode || {};
-    const showTitle = String(show.title || "").trim().toLowerCase();
-    const ownHosts = new Set([normHost(show.link), normHost(ep.link)].filter(Boolean));
-    const ownRoots = new Set([...ownHosts].map(hostRoot));
-    const sn = String(ep.show_notes || ep.description || ep.summary || "");
-    if (!sn.trim()) return [];
-
-    const sponsors = [];
-    const seen = new Set();
-    const addSponsor = (name, domain = "") => {
-        let clean = String(name || "").replace(/^[\-*•\s]+/, "").replace(/^[\s:.,;()[\]"']+|[\s:.,;()[\]"']+$/g, "");
-        clean = clean.replace(/\s+/g, " ");
-        const host = normHost(domain);
-        const root = host ? hostRoot(host) : "";
-        if (host && (ownHosts.has(host) || ownRoots.has(root) || NON_SPONSOR_DOMAINS.has(host) || NON_SPONSOR_DOMAINS.has(root))) {
-            return;
-        }
-        if (!clean && host) clean = host.split(".")[0].replace(/^./, (c) => c.toUpperCase());
-        if (!clean || clean.length < 2 || clean.length > 50) return;
-        const low = clean.toLowerCase();
-        if (["links", "show notes", "chapters", "sponsors", "sponsor", "listener support", "members", "membership"].includes(low)) return;
-        if (showTitle && (low === showTitle || (low.length >= 4 && showTitle.includes(low)))) return;
-        if (/(?:podcast network|feedback|patreon|membership)/i.test(low)) return;
-        const key = host || low;
-        if (seen.has(key)) return;
-        seen.add(key);
-        sponsors.push({ name: clean, domain: host });
-    };
-
-    const startRe = /(?:this episode(?: of .{1,60})? is |today'?s (?:episode|show) is |show is )?(?:sponsored by|brought to you by|sponsors\s*:)/gi;
-    let m;
-    while ((m = startRe.exec(sn)) !== null) {
-        let chunk = sn.slice(m.index, m.index + 1600);
-        const stopM = /\n\s*(?:---+|\*\*\*+|(?:links(?:\s+and\s+show\s+notes)?|show\s+notes|chapters|follow\s+us[^\n]*|subscribe|credits|hosts|hosted\s+on|join\s+the\s+discord|intro\/outro|learn\s+more\s+about\s+your\s+ad)\b)/i.exec(chunk);
-        if (stopM && stopM.index > 15) chunk = chunk.slice(0, stopM.index);
-
-        for (const bm of chunk.matchAll(/(?:^|\n|\s)[\-*•]\s*([A-Z0-9][A-Za-z0-9 &'.+\-]{1,40}?)\s*\((https?:\/\/[^\s)]+)\)/g)) {
-            addSponsor(bm[1], bm[2]);
-        }
-        for (const cm of chunk.matchAll(/(?:^|\n|\s)([A-Z0-9][A-Za-z0-9 &'.+\-]{1,35}?)\s*[:\-–]\s*(https?:\/\/[^\s)]+)/g)) {
-            if (!/\b(?:sponsored by|brought to you by|sponsors)\b/i.test(cm[1])) addSponsor(cm[1], cm[2]);
-        }
-        for (const im of chunk.matchAll(/(?:brought to you by|sponsored by)\s+([A-Z][A-Za-z0-9 &'.+\-]{1,38}?)(?=[.,;\n)]|\s+(?:and\s+listener|use\s+code|get\s+|save\s+|visit\s+|go\s+to\s+|create\s+))/g)) {
-            for (const part of im[1].split(/\s+and\s+/)) addSponsor(part, "");
-        }
-        for (const um of chunk.matchAll(/https?:\/\/([^\s)"'>]+)/g)) {
-            const host = normHost("https://" + um[1]);
-            if (host && !seen.has(host)) addSponsor(host.split(".")[0], host);
-        }
-    }
-    return sponsors;
+    return callJson("pc_extract_sponsors_json", {
+        show: { title: String(show.title || ""), link: String(show.link || "") },
+        episode: {
+            link: String(ep.link || ""),
+            show_notes: String(ep.show_notes || ""),
+            description: String(ep.description || ""),
+            summary: String(ep.summary || ""),
+        },
+    })?.sponsors || [];
 }
 
 function computeOrphanSpeakers(sentences, duration) {
@@ -566,91 +526,64 @@ export function mergeVerifiedAds(rawAds, sentences, sponsors = []) {
     return merged.map((a, idx) => ({ id: idx, ...a }));
 }
 
-const CHAPTER_AD_BRACKET = /^(?:[\[(]\s*(?:ads?|sponsors?|sponsored|advertisements?)\s*[\])]\s*(?:[-–—:|]\s*)?(.*)|(.*?)\s*[\[(]\s*(?:ads?|sponsors?|sponsored|advertisements?)\s*[\])])$/i;
-const CHAPTER_AD_PREFIX = /^(?:sponsored\s+by\s+|(?:ads?|sponsors?|sponsored|advertisements?)(?:\s+(?:break|read|spot|segment|message))?(?:\s*#?\d+)?(?:\s*[:|]\s*|\s+[-–—]\s*|\s*[–—]\s*))(.*)$/i;
-const CHAPTER_AD_EXACT = /^(?:ads?|sponsors?|advertisements?|(?:ad|sponsor)\s+(?:break|read|spot|segment|message))(?:\s*#?\d+)?$/i;
-
 export function publishedChapterAdSponsor(title) {
-    const raw = String(title || "").trim();
-    if (!raw) return null;
-    const bracket = CHAPTER_AD_BRACKET.exec(raw);
-    const prefix = !bracket && CHAPTER_AD_PREFIX.exec(raw);
-    if (!bracket && !prefix && !CHAPTER_AD_EXACT.test(raw)) return null;
-    let sponsor = String((bracket ? (bracket[1] ?? bracket[2]) : prefix ? prefix[1] : "") || "").trim();
-    if (sponsor.length > 48 || sponsor.includes("(")) {
-        const cleaned = sponsor.split("(")[0].split(" - ")[0].trim();
-        if (cleaned) sponsor = cleaned;
-    }
-    return sponsor.slice(0, 48);
+    return callJson("pc_published_chapter_ad_sponsor_json", { title: String(title || "") })?.sponsor ?? null;
 }
 
 export function adsFromPublishedChapters(chapters, duration = 0) {
-    const ads = [];
     const list = Array.isArray(chapters) ? chapters : [];
-    for (let i = 0; i < list.length; i++) {
-        const ch = list[i];
-        const sponsor = publishedChapterAdSponsor(ch?.title);
-        if (sponsor === null) continue;
-        const start = Number(ch.startTime);
-        const end = Number(ch.endTime ?? list[i + 1]?.startTime ?? duration);
-        if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) continue;
-        ads.push({
-            id: ads.length,
-            start: Math.round(start * 100) / 100,
-            end: Math.round(end * 100) / 100,
-            duration: Math.round((end - start) * 100) / 100,
-            ad_type: "sponsor_read",
-            sponsor,
-            reason: `Published chapter: ${String(ch.title || "").trim()}`,
-        });
-    }
-    return ads;
+    return callJson("pc_ads_from_published_chapters_json", {
+        chapters: list.map((ch) => ({
+            title: String(ch?.title || ""),
+            startTime: Number(ch?.startTime ?? NaN),
+            ...(ch?.endTime != null ? { endTime: Number(ch.endTime) } : {}),
+        })),
+        duration: Number(duration || 0),
+    })?.ads || [];
 }
 
 export function tagTurnsAndChaptersWithAds(turns, chapters, ads, duration = 0) {
-    for (const t of turns || []) {
+    const res = callJson("pc_tag_ads_json", {
+        turns: (turns || []).map((t) => ({ start: Number(t.start || 0), end: Number(t.end || t.start || 0) })),
+        chapters: (chapters || []).map((ch) => ({
+            startTime: Number(ch.startTime || 0),
+            ...(ch.endTime != null ? { endTime: Number(ch.endTime) } : {}),
+        })),
+        ads: (ads || []).map((a, idx) => ({
+            id: Number.isFinite(a.id) ? a.id : idx,
+            start: Number(a.start || 0),
+            end: Number(a.end || 0),
+            ad_type: String(a.ad_type || ""),
+            sponsor: String(a.sponsor || ""),
+        })),
+        duration: Number(duration || 0),
+    });
+    const turnTags = res?.turn_tags || [];
+    for (let i = 0; i < (turns || []).length; i++) {
+        const t = turns[i];
         delete t.is_ad;
         delete t.ad;
         delete t.ad_spans;
-        const t0 = Number(t.start || 0);
-        const t1 = Number(t.end || t0);
-        const tdur = Math.max(0.01, t1 - t0);
-        const spans = [];
-        let cov = 0;
-        for (const ad of ads || []) {
-            const ov0 = Math.max(t0, ad.start);
-            const ov1 = Math.min(t1, ad.end);
-            if (ov1 - ov0 >= 1.0 || (ad.ad_type === "manual" && ov1 > ov0)) {
-                cov += ov1 - ov0;
-                spans.push({ id: ad.id, start: Math.round(ov0 * 100) / 100, end: Math.round(ov1 * 100) / 100, ad_type: ad.ad_type, sponsor: ad.sponsor });
-            }
-        }
-        if (spans.length) {
-            t.ad_spans = spans;
-            if (cov / tdur >= 0.75) {
+        const tag = turnTags[i];
+        if (tag?.ad_spans?.length) {
+            t.ad_spans = tag.ad_spans;
+            if (tag.is_ad) {
                 t.is_ad = true;
-                t.ad = spans[0];
+                t.ad = tag.ad;
             }
         }
     }
+    const chTags = res?.chapter_tags || [];
     for (let i = 0; i < (chapters || []).length; i++) {
         const ch = chapters[i];
         delete ch.is_ad;
         delete ch.ad_sponsor;
         delete ch.ad_type;
-        const c0 = Number(ch.startTime || 0);
-        const fallbackEnd = i + 1 < chapters.length ? chapters[i + 1].startTime : (duration > c0 ? duration : c0 + 60);
-        const c1 = Number(ch.endTime || fallbackEnd);
-        const cdur = Math.max(0.01, c1 - c0);
-        let best = null, bestOv = 0;
-        for (const ad of ads || []) {
-            const ov = Math.min(c1, ad.end) - Math.max(c0, ad.start);
-            if (ov > bestOv) { bestOv = ov; best = ad; }
-        }
-        if (best && bestOv / cdur >= 0.65) {
+        const tag = chTags[i];
+        if (tag?.is_ad) {
             ch.is_ad = true;
-            ch.ad_sponsor = best.sponsor;
-            ch.ad_type = best.ad_type;
+            ch.ad_sponsor = tag.ad_sponsor;
+            ch.ad_type = tag.ad_type;
         }
     }
 }
