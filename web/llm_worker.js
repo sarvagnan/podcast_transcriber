@@ -6,7 +6,7 @@ import { createEarlyAdChecks, verifyAdWindows } from "./ad_verification.js";
 //   - HuggingFace ONNX repos via @huggingface/transformers@4.3.2 (e.g. onnx-community/LFM3-1.7B-ONNX)
 // Calling worker.terminate() from the main thread guarantees full WebGPU + WASM memory release.
 
-import { fittingPrompts, sameSpeakerEvidence, SPEAKER_OUTPUT_TOKENS } from "./speaker_prompts.js";
+import { fittingPrompts, sameSpeakerEvidence, SPEAKER_OUTPUT_TOKENS } from "./speaker_prompt_budget.js";
 
 function extractJsonObject(text) {
     let s = (text || "").trim();

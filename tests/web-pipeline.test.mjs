@@ -211,3 +211,27 @@ test("late worker messages cannot publish names after cancellation or replace fi
     worker.reply("speakers", { speakers: [] });
     assert.deepEqual(names, ["Alex Lee"]);
 });
+
+test("dedicated module workers do not transitively import top-level-await core_wasm.js", async () => {
+    const { readFileSync } = await import("node:fs");
+    const { fileURLToPath } = await import("node:url");
+    const importRe = /(?:^|\n)\s*(?:import|export)\s+(?:[^'"]*?\s+from\s+)?["'](\.[^"']+)["']/g;
+    function collectImports(entryUrl, seen = new Set()) {
+        const href = entryUrl.href;
+        if (seen.has(href)) return seen;
+        seen.add(href);
+        const src = readFileSync(fileURLToPath(entryUrl), "utf8");
+        for (const m of src.matchAll(importRe)) {
+            collectImports(new URL(m[1], entryUrl), seen);
+        }
+        return seen;
+    }
+    for (const workerFile of ["../web/llm_worker.js", "../web/diar_worker.js", "../web/embed_worker.js"]) {
+        const graph = [...collectImports(new URL(workerFile, import.meta.url))];
+        assert.equal(
+            graph.some(u => u.endsWith("/core_wasm.js")),
+            false,
+            `${workerFile} must not statically import core_wasm.js (top-level await drops initial Worker postMessage)`,
+        );
+    }
+});
