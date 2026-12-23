@@ -7,6 +7,24 @@ const NUM_SPEAKERS = 8;
 const FRAME_SEC = 0.01;
 export const UNKNOWN = -1;
 
+// Either speech task can lead. Only send complete transcription chunks covered
+// by committed speaker scores. Throttle the repeated full-prefix joins.
+export function speechPrefix(onPrefix) {
+    let segments = [], scores, next = 480;
+    function advance() {
+        if (!scores || scores.frames * FRAME_SEC < next) return;
+        const end = segments.findLastIndex(s => s.end <= scores.frames * FRAME_SEC);
+        if (end < 0 || segments[end].end < next) return;
+        const seconds = segments[end].end;
+        next = seconds + 90;
+        onPrefix(segments.slice(0, end + 1), seconds, scores);
+    }
+    return {
+        transcript(items) { segments = items; advance(); },
+        speakers(result) { scores = result; advance(); },
+    };
+}
+
 export function speakerStalls(words, { probs, frames }) {
     if (!probs?.length || !frames) return [];
     const res = callJsonF32(

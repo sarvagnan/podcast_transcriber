@@ -7,7 +7,7 @@ async function runOnPage(...args) {
 
 // The transcript can stream to the player immediately. Only assigning speakers
 // to the individual words needs the results of both jobs.
-export async function runSpeechTasks(pcm, options, transcribe, onProgress, onFallback, runAgain = runOnPage) {
+export async function runSpeechTasks(pcm, { streamScores, ...options }, transcribe, onProgress, onFallback, runAgain = runOnPage) {
     let worker;
     function stopWorker() {
         worker?.terminate();
@@ -18,11 +18,11 @@ export async function runSpeechTasks(pcm, options, transcribe, onProgress, onFal
         worker.onmessage = ({ data }) => {
             if (data.result) resolve(data.result);
             else if (data.error) reject(new Error(data.error));
-            else onProgress(data.label, data.progress);
+            else onProgress(data.label, data.progress, data.scores);
         };
         worker.onerror = event => reject(new Error(event.message || "Speaker worker unavailable"));
         worker.onmessageerror = () => reject(new Error("Could not read speaker results"));
-        worker.postMessage({ pcm, ...options });
+        worker.postMessage({ pcm, ...options, streamScores });
     }).catch(error => ({ error })).finally(stopWorker);
 
     try {

@@ -15,8 +15,9 @@ self.onmessage = async ({ data }) => {
     try {
         const run = tuneKernels => runDiarization(pcm, {
             dir, backend, gpuReady, optimizeStep, tuneKernels, sharedRotations: true,
-        }, (label, progress) => {
-            self.postMessage({ label, progress });
+            streamScores: data.streamScores,
+        }, (label, progress, scores) => {
+            self.postMessage({ label, progress, scores });
         });
         // A cold start fetches both sets of weights at once. Retry a dropped
         // transfer here while speech recognition is still in progress.
@@ -24,7 +25,8 @@ self.onmessage = async ({ data }) => {
             if (!/network error|failed to fetch|couldn.t reach/i.test(error.message)) throw error;
             return run(false);
         });
-        self.postMessage({ result }, [result.diarRes.probs.buffer]);
+        const buffer = result.diarRes.probs.buffer;
+        self.postMessage({ result }, buffer instanceof ArrayBuffer ? [buffer] : []);
     } catch (error) {
         self.postMessage({ error: error.message || String(error) });
     }

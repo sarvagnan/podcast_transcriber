@@ -316,7 +316,7 @@ export class Diarizer {
         }
     }
 
-    async diarize(audio, { threshold = 0.5, onProgress, gpuReady } = {}) {
+    async diarize(audio, { threshold = 0.5, onProgress, gpuReady, streamScores } = {}) {
         const t0 = performance.now();
         // Compute features one embedding window at a time, including context at the edges.
         const validMelFrames = Math.floor(audio.length / HOP_SAMPLES);
@@ -356,7 +356,11 @@ export class Diarizer {
         let stepMs = 0;
         // Chunked encoding with AOSC speaker cache
         const totalChunks = Math.ceil(numEmbeds / CHUNK_LENGTH);
-        const allProbs = new Float32Array(validMelFrames * NUM_SPEAKERS);
+        const shared = streamScores && globalThis.crossOriginIsolated && typeof SharedArrayBuffer !== "undefined";
+        const count = validMelFrames * NUM_SPEAKERS;
+        const allProbs = shared
+            ? new Float32Array(new SharedArrayBuffer(count * Float32Array.BYTES_PER_ELEMENT))
+            : new Float32Array(count);
         const cache = new SpeakerCache(this.silenceEmbeds);
 
         for (let ci = 0; ci < totalChunks; ci++) {
@@ -407,7 +411,12 @@ export class Diarizer {
             stepMs += end - stepStart;
             stepIntervals.push([stepStart - t0, end - t0]);
             const progress = (ci + 1) / totalChunks;
-            onProgress?.(`Separating speakers · ${ci + 1}/${totalChunks}`, stream ? progress : 0.3 + 0.7 * progress);
+            // Only the committed frames are immutable. Never publish right
+            // context or copy an increasingly long recording on each step.
+            const frames = outBase + copyFrames;
+            const scores = shared && ci + 1 < totalChunks
+                ? { frames, probs: allProbs.subarray(0, frames * NUM_SPEAKERS) } : undefined;
+            onProgress?.(`Separating speakers · ${ci + 1}/${totalChunks}`, stream ? progress : 0.3 + 0.7 * progress, scores);
         }
 
         const preparationMs = performance.now() - t0 - stepMs - gpuWaitMs;
@@ -469,7 +478,8 @@ export async function runDiarization(pcm, options, onProgress) {
         const loaded = performance.now();
         const diarRes = await model.diarize(pcm, {
             gpuReady: options.gpuReady,
-            onProgress: (msg, frac) => onProgress(msg, 0.2 + 0.8 * frac),
+            streamScores: options.streamScores,
+            onProgress: (msg, frac, scores) => onProgress(msg, 0.2 + 0.8 * frac, scores),
         });
         return {
             diarRes, backend: model.backend, stepFile: model.stepFile, startup: model.startup,

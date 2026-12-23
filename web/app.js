@@ -11,11 +11,11 @@ import { createPlayer, speakerLabel } from "./player.js";
 import { applyEdits, draftEpisode, editHistory } from "./edits.js";
 import { editEpisode } from "./editor.js";
 import { embeddedMetadata } from "./artwork.js";
-import { desktopWithoutHints } from "./asr/desktop.js";
+import { canOverlapSpeech, desktopWithoutHints } from "./asr/desktop.js";
 import { playFileClip } from "./audio.js";
 import { SAMPLE_RATE } from "./asr/features.js";
 import { LANGUAGES } from "./asr/modelstore.js";
-import { combineTranscript, speakerStalls, UNKNOWN } from "./combine.js";
+import { combineTranscript, speakerStalls, speechPrefix, UNKNOWN } from "./combine.js";
 import { profileAsr, profileSpeechOverlap } from "./asr/profile.js";
 import { benchmarkReadback, DEFAULT_BATCH, SLOW_BATCH } from "./asr/readback.js";
 import { fmtTime, parseRssXml } from "./rss.js";
@@ -717,7 +717,7 @@ async function transcribeAudio(dec, loaded, bench, tTotal0, deferGpu, { prefetch
             mode: "verbatim",
             timestamps: true,
             onSegment: (seg, segments) => {
-                onPartial(segments, seg.end);
+                onPartial(segments);
                 append(seg);
                 doneSec = Math.max(doneSec, seg.end);
                 const frac = Math.min(1, doneSec / Math.max(1, dec.duration));
@@ -924,11 +924,11 @@ async function runPipeline(cover = "", { id = null, optimizeStep = false, autoDi
         };
 
         const webLLM = modelId.startsWith("webllm:");
-        let separated, stalled = false;
-        function onPartial(segments, seconds) {
+        let stalled = false, namingReady;
+        const prefix = speechPrefix((segments, seconds, separated) => {
             const canName = wantSpeakerId && !naming && webLLM;
             const remaining = dec.duration - seconds;
-            if (stalled || !separated || dec.duration < 900 || seconds < 480 || seconds >= dec.duration ||
+            if (stalled || dec.duration < 900 || seconds >= dec.duration ||
                 (!embeddings && remaining < 90) || !(wantEmbeddings || canName)) return;
             try {
                 const words = segments.flatMap(s => s.words || []);
@@ -943,10 +943,13 @@ async function runPipeline(cover = "", { id = null, optimizeStep = false, autoDi
                 const startNaming = canName && turns.length > 20 && remaining >= 90;
                 if (startNaming) {
                     const final = Promise.withResolvers(), chapters = Promise.withResolvers();
-                    log("Loading the language model during transcription.");
-                    const result = runLlmTasksInBrowser({
-                        ...llmOptions, turns: turns.slice(0, -1), doSpeakerId: wantSpeakerId,
-                        finalInputs: final.promise, chapterPrompts: chapters.promise,
+                    const result = namingReady.then(finished => {
+                        if (!finished || finished.error || controller.signal.aborted || stalled) return null;
+                        log("Loading the language model for speaker naming.");
+                        return runLlmTasksInBrowser({
+                            ...llmOptions, turns: turns.slice(0, -1), doSpeakerId: wantSpeakerId,
+                            finalInputs: final.promise, chapterPrompts: chapters.promise,
+                        });
                     }).catch(error => {
                         if (controller.signal.aborted) return null;
                         if (bench.stages.speakerId) throw error;
@@ -958,7 +961,7 @@ async function runPipeline(cover = "", { id = null, optimizeStep = false, autoDi
             } catch (error) {
                 log("Waiting for the complete transcript. " + error.message);
             }
-        }
+        });
 
         // Speaker separation needs the full recording. Nano may already have the opening.
         const { asrDir, diarDir } = await modelDirs();
@@ -967,17 +970,30 @@ async function runPipeline(cover = "", { id = null, optimizeStep = false, autoDi
         const deferGpu = diarMode === "transcript-first";
         const diarBackend = diarMode === "wasm" ? "wasm" : "webgpu";
         const stepMode = diarMode === "fused" ? "fused" : optimizeStep;
+        const streamScores = wantEmbeddings && !deferGpu && dec.duration >= 900 &&
+            canOverlapSpeech(navigator);
         setStage("diar", 0.01, "Loading speaker model…");
         const result = await runSpeechTasks(
-            dec.pcm, { dir: diarDir, backend: diarBackend, deferGpu, optimizeStep: stepMode, autoDiarKernels },
+            dec.pcm, { dir: diarDir, backend: diarBackend, deferGpu, optimizeStep: stepMode, autoDiarKernels, streamScores },
             speakers => {
-                speakers.then(result => { separated = result.diarRes; });
+                speakers.then(result => prefix.speakers(result.diarRes));
                 const loaded = pendingNano ?? selection?.take() ?? loadNano(asrDir, asrOptions, bench);
                 pendingNano = null; // transcribeAudio owns disposal from here
-                return transcribeAudio(dec, loaded, bench, tTotal0, deferGpu, asrOptions, onPartial, language);
+                const transcription = transcribeAudio(dec, loaded, bench, tTotal0, deferGpu, asrOptions, prefix.transcript, language);
+                // BGE uses the CPU. Wait for a GPU slot before adding WebLLM
+                // to the two speech models, which can exhaust device memory.
+                namingReady = Promise.race([speakers, transcription]).catch(() => null);
+                return transcription;
             },
-            (msg, frac) => setStage("diar", frac, msg),
-            err => log(`Speaker worker unavailable (${err.message}). Retrying after transcription.`),
+            (msg, frac, scores) => {
+                setStage("diar", frac, msg);
+                if (scores) prefix.speakers(scores);
+            },
+            err => {
+                stalled = true;
+                embeddings?.cancel();
+                log(`Speaker worker unavailable (${err.message}). Retrying after transcription.`);
+            },
         );
         const { words, diarRes, loadMs: diarLoadMs, runMs: diarRunMs } = result;
         const diarRtf = dec.duration / Math.max(0.01, diarRunMs / 1000);
@@ -1200,7 +1216,7 @@ async function runPipeline(cover = "", { id = null, optimizeStep = false, autoDi
             });
             let generation;
             if (naming) {
-                naming.final.resolve({ turns: speakerTurns, recovery: result.recovery || daiMasked, adPrompts: [] });
+                naming.final.resolve({ turns: speakerTurns, recovery: result.recovery || stalled || daiMasked, adPrompts: [] });
                 naming.chapters.resolve(chapterPrompts);
                 generation = naming.result.then(value => value || generate());
             } else {

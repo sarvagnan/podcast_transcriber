@@ -5,3 +5,10 @@ export function desktopWithoutHints(browser) {
         browser?.gpu && browser.hardwareConcurrency >= 8 && browser.maxTouchPoints === 0 &&
         /^(MacIntel|Win32|Linux (x86_64|aarch64))$/.test(browser.platform);
 }
+
+// Shared speaker scores and concurrent embedding workers both require
+// isolation and enough CPU and memory headroom for the extra work.
+export function canOverlapSpeech(browser) {
+    return !!globalThis.crossOriginIsolated && browser?.hardwareConcurrency >= 8 &&
+        ((browser.deviceMemory >= 8 && browser.userAgentData?.mobile === false) || desktopWithoutHints(browser));
+}

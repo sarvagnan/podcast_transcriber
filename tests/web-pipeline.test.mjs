@@ -309,3 +309,51 @@ test("a failed fused speaker step retries on the original graph", async t => {
     assert.equal(options.optimizeStep, "fused");
     assert.equal(result.diarRes, "original");
 });
+
+test("work on long episodes follows the shorter of speech and completed speaker frames", async () => {
+    const { speechPrefix } = await import("../web/combine.js");
+    for (const first of ["transcript", "speakers"]) {
+        const calls = [];
+        const prefix = speechPrefix((segments, end, scores) => {
+            assert.ok(segments.every(s => s.end <= scores.frames * 0.01));
+            calls.push([segments.length, end]);
+        });
+        const transcript = Array.from({ length: 32 }, (_, i) => ({ end: 30 * (i + 1) }));
+        const speakers = { frames: 50500 };
+        const methods = { transcript, speakers };
+        prefix[first](methods[first]);
+        assert.deepEqual(calls, []);
+        const other = first === "transcript" ? "speakers" : "transcript";
+        prefix[other](methods[other]);
+        assert.deepEqual(calls, [[16, 480]]);
+        prefix.speakers({ frames: 56000 });
+        prefix.speakers({ frames: 57000 });
+        prefix.speakers({ frames: 110000 });
+        prefix.speakers(undefined); // Worker failure disables any stale scores.
+        prefix.transcript([...transcript, { end: 1080 }]);
+        assert.deepEqual(calls, [[16, 480], [19, 570], [32, 960]]);
+    }
+});
+
+test("speaker previews do not resolve the final result or continue on page fallback", async t => {
+    const { runSpeechTasks } = await import("../web/speech.js");
+    const scores = { frames: 2, probs: new Float32Array(16) };
+    let preview;
+    t.after(() => { delete globalThis.Worker; });
+    globalThis.Worker = class {
+        postMessage(options) {
+            assert.equal(options.streamScores, true);
+            this.onmessage({ data: { label: "partial", progress: 0.6, scores } });
+            this.onmessage({ data: { error: "failed step" } });
+        }
+        terminate() {}
+    };
+    const result = await runSpeechTasks([], { streamScores: true }, async () => [],
+        (label, fraction, partial) => { preview = [label, fraction, partial]; },
+        () => {}, async (_, options) => {
+            assert.ok(!options.streamScores);
+            return { diarRes: "fresh" };
+        });
+    assert.deepEqual(preview, ["partial", 0.6, scores]);
+    assert.equal(result.diarRes, "fresh");
+});

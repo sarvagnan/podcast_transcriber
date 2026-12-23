@@ -1,4 +1,4 @@
-import { desktopWithoutHints } from "./asr/desktop.js";
+import { canOverlapSpeech } from "./asr/desktop.js";
 // Client-side Adaptive-Lambda BGE-small Penalized DP Chapterization.
 // Mirrors pipeline/chapterize.py's adaptive_dp_segment() in pure JS + Float32Array.
 
@@ -140,9 +140,7 @@ export function startChapterEmbeddings(turns, onLog, speakerMap) {
 export async function embedBeats(texts, modelId, onProgress, onLog, browser = globalThis.navigator) {
     // Keep the exact Q8 batches. Changing their padding can change the
     // quantization scale and move chapter boundaries.
-    const parallel = texts.length >= 3 * batchSize && browser?.hardwareConcurrency >= 8 &&
-        ((browser.deviceMemory >= 8 && browser.userAgentData?.mobile === false) || desktopWithoutHints(browser)) &&
-        globalThis.crossOriginIsolated;
+    const parallel = texts.length >= 3 * batchSize && canOverlapSpeech(browser);
     const workers = [];
     const stop = () => {
         for (const worker of workers) worker.terminate();

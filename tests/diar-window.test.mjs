@@ -22,3 +22,47 @@ test("speaker windows retain right context and reuse one bounded buffer", async 
         assert.deepEqual(seen, Array.from({ length: Math.ceil(count / 1000) }, (_, i) => i * 1000));
     }
 });
+
+test("shared scores publish immutable frames without the model's lookahead", async t => {
+    const { Diarizer } = await import("../web/diarize.js");
+    const { readFile } = await import("node:fs/promises");
+    const model = new Diarizer();
+    const bytes = await readFile(new URL("../web/assets/mel_filters.bin", import.meta.url));
+    model.melFilters = new Float32Array(bytes.buffer, bytes.byteOffset, bytes.length / 4);
+    model.silenceEmbeds = new Float32Array(512);
+    const frames = 2 * 340 * 8 + 13;
+    model.embedSess = { run: () => ({ embeds: { data: new Float32Array(Math.ceil(frames / 8) * 512) } }) };
+    let step = 0;
+    model.stepSess = { run: ({ embeds }) => ({
+        logits: { data: new Float32Array(embeds.dims[1] * 8 * 8).fill(++step) },
+    }) };
+    const isolated = globalThis.crossOriginIsolated;
+    t.after(() => {
+        if (isolated === undefined) delete globalThis.crossOriginIsolated;
+        else globalThis.crossOriginIsolated = isolated;
+    });
+    const audio = new Float32Array(frames * 160);
+    const previews = [];
+    globalThis.crossOriginIsolated = true;
+    const final = await model.diarize(audio, {
+        streamScores: true,
+        onProgress(_, __, scores) {
+            if (scores) previews.push({ ...scores, snapshot: scores.probs.slice() });
+        },
+    });
+    assert.deepEqual(previews.map(p => p.frames), [2720, 5440]);
+    assert.ok(final.probs.buffer instanceof SharedArrayBuffer);
+    for (const { frames, probs, snapshot } of previews) {
+        assert.equal(probs.buffer, final.probs.buffer);
+        assert.equal(probs.length, frames * 8);
+        assert.deepEqual(probs, snapshot);
+    }
+    globalThis.crossOriginIsolated = false;
+    step = 0;
+    const fallback = await model.diarize(audio, {
+        streamScores: true,
+        onProgress(_, __, scores) { assert.equal(scores, undefined); },
+    });
+    assert.ok(fallback.probs.buffer instanceof ArrayBuffer);
+    assert.deepEqual(fallback.probs, final.probs);
+});
