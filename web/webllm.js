@@ -1,7 +1,4 @@
-// The default Qwen3 build runs with nine storage buffers per shader stage.
-// WebLLM requests ten up front, before checking which model will run. Use
-// this compatibility path only for the tested model and adapter limit.
-// WebGPU still validates every pipeline against the device's actual limits.
+// Restrict the compatibility path to the tested Qwen build and adapter limit.
 const QWEN = "Qwen3-1.7B-q4f16_1-MLC";
 const MODULE = new URL("./runtime/web-llm-0.2.89/index.js", import.meta.url);
 const INTEGRITY = "sha384-Ref84b4rj3w459Bs/OGwaU2/d/XWiolN9Bp7MM/4sEPtBCVvkEGEHGmJ5NbiNj/A";
@@ -15,6 +12,34 @@ function replaceOnce(source, request, replacement) {
     if (start < 0 || start !== source.lastIndexOf(request))
         throw new Error("Unexpected WebLLM module");
     return source.replace(request, replacement);
+}
+
+// A single sequence uses exactly two i32 query boundaries. Bind those same
+// eight bytes as a uniform vec2 instead of a tenth storage array. Keep the
+// original binding number, argument order and dynamic indexing. Check the
+// actual allocation on every dispatch before encoding any commands.
+export function adaptAttentionBindings(source) {
+    const usage = "usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,";
+    const layout = "assert(paramWriteAccess.length == bufferArgIndices.length);";
+    const submit = "const submitShader = (...args) => {";
+    source = replaceOnce(source, usage, `usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC |
+        GPUBufferUsage.COPY_DST | (allocationBytes === 8 ? GPUBufferUsage.UNIFORM : 0),`);
+    source = replaceOnce(source, layout, layout + `
+        let queryBinding;
+        if (bufferArgIndices.length > 9) {
+            const decl = "var<storage, read> q_indptr_ptr : array<i32>;";
+            const binding = code.match(/@group\\(0\\) @binding\\((\\d+)\\) var<storage, read> q_indptr_ptr : array<i32>;/);
+            if (bufferArgIndices.length !== 10 || !binding ||
+                layoutEntries[+binding[1]]?.buffer.type !== "read-only-storage")
+                throw Error("Unsupported nine-buffer WebLLM shader: " + finfo.name);
+            queryBinding = +binding[1];
+            layoutEntries[queryBinding].buffer.type = "uniform";
+            code = code.replace(decl, "var<uniform> q_indptr_ptr : vec2<i32>;");
+        }`);
+    return replaceOnce(source, submit, submit + `
+        if (queryBinding !== undefined &&
+            this.gpuBufferFromPtr(args[bufferArgIndices[queryBinding]]).size !== 8)
+            throw Error("Unsupported WebLLM query boundary buffer");`);
 }
 
 export function nineBufferModule(source) {
@@ -55,7 +80,7 @@ export async function loadWebLLMModule(model) {
     // No adapter overrides, browser preference changes or model substitutions.
     const response = await fetch(MODULE, { integrity: INTEGRITY });
     if (!response.ok) throw new Error(`WebLLM download failed (HTTP ${response.status})`);
-    const code = prefetchCachedShard(nineBufferModule(await response.text()));
+    const code = prefetchCachedShard(adaptAttentionBindings(nineBufferModule(await response.text())));
     const url = URL.createObjectURL(new Blob([code], { type: "text/javascript" }));
     try {
         return await import(url);
