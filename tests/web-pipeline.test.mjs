@@ -98,6 +98,58 @@ test("speaker separation starts alongside transcription and the join waits for b
     assert.ok(closed);
 });
 
+test("transcript first prepares speakers immediately and releases the GPU after the last word", async t => {
+    const { runSpeechTasks } = await import("../web/speech.js");
+    const transcript = Promise.withResolvers();
+    const events = [];
+    t.after(() => { delete globalThis.Worker; });
+    globalThis.Worker = class {
+        postMessage(message) {
+            if (message.transcriptReady) {
+                events.push("release");
+                this.onmessage({ data: { result: { diarRes: "labels" } } });
+            } else {
+                assert.equal(message.deferGpu, true);
+                events.push("prepare");
+            }
+        }
+        terminate() { events.push("stop"); }
+    };
+    const job = runSpeechTasks(new Float32Array(), { backend: "webgpu", deferGpu: true }, async () => {
+        events.push("transcribe");
+        const words = await transcript.promise;
+        events.push("complete");
+        return words;
+    }, assert.fail, assert.fail);
+    assert.deepEqual(events, ["prepare", "transcribe"]);
+    transcript.resolve(["hello"]);
+    assert.deepEqual(await job, { words: ["hello"], diarRes: "labels" });
+    assert.deepEqual(events, ["prepare", "transcribe", "complete", "release", "stop"]);
+});
+
+test("a failed speaker worker can fall back after transcript-first processing", async t => {
+    const { runSpeechTasks } = await import("../web/speech.js");
+    const transcript = Promise.withResolvers();
+    const stopped = Promise.withResolvers();
+    t.after(() => { delete globalThis.Worker; });
+    globalThis.Worker = class {
+        postMessage(message) {
+            assert.ok(!message.transcriptReady);
+            this.onerror({ message: "unavailable" });
+        }
+        terminate() { stopped.resolve(); }
+    };
+    const job = runSpeechTasks([], { backend: "webgpu", deferGpu: true }, () => transcript.promise,
+        assert.fail, err => assert.equal(err.message, "unavailable"),
+        async (_, options) => {
+            assert.equal(options.gpuReady, undefined);
+            return { diarRes: "fallback" };
+        });
+    await stopped.promise;
+    transcript.resolve([]);
+    assert.deepEqual(await job, { words: [], diarRes: "fallback" });
+});
+
 test("transcription failure stops the speaker worker", async t => {
     const { runSpeechTasks } = await import("../web/speech.js");
     let stopped = false;
@@ -234,4 +286,26 @@ test("dedicated module workers do not transitively import top-level-await core_w
             `${workerFile} must not statically import core_wasm.js (top-level await drops initial Worker postMessage)`,
         );
     }
+});
+
+
+test("a failed fused speaker step retries on the original graph", async t => {
+    const { runSpeechTasks } = await import("../web/speech.js");
+    const options = { backend: "webgpu", optimizeStep: "fused" };
+    t.after(() => { delete globalThis.Worker; });
+    globalThis.Worker = class {
+        postMessage(request) {
+            assert.equal(request.optimizeStep, "fused");
+            this.onmessage({ data: { error: "unsupported rotation" } });
+        }
+        terminate() {}
+    };
+    const result = await runSpeechTasks([], options, async () => [], assert.fail,
+        error => assert.match(error.message, /unsupported rotation/),
+        async (_, retry) => {
+            assert.deepEqual(retry, { backend: "webgpu", optimizeStep: false });
+            return { diarRes: "original" };
+        });
+    assert.equal(options.optimizeStep, "fused");
+    assert.equal(result.diarRes, "original");
 });

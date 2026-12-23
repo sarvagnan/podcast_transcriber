@@ -164,7 +164,8 @@ async function opfsWrite(dir, name, buf) {
     }
 }
 /** Returns { buf, source: "opfs" | "cache" | "network" }. */
-export async function fetchCached(url, hash, onProgress) {
+export async function fetchCached(url, hash, onProgress, signal) {
+    signal?.throwIfAborted();
     const name = storeName(url, hash);
     const cacheKey = `${url}?v=${hash.slice(0, 16)}`;
     const dir = await opfsDir();
@@ -194,9 +195,10 @@ export async function fetchCached(url, hash, onProgress) {
     let res;
     // a failed request says only "Failed to fetch" (Chrome) or "Load failed" (Safari): say where it went
     try {
-        res = await fetch(url);
+        res = await fetch(url, { signal });
     }
     catch {
+        signal?.throwIfAborted();
         throw new Error(`couldn't reach ${host}; this device may be offline`);
     }
     if (!res.ok)
@@ -226,4 +228,15 @@ export async function fetchCached(url, hash, onProgress) {
         catch { /* quota: fine, just not cached */ }
     }
     return { buf, source: "network" };
+}
+
+// fetchCached returns a private copy of each file. After a session has
+// consumed it, discard its backing store without waiting for a GC cycle.
+// Never detach a view into a larger file or an externally owned buffer.
+export function releaseModelFile(bytes) {
+    if (!bytes?.byteLength || bytes.byteLength !== bytes.buffer.byteLength) return 0;
+    const size = bytes.byteLength;
+    try { bytes.buffer.transfer?.(0); }
+    catch { return 0; }
+    return bytes.byteLength === 0 ? size : 0;
 }

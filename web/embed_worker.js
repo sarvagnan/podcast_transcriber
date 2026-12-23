@@ -1,3 +1,4 @@
+import { errorDetails } from "./error_details.js";
 // Dedicated Web Worker for BGE-small beat embeddings (Xenova/bge-small-en-v1.5, ~33 MB q8 ONNX).
 // Runs in a fresh worker so calling worker.terminate() releases 100% of WASM/ONNX memory.
 
@@ -17,7 +18,8 @@ self.onmessage = async (ev) => {
         const tLoad0 = performance.now();
         self.postMessage({ type: "progress", msg: `Loading ${modelId} (q8)...`, frac: 0.05 });
 
-        const { pipeline } = await loadTransformers();
+        const { pipeline, env } = await loadTransformers();
+        if (ev.data.threads) env.backends.onnx.wasm.numThreads = ev.data.threads;
 
         const fileProgress = new Map();
         const progress_callback = (p) => {
@@ -41,6 +43,7 @@ self.onmessage = async (ev) => {
         const loadMs = performance.now() - tLoad0;
         self.postMessage({ type: "log", msg: `BGE embedder loaded (${modelId}, q8/wasm) in ${(loadMs / 1000).toFixed(1)}s` });
 
+        self.postMessage({ type: "ready" });
         let runMs = 0;
         async function embed(texts, offset, flat) {
             const start = performance.now();
@@ -53,6 +56,7 @@ self.onmessage = async (ev) => {
                 const done = Math.min(texts.length, i + batchSize);
                 self.postMessage({
                     type: "progress",
+                    done,
                     msg: `Embedding beats ${done}/${texts.length}...`,
                     frac: 0.4 + 0.55 * (done / texts.length),
                 });
@@ -96,6 +100,6 @@ self.onmessage = async (ev) => {
             [resultBuf.buffer],
         );
     } catch (err) {
-        self.postMessage({ type: "error", error: String(err?.stack || err) });
+        self.postMessage({ type: "error", error: errorDetails(err) });
     }
 };

@@ -164,17 +164,19 @@ export function createEarlyAdChecks() {
     };
 }
 
-export async function verifyAdWindows(windows, generate, report, cache) {
+export async function verifyAdWindows(windows, generate, report, cache, schedule) {
     const rawAds = [], failedAdWindows = [];
     let reusedAdWindows = 0;
-    const start = performance.now();
-    for (const [i, win] of windows.entries()) {
+    let adGenMs = 0;
+    async function verify(i) {
+        const win = windows[i];
         const cached = cache?.get(windowKey(win));
         if (cached) {
             rawAds.push(...cached);
             reusedAdWindows++;
-            continue;
+            return;
         }
+        const start = performance.now();
         const label = `ad candidate ${i + 1}/${windows.length}`;
         for (const [attempt, format] of formats.entries()) {
             report({
@@ -191,6 +193,10 @@ export async function verifyAdWindows(windows, generate, report, cache) {
                 if (attempt) failedAdWindows.push(i + 1);
             }
         }
+        adGenMs += performance.now() - start;
     }
-    return { rawAds, failedAdWindows, reusedAdWindows, adGenMs: performance.now() - start };
+    const result = { rawAds, failedAdWindows };
+    if (schedule) result.schedule = await schedule(verify);
+    else for (let i = 0; i < windows.length; i++) await verify(i);
+    return { ...result, reusedAdWindows, adGenMs };
 }

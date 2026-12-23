@@ -1,3 +1,4 @@
+import { desktopWithoutHints } from "./asr/desktop.js";
 // Client-side Adaptive-Lambda BGE-small Penalized DP Chapterization.
 // Mirrors pipeline/chapterize.py's adaptive_dp_segment() in pure JS + Float32Array.
 
@@ -136,6 +137,71 @@ export function startChapterEmbeddings(turns, onLog, speakerMap) {
     return { update, cancel, take: () => failed ? null : worker };
 }
 
+export async function embedBeats(texts, modelId, onProgress, onLog, browser = globalThis.navigator) {
+    // Keep the exact Q8 batches. Changing their padding can change the
+    // quantization scale and move chapter boundaries.
+    const parallel = texts.length >= 3 * batchSize && browser?.hardwareConcurrency >= 8 &&
+        ((browser.deviceMemory >= 8 && browser.userAgentData?.mobile === false) || desktopWithoutHints(browser)) &&
+        globalThis.crossOriginIsolated;
+    const workers = [];
+    const stop = () => {
+        for (const worker of workers) worker.terminate();
+        workers.length = 0;
+    };
+    const start = performance.now();
+    let loaded;
+    async function run(width) {
+        const batches = Math.ceil(texts.length / batchSize);
+        const offset = i => Math.ceil(i * batches / width) * batchSize;
+        const progress = Array(width).fill(0);
+        let ready;
+        const cached = new Promise(resolve => { ready = resolve; });
+        const parts = await Promise.all(progress.map(async (_, i) => {
+            // Only one worker may fetch an uncached model. The others
+            // initialize from the browser cache during the first batch.
+            if (i) await cached;
+            const part = texts.slice(offset(i), offset(i + 1));
+            return new Promise((resolve, reject) => {
+                const worker = new Worker(new URL("./embed_worker.js", import.meta.url), { type: "module" });
+                workers.push(worker);
+                worker.onerror = e => reject(new Error(e.message || "Embed worker error"));
+                worker.onmessage = ({ data }) => {
+                    if (data.type === "ready") {
+                        loaded ??= performance.now();
+                        ready();
+                    } else if (data.type === "progress") {
+                        if (data.done) {
+                            progress[i] = data.done;
+                            const n = progress.reduce((a, b) => a + b, 0);
+                            onProgress?.(`Embedding beats ${n}/${texts.length}...`, 0.4 + 0.55 * n / texts.length);
+                        } else if (!i) onProgress?.(data.msg, data.frac);
+                    } else if (data.type === "log") onLog?.(data.msg);
+                    else if (data.type === "error") reject(new Error(data.error));
+                    else if (data.type === "done") resolve(data);
+                };
+                worker.postMessage({ texts: part, modelId, batchSize: batchSize, threads: width > 1 ? 2 : undefined });
+            });
+        }));
+        const { dim } = parts[0];
+        const embeddings = width === 1 ? parts[0].embeddings : new Float32Array(texts.length * dim);
+        if (width > 1) parts.forEach((p, i) => embeddings.set(p.embeddings, offset(i) * dim));
+        return { embeddings, dim, workers: width, loadMs: loaded - start, runMs: performance.now() - loaded };
+    }
+    try {
+        if (parallel) {
+            try { return await run(3); }
+            catch (e) {
+                stop();
+                if (loaded == null) throw e;
+                onLog?.(`Parallel embedding failed (${e.message}). Retrying with one worker.`);
+            }
+        }
+        return await run(1);
+    } finally {
+        stop();
+    }
+}
+
 export function embedBeatsInBrowser({
     turns,
     speakerMap = null,
@@ -159,9 +225,15 @@ export function embedBeatsInBrowser({
 
     const texts = beatTexts(beats);
     const started = early?.take();
+    if (!started) {
+        return embedBeats(texts, modelId, onProgress, onLog).then(msg => ({
+            beats, embeddings: msg.embeddings, dim: msg.dim, embedWorkers: msg.workers,
+            embedLoadMs: msg.loadMs, embedRunMs: msg.runMs, reusedBeats: 0,
+        }));
+    }
 
     return new Promise((resolve, reject) => {
-        const worker = started || new Worker(new URL("./embed_worker.js", import.meta.url), { type: "module" });
+        const worker = started;
         const cleanup = () => {
             try { worker.terminate(); } catch {}
         };
@@ -190,7 +262,6 @@ export function embedBeatsInBrowser({
         };
         worker.postMessage({ texts, modelId, batchSize });
     }).catch(error => {
-        if (!started) throw error;
         onLog?.("Retrying chapter embeddings with the complete transcript.");
         return embedBeatsInBrowser({ turns, speakerMap, modelId, onProgress, onLog });
     });
@@ -204,6 +275,7 @@ export function segmentChaptersFromBeats({
     embedLoadMs = 0,
     embedRunMs = 0,
     reusedBeats = 0,
+    embedWorkers = 1,
 }) {
     if (beats.length < 6) {
         return {
@@ -223,7 +295,7 @@ export function segmentChaptersFromBeats({
             beatCount: beats.length,
             embedLoadMs,
             embedRunMs,
-            reusedBeats,
+            reusedBeats, embedWorkers,
             dpMs: 0,
         };
     }
@@ -260,7 +332,7 @@ export function segmentChaptersFromBeats({
         beatCount: beats.length,
         embedLoadMs,
         embedRunMs,
-        reusedBeats,
+        reusedBeats, embedWorkers,
         dpMs,
     };
 }

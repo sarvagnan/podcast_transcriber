@@ -3,16 +3,21 @@ import { showHint, languageHint } from "./language.js";
 import { setupExports, exportMarkdown, exportChaptersJson } from "./exports.js";
 import { readEpisode, saveEpisode } from "./library.js";
 import { setupRecent } from "./recent.js";
+import { errorDetails } from "./error_details.js";
 import { runSpeechTasks } from "./speech.js";
-import { decodeTo16kMono } from "./audio.js";
+import { prepareAudio, prepareSelectedModel, sameOpening } from "./startup.js";
 import { setupFeed, dateLabel } from "./feed.js";
 import { createPlayer, speakerLabel } from "./player.js";
 import { applyEdits, draftEpisode, editHistory } from "./edits.js";
 import { editEpisode } from "./editor.js";
 import { embeddedMetadata } from "./artwork.js";
+import { desktopWithoutHints } from "./asr/desktop.js";
+import { playFileClip } from "./audio.js";
 import { SAMPLE_RATE } from "./asr/features.js";
 import { LANGUAGES } from "./asr/modelstore.js";
 import { combineTranscript, speakerStalls, UNKNOWN } from "./combine.js";
+import { profileAsr, profileSpeechOverlap } from "./asr/profile.js";
+import { benchmarkReadback, DEFAULT_BATCH, SLOW_BATCH } from "./asr/readback.js";
 import { fmtTime, parseRssXml } from "./rss.js";
 import { runLlmTasksInBrowser } from "./speaker_id.js";
 import { buildChapterTitlePrompts, chaptersFromNotes, embedBeatsInBrowser, segmentChaptersFromBeats, startChapterEmbeddings } from "./chapters.js";
@@ -363,24 +368,45 @@ function memSnapshot() {
     return null;
 }
 
+let q4Choice, tuneDuringLoad = false;
+let decoderBatch = DEFAULT_BATCH;
 async function detectEnv() {
     const hasGpu = "gpu" in navigator;
     let info = "WebGPU: unavailable (WASM fallback)";
     let details = { webgpu: false, shaderF16: false, crossOriginIsolated: self.crossOriginIsolated };
-    if (hasGpu) {
-        const adapter = await navigator.gpu.requestAdapter().catch(() => null);
-        if (adapter) {
-            const f16 = adapter.features?.has("shader-f16") || false;
-            const ai = adapter.info || {};
-            const gpuName = [ai.vendor, ai.architecture, ai.description].filter(Boolean).join(" ") || "WebGPU Adapter";
-            info = `WebGPU OK (${gpuName}${f16 ? ", shader-f16" : ""}) · COI=${self.crossOriginIsolated}`;
-            details = { webgpu: true, shaderF16: f16, gpuName, crossOriginIsolated: self.crossOriginIsolated };
-        }
+    const adapter = hasGpu && await navigator.gpu.requestAdapter().catch(() => null);
+    if (adapter) {
+        const f16 = adapter.features?.has("shader-f16") || false;
+        const ai = adapter.info || {};
+        const gpuName = [ai.vendor, ai.architecture, ai.description].filter(Boolean).join(" ") || "WebGPU Adapter";
+        info = `WebGPU OK (${gpuName}${f16 ? ", shader-f16" : ""}) · COI=${self.crossOriginIsolated}`;
+        details = { webgpu: true, shaderF16: f16, gpuName, crossOriginIsolated: self.crossOriginIsolated };
     }
     $("env-badge").textContent = info;
     window.__podcastBench ??= { stages: {}, memory: {} };
     window.__podcastBench.env = details;
     log(info);
+    // Readback latency matters even on GPUs without FP16 or subgroups.
+    if (adapter) {
+        details.readback = { status: "pending", batch: DEFAULT_BATCH };
+        benchmarkReadback(adapter).then(result => {
+            details.readback = result;
+            decoderBatch = result.batch;
+        });
+    }
+    if (details.shaderF16 && (adapter.features.has("subgroups") || adapter.features.has("timestamp-query"))) {
+        // Selecting an episode never waits for tuning. The default is ORT
+        // until a verified result is available, even on a slow first visit.
+        details.q4 = { status: "pending" };
+        try {
+            const { selectQ4 } = await import("./asr/q4_benchmark.js");
+            tuneDuringLoad = !adapter.features.has("subgroups") && desktopWithoutHints(navigator);
+            q4Choice = await selectQ4(adapter, verified => { q4Choice = verified; });
+            details.q4 = q4Choice;
+        } catch {
+            details.q4 = { status: "unavailable", kernel: "ort" };
+        }
+    }
 }
 
 function playClipAt(startSec, maxDur = 5.0) {
@@ -389,12 +415,8 @@ function playClipAt(startSec, maxDur = 5.0) {
         state.playSrc = null;
     }
     if (!state.audioBuffer16k) {
-        if (!episodeUrl) return;
-        const clip = new Audio(episodeUrl);
-        clip.currentTime = startSec;
-        clip.ontimeupdate = () => { if (clip.currentTime >= startSec + maxDur) clip.pause(); };
-        state.playSrc = { stop: () => clip.pause() };
-        clip.play().catch(() => inputMessage("Could not play the preview."));
+        if (episodeUrl) state.playSrc = playFileClip(episodeUrl, Math.max(0, startSec), maxDur,
+            () => inputMessage("Could not play this preview. Open the episode to listen."));
         return;
     }
     const i0 = Math.max(0, Math.floor(startSec * SAMPLE_RATE));
@@ -636,43 +658,81 @@ async function loadSample(slug) {
     }
 }
 
-async function transcribeAudio(dec, asrDir, bench, tTotal0, onPartial) {
-    setStage("asr", 0.05, "Loading transcription model…");
+async function loadNano(asrDir, { autoQ4 = true }, bench, signal) {
+    if (!signal) setStage("asr", 0.05, "Loading transcription model…");
     const tAsrLoad0 = performance.now();
     const { Transcriber } = await import("./asr/asr.js");
+    const initialQ4 = q4Choice;
     const transcriber = await Transcriber.load({
         base: "./",
         dir: asrDir,
+        signal,
+        // The benchmark may finish while the model files are loading.
+        get q4Choice() {
+            if (!autoQ4) return undefined;
+            return tuneDuringLoad ? q4Choice : initialQ4;
+        },
+        parallelAlignment: decoderBatch === SLOW_BATCH,
         onProgress: (loaded, total) => {
+            if (signal?.aborted || bench.error || bench !== window.__podcastBench) return;
             if (total > 0) setStage("asr", 0.05 + 0.15 * (loaded / total), `Loading Nano Q4: ${(loaded / 1e6).toFixed(0)}/${(total / 1e6).toFixed(0)} MB`);
         },
     });
+    // Freeze the choice for both the preview and the full transcript.
+    if (transcriber.gpuDecoder) transcriber.gpuDecoder.batch = decoderBatch;
+    return { transcriber, asrLoadMs: performance.now() - tAsrLoad0 };
+}
+
+async function transcribeAudio(dec, loaded, bench, tTotal0, deferGpu, { prefetch, decoderSlots }, onPartial, language) {
+    const { transcriber, asrLoadMs, opening } = await loaded;
     try {
-        const asrLoadMs = performance.now() - tAsrLoad0;
         log(`ASR loaded: device=${transcriber.device}, decoder=${transcriber.decoderDevice}, encoder=${transcriber.encoderFile}, source=${transcriber.source} (fetch ${(transcriber.loadMs / 1000).toFixed(1)}s, init ${(transcriber.initMs / 1000).toFixed(1)}s)`);
 
-        const tAsrRun0 = performance.now();
+        const reuse = opening && sameOpening(opening, dec.pcm);
+        // Release the preview buffer before the much longer full pass.
+        if (opening) opening.pcm = null;
+        const preview = bench.stages.preview;
+        if (preview) {
+            preview.verified = !!reuse;
+            if (!reuse) player.transcript();
+        }
+        const resume = performance.now();
+        const tAsrRun0 = reuse ? opening.start : resume;
+        const audioWaitMs = reuse ? opening.waitMs + resume - opening.end : 0;
+        let firstWordsMs = preview && reuse ? preview.firstWordsMs + tTotal0 - tAsrRun0 : null;
+        function append(seg) {
+            if (!seg.words?.length) return;
+            firstWordsMs ??= performance.now() - tAsrRun0;
+            player.append(seg);
+        }
+        // The last group may have finished after the full decode. It is
+        // already transcribed, but it has not yet appeared in the reader.
+        if (reuse) opening.segments.slice(opening.shown).forEach(append);
         let doneSec = 0;
-        const language = $("speech-language").value;
         const segments = await transcriber.transcribe(dec.pcm, {
+            prefetch,
+            decoderSlots,
+            opening: reuse ? opening.segments : undefined,
             language: language === "auto" ? null : language,
             mode: "verbatim",
             timestamps: true,
             onSegment: (seg, segments) => {
                 onPartial(segments, seg.end);
-                if (seg.words?.length) player.append(seg);
+                append(seg);
                 doneSec = Math.max(doneSec, seg.end);
                 const frac = Math.min(1, doneSec / Math.max(1, dec.duration));
-                const elapsed = (performance.now() - tAsrRun0) / 1000;
+                const elapsed = (performance.now() - tAsrRun0 - audioWaitMs) / 1000;
                 const remaining = Math.ceil(elapsed * (1 - frac) / Math.max(frac, 0.001));
                 const eta = elapsed >= 5 && remaining > 0 ? ` · about ${fmtTime(remaining)} left for speech` : "";
                 const backend = transcriber.device === "wasm" ? " (CPU)" : "";
-                const speakers = state.diarProgress < 1
-                    ? `Separating speakers ${Math.floor(state.diarProgress * 100)}%` : "Speakers separated";
+                const speakers = state.diarProgress >= 1 ? "Speakers separated"
+                    : deferGpu && transcriber.device === "webgpu" ? "Speaker labels after transcription"
+                    : `Separating speakers ${Math.floor(state.diarProgress * 100)}%`;
                 setStage("asr", 0.2 + 0.8 * frac, `Transcribing${backend} · ${fmtTime(doneSec)} / ${fmtTime(dec.duration)}${eta} · ${speakers}`);
             },
         });
         const asrRunMs = performance.now() - tAsrRun0;
+        const profile = profileAsr(segments, asrRunMs - audioWaitMs, tAsrRun0);
         const words = segments.flatMap((s) => s.words || []);
         const asrRtf = dec.duration / Math.max(0.01, asrRunMs / 1000);
         state.asrResult = { segments, words, device: transcriber.device, decoderDevice: transcriber.decoderDevice };
@@ -684,13 +744,45 @@ async function transcribeAudio(dec, asrDir, bench, tTotal0, onPartial) {
             runStartMs: Math.round(tAsrRun0 - tTotal0),
             device: transcriber.device,
             decoderDevice: transcriber.decoderDevice,
+            decoderKernel: transcriber.gpuDecoder?.fast ? "subgroup32" : transcriber.decoderDevice,
+            decoderBatch: transcriber.gpuDecoder?.batch,
+            decoderSlots: Math.max(1, ...segments.map(s => s.timing?.decoderSlots ?? 1)),
             encoderFile: transcriber.encoderFile,
+            encoderKernel: transcriber.encoderKernel,
+            encoderAttention: transcriber.encoderAttention,
+            source: transcriber.source,
+            fetchMs: transcriber.loadMs,
+            initMs: transcriber.initMs,
+            releasedWeightBytes: transcriber.releasedWeightBytes,
+            firstWordsMs,
+            firstWordsFromStartMs: firstWordsMs == null ? null : tAsrRun0 - tTotal0 + firstWordsMs,
+            opening: reuse ? "reused" : opening ? "mismatch" : "none",
+            openingChunks: reuse ? opening.segments.length : 0,
+            audioWaitMs,
+            profile,
             loadMs: Math.round(asrLoadMs),
             runMs: Math.round(asrRunMs),
             rtf: Math.round(asrRtf * 10) / 10,
             wordCount: words.length,
         };
+        const seconds = ms => (ms / 1000).toFixed(2) + "s";
+        const startup = bench.stages.startup;
+        if (startup) {
+            startup.transcriptionMs = startup.pipelineStartMs + (tAsrRun0 - tTotal0);
+            const first = bench.stages.asr.firstWordsFromStartMs;
+            startup.firstWordsMs = first == null ? null : startup.pipelineStartMs + first;
+            const wordsAt = startup.firstWordsMs == null ? "" : `, first words ${seconds(startup.firstWordsMs)}`;
+            log(`From selection · episode ${seconds(startup.downloadMs)}, Nano ready ${seconds(startup.modelReadyMs)}, transcription started ${seconds(startup.transcriptionMs)}${wordsAt}`);
+        }
         bench.memory.afterAsr = memSnapshot();
+        const { decoderKernel, decoderSlots: width, firstWordsFromStartMs } = bench.stages.asr;
+        if (firstWordsFromStartMs != null) log(`First words after ${seconds(firstWordsFromStartMs)} including startup`);
+        if (opening) log(reuse
+            ? `Verified ${opening.segments.length} opening chunks · ${seconds(audioWaitMs)} waiting for the rest of the audio`
+            : "Opening audio differed · Reprocessed from the full recording");
+        const batch = transcriber.gpuDecoder ? `, ${transcriber.gpuDecoder.batch} tokens/read` : "";
+        log(`Nano · ${segments.length} chunks · features ${seconds(profile.featuresMs)}, encoder ${seconds(profile.encoderMs)} (${transcriber.encoderKernel}), decoder ${seconds(profile.decoderMs)} (${decoderKernel}, width ${width}${batch}), alignment ${seconds(profile.alignmentMs)}, other ${seconds(profile.otherMs)}`);
+        if (profile.prefetchedChunks) log(`Prepared ${profile.prefetchedChunks} chunks ahead · ${seconds(profile.prefetchedMs)} of feature extraction overlapped transcription`);
         log(`ASR done: ${words.length} words in ${(asrRunMs / 1000).toFixed(1)}s (${asrRtf.toFixed(1)}x RT). Releasing ASR WebGPU buffers...`);
         player.status(state.diarProgress < 1 ? "Transcript ready · Finishing speaker separation…" : "Transcript ready · Assigning speakers…");
         return words;
@@ -699,7 +791,7 @@ async function transcribeAudio(dec, asrDir, bench, tTotal0, onPartial) {
     }
 }
 
-async function runPipeline(cover = "", id = null) {
+async function runPipeline(cover = "", { id = null, optimizeStep = false, autoDiarKernels = true, selection, ...asrOptions } = {}) {
     if (!state.audioFile) {
         inputMessage("Choose an audio file or a local episode first.");
         return;
@@ -707,7 +799,7 @@ async function runPipeline(cover = "", id = null) {
     if ($("run-btn").disabled) return;
     resetEpisode();
     setBusy(true);
-    const bench = window.__podcastBench = { env: window.__podcastBench?.env };
+    const bench = window.__podcastBench = selection?.bench ?? { env: window.__podcastBench?.env };
     bench.startedAt = new Date().toISOString();
     bench.stages = {};
     bench.memory = { start: memSnapshot() };
@@ -715,6 +807,11 @@ async function runPipeline(cover = "", id = null) {
     const controller = new AbortController();
     let embeddings, naming;
 
+    if (selection) {
+        bench.stages.startup = selection.timings;
+        selection.timings.pipelineStartMs = tTotal0 - selection.started;
+    }
+    let pendingNano;
     try {
         const media = await episodeMedia(state.audioFile);
         const ep = state.context?.episode;
@@ -738,7 +835,25 @@ async function runPipeline(cover = "", id = null) {
         if (media.chapters) usePublishedChapters(media.chapters, "embedded");
         // 0. Audio decode
         setStage("decode", 0.2, "Decoding audio to 16 kHz mono...");
-        const dec = await decodeTo16kMono(await state.audioFile.arrayBuffer());
+        let dirs = selection?.dirs;
+        const modelDirs = () => dirs ??= resolveModelDirs();
+        const language = $("speech-language").value;
+        const prepared = await prepareAudio(state.audioFile, {
+            language: language === "auto" ? null : language,
+            prefetch: asrOptions.prefetch,
+            decoderSlots: asrOptions.decoderSlots,
+            load: async () => selection?.take() ?? loadNano((await modelDirs()).asrDir, asrOptions, bench),
+            show: result => {
+                const ms = performance.now() - tTotal0;
+                const preview = bench.stages.preview ??= { firstWordsMs: ms, words: 0 };
+                if (preview.words) preview.secondWordsMs ??= ms;
+                preview.words += result.words.length;
+                player.append(result);
+                player.status("Opening transcript · Decoding the rest of the episode…");
+            },
+        });
+        pendingNano = prepared.early;
+        const dec = prepared.dec;
         state.audioBuffer16k = dec.pcm;
         state.audioSeconds = dec.duration;
         setStage("decode", 1, `${fmtTime(dec.duration)} decoded in ${(dec.ms / 1000).toFixed(2)}s`);
@@ -795,10 +910,13 @@ async function runPipeline(cover = "", id = null) {
                 };
                 log(`Speaker ID complete: ${llmRes.speakers.map((s) => `S${s.id}=${s.name} (${s.role})`).join(", ")}`);
                 renderSpeakersAndTranscript({ namesOnly: true });
+                post.namesReadyMs = elapsedPost();
                 bench.stages.speakerId.visibleMs = Math.round(performance.now() - tTotal0);
             },
             onChapterProgress: (msg, frac) => setStage("chapters", frac, msg),
             onChapterTitle: (i, title) => {
+                post.firstTitleMs ??= elapsedPost();
+                post.lastTitleMs = elapsedPost();
                 Object.assign(state.chapters[i], title);
                 player.setChapters(state.chapters);
             },
@@ -842,16 +960,21 @@ async function runPipeline(cover = "", id = null) {
             }
         }
 
-        // Speech recognition and speaker separation start together.
-        const { asrDir, diarDir } = await resolveModelDirs();
+        // Speaker separation needs the full recording. Nano may already have the opening.
+        const { asrDir, diarDir } = await modelDirs();
         log(`Model sources: ASR=${asrDir} | Diarize=${diarDir}`);
-        const diarBackend = $("diar-backend")?.value || "webgpu";
+        const diarMode = $("diar-backend")?.value || "webgpu";
+        const deferGpu = diarMode === "transcript-first";
+        const diarBackend = diarMode === "wasm" ? "wasm" : "webgpu";
+        const stepMode = diarMode === "fused" ? "fused" : optimizeStep;
         setStage("diar", 0.01, "Loading speaker model…");
         const result = await runSpeechTasks(
-            dec.pcm, { dir: diarDir, backend: diarBackend },
+            dec.pcm, { dir: diarDir, backend: diarBackend, deferGpu, optimizeStep: stepMode, autoDiarKernels },
             speakers => {
                 speakers.then(result => { separated = result.diarRes; });
-                return transcribeAudio(dec, asrDir, bench, tTotal0, onPartial);
+                const loaded = pendingNano ?? selection?.take() ?? loadNano(asrDir, asrOptions, bench);
+                pendingNano = null; // transcribeAudio owns disposal from here
+                return transcribeAudio(dec, loaded, bench, tTotal0, deferGpu, asrOptions, onPartial, language);
             },
             (msg, frac) => setStage("diar", frac, msg),
             err => log(`Speaker worker unavailable (${err.message}). Retrying after transcription.`),
@@ -864,7 +987,10 @@ async function runPipeline(cover = "", id = null) {
         bench.stages.diarize = {
             runStartMs: Math.round(result.runStart - performance.timeOrigin - tTotal0),
             backend: result.backend,
+            requestedMode: diarMode,
+            profile: diarRes.profile,
             stepFile: result.stepFile,
+            startup: result.startup,
             recovery: result.recovery,
             loadMs: Math.round(diarLoadMs),
             runMs: Math.round(diarRunMs),
@@ -873,6 +999,17 @@ async function runPipeline(cover = "", id = null) {
             talkTime: diarRes.talkTime,
         };
         bench.memory.afterDiarize = memSnapshot();
+        if (result.backend === "webgpu" && diarRes.profile) log(`Nemotron · ${diarRes.profile.stepGraph} graph · ${(diarRes.profile.stepMs / 1000).toFixed(2)}s of speaker inference`);
+        const overlap = profileSpeechOverlap(bench.stages.asr, bench.stages.diarize);
+        bench.stages.speechOverlap = overlap;
+        if (overlap) {
+            const { encoderOverlapMs, speakerTailMs, transcriptTailMs } = overlap;
+            const last = speakerTailMs > 0 ? "Speaker inference" : "Transcription";
+            log(`Encoder and speaker inference overlapped for ${(encoderOverlapMs / 1000).toFixed(2)}s. ${last} finished ${(Math.max(speakerTailMs, transcriptTailMs) / 1000).toFixed(2)}s later.`);
+        }
+        if (diarRes.profile?.gpuWaitMs > 0) {
+            log(`Transcript first · Speaker model waited ${(diarRes.profile.gpuWaitMs / 1000).toFixed(2)}s for Nano to release the GPU.`);
+        }
         log(`Diarization done: ${spkSummary} in ${(diarRunMs / 1000).toFixed(1)}s (${diarRtf.toFixed(1)}x RT).`);
 
         // 3. Combine (pure JS)
@@ -896,6 +1033,9 @@ async function runPipeline(cover = "", id = null) {
         if (!state.chapterSource) renderChapters();
         renderAds();
 
+        const postStart = performance.now();
+        const post = bench.stages.postprocess = {};
+        const elapsedPost = () => Math.round(performance.now() - postStart);
         if (result.recovery) embeddings?.cancel();
         let embedError = null;
         const embedPromise = wantEmbeddings
@@ -941,6 +1081,17 @@ async function runPipeline(cover = "", id = null) {
             })
             : Promise.resolve(null);
 
+        // The local classifier uses the full PCM. Release it only after that
+        // consumer finishes and the media element is ready to play clips.
+        adClassifierPromise.then(result => {
+            if (result) post.adScanMs = result.ms;
+            const audio = $("player").querySelector("audio");
+            if (navigator.deviceMemory == null && episodeUrl && audio?.readyState >= 1 &&
+                !audio.error && state.audioBuffer16k === dec.pcm) {
+                bench.stages.decode.releasedPcmBytes = dec.pcm.byteLength;
+                state.audioBuffer16k = dec.pcm = null;
+            }
+        });
         let adsTask = Promise.resolve();
         if (chapterAds) {
             const sourceLabel = state.chapterSource === "embedded" ? "the MP3" : "show notes";
@@ -1002,6 +1153,7 @@ async function runPipeline(cover = "", id = null) {
             const embedded = await embedPromise;
             if (!embedded) throw embedError || new Error("Chapter embeddings failed");
             dpRes = segmentChaptersFromBeats({ ...embedded, totalDuration: dec.duration });
+            post.chapterReadyMs = elapsedPost();
             state.chapters = dpRes.chapters;
             if (state.ads.length) tagTurnsAndChaptersWithAds(combined.turns, state.chapters, state.ads, dec.duration);
             renderChapters();
@@ -1059,6 +1211,7 @@ async function runPipeline(cover = "", id = null) {
             if (outcome.status === "rejected") throw outcome.reason;
             const llmRes = outcome.value;
             state.llmResult = llmRes;
+            Object.assign(post, llmRes.generation, { modelLoadMs: Math.round(llmRes.loadMs) });
 
             if (wantChapters && dpRes) {
                 for (let i = 0; i < state.chapters.length; i++) {
@@ -1077,6 +1230,7 @@ async function runPipeline(cover = "", id = null) {
                     chosenLam: dpRes.chosenLam,
                     varEp: dpRes.varEp,
                     beatCount: dpRes.beatCount,
+                    embedWorkers: dpRes.embedWorkers,
                     reusedBeats: dpRes.reusedBeats || 0,
                     embedLoadMs: Math.round(dpRes.embedLoadMs),
                     embedRunMs: Math.round(dpRes.embedRunMs),
@@ -1093,12 +1247,13 @@ async function runPipeline(cover = "", id = null) {
             await adsTask;
         }
 
+        post.totalMs = elapsedPost();
         const warnings = [];
         if (result.recovery?.status === "unresolved") {
             warnings.push("Speaker separation was incomplete. Uncertain passages are marked Unknown speaker.");
         }
         const hint = languageHint(state.context);
-        const { language, languages = [] } = bench.stages.asr ?? {};
+        const { languages = [] } = bench.stages.asr ?? {};
         if (language === "auto" && hint.code && !hint.supported) {
             warnings.push("The feed reports an unsupported language. Check the transcript before using it.");
         } else if (language === "auto" && !languages.length) {
@@ -1133,6 +1288,10 @@ async function runPipeline(cover = "", id = null) {
         player.status(warnings.join(" "));
         const totalMs = performance.now() - tTotal0;
         bench.totalMs = Math.round(totalMs);
+        if (selection) {
+            bench.fromSelectionMs = Math.round(totalMs + selection.timings.pipelineStartMs);
+            log(`Including episode download · ${(bench.fromSelectionMs / 1000).toFixed(2)}s from selection`);
+        }
         bench.done = true;
         bench.transcriptPreview = combined.turns.slice(0, 5).map((t) => ({
             start: t.start,
@@ -1141,14 +1300,16 @@ async function runPipeline(cover = "", id = null) {
         }));
         log(`ALL DONE in ${(totalMs / 1000).toFixed(1)}s!`);
     } catch (err) {
+        if (bench.stages.preview && !bench.stages.preview.verified) player.transcript();
         player.status(`Processing stopped. ${err.message || err} Use Open episode to try again.`);
         if (!state.chapters.length) player.setChapters([], "Chapters unavailable.");
-        bench.error = String(err?.stack || err);
+        bench.error = errorDetails(err);
         log(`ERROR: ${err?.message || err}`);
         console.error(err);
     } finally {
         controller.abort();
         embeddings?.cancel();
+        pendingNano?.then(({ transcriber }) => transcriber.dispose()).catch(() => {});
         setBusy(false);
     }
 }
@@ -1185,8 +1346,8 @@ $("rss-file").addEventListener("change", async (e) => {
 });
 
 let native;
-function startProcessing(cover, id) {
-    if (!native?.enabled()) return runPipeline(cover, id);
+function startProcessing(cover, id, selection) {
+    if (!native?.enabled()) return runPipeline(cover, { id, selection });
     if (!state.audioFile) {
         inputMessage("Choose a recording first.");
         $("input-message").scrollIntoView({ block: "nearest" });
@@ -1200,12 +1361,25 @@ function startProcessing(cover, id) {
 setupFeed({
     setBusy,
     recent, play: playRecent,
-    transcribe(file, context, cover, id) {
+    prepare(signal, onReady) {
+        if (native?.enabled()) return;
+        const bench = { env: window.__podcastBench?.env };
+        const dirs = resolveModelDirs();
+        const model = prepareSelectedModel(async () => {
+            const { asrDir } = await dirs;
+            signal.throwIfAborted();
+            const loaded = await loadNano(asrDir, {}, bench, signal);
+            if (!signal.aborted) onReady();
+            return loaded;
+        }, signal);
+        return { ...model, dirs, bench };
+    },
+    transcribe(file, context, cover, id, selection) {
         state.audioFile = file;
         state.context = context;
         $("audio-label").textContent = file.name;
         $("rss-label").textContent = context.show.title + " — " + context.episode.title;
-        return startProcessing(cover, id);
+        return startProcessing(cover, id, selection);
     },
 });
 
@@ -1230,14 +1404,18 @@ $("export-chapters-btn").addEventListener("click", () => exportChaptersJson(stat
 $("export-ads-btn")?.addEventListener("click", exportAdsJson);
 
 // Expose helper for automated browser testing
-if (localServer) window.__runSample = async (slug, { enableLlm = true, enableChapters = true, enableAds = false, modelId = "webllm:Qwen3-1.7B-q4f16_1-MLC", diarBackend = "webgpu" } = {}) => {
+if (localServer) window.__runSample = async (slug, {
+    enableLlm = true, enableChapters = true, enableAds = false,
+    modelId = "webllm:Qwen3-1.7B-q4f16_1-MLC", diarBackend = "webgpu",
+    prefetch = true, appleQ4, autoQ4 = appleQ4 ?? true, decoderSlots, optimizeStep = false, autoDiarKernels = true,
+} = {}) => {
     $("enable-llm").checked = enableLlm;
     if ($("enable-chapters")) $("enable-chapters").checked = enableChapters;
     if ($("enable-ads")) $("enable-ads").checked = enableAds;
     $("llm-model").value = modelId;
     if ($("diar-backend")) $("diar-backend").value = diarBackend;
     await loadSample(slug);
-    await runPipeline();
+    await runPipeline("", { prefetch, autoQ4, decoderSlots, optimizeStep, autoDiarKernels });
     return window.__podcastBench;
 };
 

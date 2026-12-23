@@ -21,4 +21,6 @@ The browser includes tokenizer data and mel filters under `web/assets/`. The lar
 - Chapter detection uses [BAAI BGE small](https://huggingface.co/BAAI/bge-small-en-v1.5) and [Xenova's browser conversion](https://huggingface.co/Xenova/bge-small-en-v1.5).
 - Browser language models include [Qwen3](https://huggingface.co/Qwen/Qwen3-1.7B) and [LFM3](https://huggingface.co/onnx-community/LFM3-1.7B-ONNX). Runtime dependencies include [WebLLM](https://github.com/mlc-ai/web-llm), [Transformers.js](https://github.com/huggingface/transformers.js) and [ONNX Runtime Web](https://github.com/microsoft/onnxruntime).
 
+On adapters with nine storage buffers per shader stage, the Qwen3 1.7B worker uses the bundled WebLLM 0.2.89 module. The [compatibility loader](../web/webllm.js) checks the SHA-384 integrity value, requests nine buffers, and groups direct WebGPU weight transfers by shard. The browser still enforces its device limits. Recheck the upstream request, upload lifetime and model outputs before updating the pinned version.
+
 Podcast audio, artwork and feed text belong to their respective owners. Review permissions before sharing recordings or generated transcripts.

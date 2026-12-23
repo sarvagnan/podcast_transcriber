@@ -68,6 +68,11 @@ function wav() {
             await page.fill("#rss-url", "https://example.com/rss");
             await page.press("#rss-url", "Enter");
         }
+        async function reloadPlayer() {
+            await page.reload();
+            // Loading the shared WASM module can finish after the load event.
+            await page.waitForFunction(() => !!document.querySelector("#save-episode").onchange);
+        }
         async function processEpisode() {
             await page.evaluate(() => {
                 for (const id of ["enable-llm", "enable-ads"]) document.getElementById(id).checked = false;
@@ -92,7 +97,7 @@ function wav() {
                 for (const type of ["input", "change"]) input.dispatchEvent(new Event(type, { bubbles: true }));
             }
         });
-        await page.reload();
+        await reloadPlayer();
         await page.getByText(/Resume 0:00:08/).waitFor();
         assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
         await page.click(".replay");
@@ -120,10 +125,10 @@ function wav() {
         await processEpisode();
         await page.getByText(/Could not save this episode/).waitFor();
         assert.equal(await page.locator(".reader .voice").first().textContent(), "Speaker 0");
-        await page.reload();
+        await reloadPlayer();
         assert.equal(await page.evaluate(async () => (await (await import("./library.js")).recentEpisodes()).length), 0);
         await page.uncheck("#save-episode");
-        await page.reload();
+        await reloadPlayer();
         assert.ok(!await page.isChecked("#save-episode"));
         await page.selectOption("#speech-language", "fr");
         await selectFeed();
@@ -157,7 +162,7 @@ function wav() {
             }` }));
         await page.route("**/names", async route => { await releaseNames.promise; await route.fulfill({body:"ok"}); });
         await page.route("**/title", async route => { await releaseTitle.promise; await route.fulfill({body:"ok"}); });
-        await page.reload();
+        await reloadPlayer();
         await page.check("#save-episode");
         await selectFeed();
         await page.evaluate(() => { document.querySelector("#enable-ads").checked = false; });
@@ -188,7 +193,7 @@ function wav() {
         ]);
         const markdown = await require("node:fs/promises").readFile(await download.path(), "utf8");
         assert.match(markdown, /Alexandra Lee:/);
-        await page.reload();
+        await reloadPlayer();
         await page.click(".replay");
         await page.locator(".reader .voice").first().waitFor();
         assert.equal(await page.locator(".reader .voice").first().textContent(), "Alexandra Lee");

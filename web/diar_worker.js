@@ -2,16 +2,27 @@
 // of the transcription sessions and their per-runtime execution queue.
 import { runDiarization } from "./diarize.js";
 
-self.onmessage = async ({ data: { pcm, dir, backend } }) => {
+// Each worker handles one recording. Remember an early release even if the
+// model is still loading or a download is retried.
+let releaseGpu;
+self.onmessage = async ({ data }) => {
+    if (data.transcriptReady) {
+        releaseGpu?.();
+        return;
+    }
+    const { pcm, dir, backend, deferGpu, optimizeStep } = data;
+    const gpuReady = deferGpu ? new Promise(resolve => { releaseGpu = resolve; }) : null;
     try {
-        const run = () => runDiarization(pcm, { dir, backend }, (label, progress) => {
+        const run = tuneKernels => runDiarization(pcm, {
+            dir, backend, gpuReady, optimizeStep, tuneKernels, sharedRotations: true,
+        }, (label, progress) => {
             self.postMessage({ label, progress });
         });
         // A cold start fetches both sets of weights at once. Retry a dropped
         // transfer here while speech recognition is still in progress.
-        const result = await run().catch(error => {
+        const result = await run(!deferGpu && data.autoDiarKernels !== false).catch(error => {
             if (!/network error|failed to fetch|couldn.t reach/i.test(error.message)) throw error;
-            return run();
+            return run(false);
         });
         self.postMessage({ result }, [result.diarRes.probs.buffer]);
     } catch (error) {

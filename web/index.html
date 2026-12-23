@@ -115,8 +115,10 @@
 
   <details class="card" id="generation-settings"><summary>Generation settings</summary>
     <div class="row">
-      <select id="diar-backend">
+      <select id="diar-backend" aria-label="Speaker separation">
         <option value="webgpu">Diarize: Nemotron-3 FP32 (WebGPU, 396 MB)</option>
+        <option value="fused">Fused speaker separation · Experimental (WebGPU, 396 MB)</option>
+        <option value="transcript-first">Transcript first · Speaker labels later (WebGPU, 396 MB)</option>
         <option value="wasm">Diarize: Nemotron-3 INT8 (WASM, 103 MB)</option>
       </select>
       <label style="display:flex;align-items:center;gap:6px;">
@@ -153,7 +155,7 @@
     <button type="button" id="more-episodes" class="quiet" hidden>Show more episodes</button>
   </section>
   <div id="download-panel" hidden>
-    <div><strong id="download-title"></strong><span id="download-message" role="status"></span></div>
+    <div><strong id="download-title"></strong><span id="download-message" role="status"></span><span id="download-model"></span></div>
     <button type="button" id="cancel-download">Cancel</button>
   </div>
   <p id="input-message" role="status" hidden></p>

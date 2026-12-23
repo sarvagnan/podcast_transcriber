@@ -39,7 +39,11 @@ The server saves completed runs under `runs/podcasts/native-<id>/`, outside brow
 
 In browser mode, words appear as speech recognition progresses. In either mode, click a word, timestamp or chapter to play from that point. Scroll to read ahead, then turn **Follow** back on to follow playback. Click the artwork in the bottom bar to open **Now playing**. The skip buttons move back 15 seconds or forward 30 seconds.
 
-The time estimate covers speech recognition. Speaker separation runs alongside it and can finish later. Speaker names appear as soon as the player checks them against the complete transcript and feed credits. On longer episodes the default model can check potential ads while speech recognition is still running. You can keep listening and searching while the model finishes chapter titles and any remaining checks. Wait for those stages to finish before exporting the complete results.
+For MP3s of at least 8 MiB, the player can start showing words while it decodes the rest of the recording. On files of at least 32 MiB it also reads a longer opening so the transcript can keep growing. There can still be a pause if transcription catches up. The player checks every early chunk against the complete audio and replaces the preview if the audio differs. This happens after the episode downloads. The shortcut runs on desktops reporting at least 8 GiB of memory. When both memory and mobile hints are missing, it can also run on non-touch Mac, Windows and Linux desktops with WebGPU and at least eight logical processors. These browsers use a smaller opening of at most 12 MiB. For MP3s of 64 MiB or larger, they start the opening preview and Nano setup together, then wait for Nano to load before decoding the full recording. This reduces memory pressure during setup and may delay speaker separation on a slow connection. Other devices and file types follow the usual full-file path.
+
+On supported desktops the player can split chapter embeddings across three workers. It preserves batch boundaries and retries with one worker if a secondary worker fails.
+
+The time estimate covers speech recognition. Speaker separation runs alongside it and can finish later. Speaker names appear as soon as the player checks them against the complete transcript and feed credits. You can keep listening and searching while the model finishes chapter titles and any remaining checks. Wait for those stages to finish before exporting the complete results.
 
 Choose **Export** next to **Edit episode** after processing. Save or cancel an open draft first. Downloads use the current saved version, including restored originals, without rerunning transcription.
 
@@ -73,11 +77,27 @@ History belongs to this browser profile and site. Other devices, browsers and th
 - **Generate missing chapters** controls the fallback. The player prefers ID3v2.3 or ID3v2.4 CHAP frames, then a list of at least two increasing timestamps with titles in the notes. Published titles and start times are preserved. When generating chapters, the player looks for topic changes and splits stretches longer than ten minutes where the transcript provides a suitable boundary.
 - **External Ads** is off by default. Embedded or show-note chapters labeled `Ad` or `Sponsor` are still tagged deterministically without running any model. Enable **External Ads** to classify dynamically inserted ads and sponsor reads locally using the shared Rust/WebAssembly multimodal classifier (reusing the BGE beat embeddings, 16 kHz audio features, speaker patterns, and lexical cues with zero LLM calls). Hiding a detected ad leaves the recording intact.
 - **Diarize** selects the speaker separation backend. WebAssembly uses a smaller quantized model. Other stages may still require WebGPU. If scores freeze, the player retries once and marks unresolved spans as unknown.
-- The default language model is Qwen3 1.7B via WebLLM. Long prompts use shorter excerpts from each voice. If naming fails, chapter titling can continue with numbered speakers.
+- **Fused speaker separation** is an experimental WebGPU option in the same menu. It uses the same FP32 weights and combines several attention operations. Speaker probabilities may differ slightly. Check the processing log for the graph used. This option is off by default.
+- **Transcript first** in the same menu gives transcription priority on WebGPU. Speaker preparation starts immediately, but the speaker model waits for the transcript before running its GPU steps. Choose this to read or search the full text sooner. Leave the default selected if you need the speaker labels as soon as possible.
+- The default language model is Qwen3 1.7B via WebLLM. On WebGPU adapters that expose exactly nine storage buffers per shader stage, the player loads the [bundled WebLLM runtime with a compatible buffer limit](third-party.md) for this model. Firefox 157 on the M2 uses this path without browser preference changes. Long prompts use shorter excerpts from each voice. If naming fails, chapter titling can continue with numbered speakers.
 
 ## Data and network access
 
 The player serves its own JavaScript and WebAssembly. The tab downloads model weights and configuration from Hugging Face. It reuses cached model files when browser storage permits. The local server checks the Hugging Face cache for the speech and speaker models first. Clearing site data may trigger a fresh download.
+
+On page load, the player checks how quickly WebGPU returns results. When reads are consistently slow, Nano reads up to 64 tokens at once. On eligible desktops with slow reads it can also process two chunks together after the first chunk. With faster reads it uses up to eight tokens per read. This check runs in the background on each page load. You can select an episode immediately.
+
+Compatible browsers also compare two GPU encoder kernels using synthetic data. The browser saves its kernel choice locally when possible and checks again when the reported GPU, browser version or shaders change. Neither check downloads models or episode audio. On eligible desktops without GPU subgroups or browser memory and mobile hints, the encoder test can run in the background for up to four seconds. Nano can use a verified result that arrives while it loads. It keeps the default kernel if no winner is available when it prepares the encoder. The choice stays fixed for that transcription.
+
+After you choose an episode, some browsers also test faster GPU operations while loading the speaker model. The player uses each operation only if it gives identical results on test inputs and consistently runs faster. This check repeats for each episode.
+
+On WebGPU devices without subgroups where the browser gives no memory estimate, the speaker worker also shares rotation calculations across layers to reduce temporary GPU memory. The log calls this graph `shared-rotation`. It uses the same FP32 weights. If the model is unfamiliar, initialization fails or the player retries on the page, the player uses the original graph.
+
+Loading or searching a feed does not download model weights. When you select an episode for browser processing, Nano starts loading while the recording downloads. Canceling the download also cancels model preparation.
+
+When the browser gives no memory estimate and the player can open the local recording, the tab releases its decoded audio after the ad scan finishes or is skipped. Speaker, chapter and ad previews then play from the same local file. If the player cannot open it, the tab keeps the decoded audio for previews.
+
+On the nine-buffer Qwen3 path, the loader can read one more cached weight file of up to 32 MiB while it uploads the current file to the GPU. This applies only when the model is already cached.
 
 The server receives the feed and selected audio URLs to fetch them from the publisher. Feed artwork may load directly from the publisher. A private feed link can contain an access token. Use the local server or open a file from disk for private material. The [hosted setup](cloudflare.md) uses a Cloudflare Worker for public feeds. Browser transcripts are not saved to the server.
 

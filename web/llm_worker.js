@@ -1,3 +1,5 @@
+import { errorDetails } from "./error_details.js";
+import { scheduleGeneration, verifyAdWindow } from "./generation.js";
 import { loadTransformers, loadWebLLM } from "./runtimes.js";
 import { createEarlyAdChecks, verifyAdWindows } from "./ad_verification.js";
 // Dedicated Web Worker for Stage 4 Browser Speaker ID.
@@ -203,11 +205,12 @@ async function runWebLLM(mlcModel, userPrompt, alternatives, speakerIds, chapter
         await identify(!!finalInputs);
         // Speaker generation has priority. Only use idle time before the
         // final transcript, then let any single in-flight check finish.
+        let adEarlyStops = 0, adInputTokens = 0, adOutputTokens = 0;
         const checks = await earlyAds?.run(generateAd, msg => self.postMessage(msg));
         let early = false;
         if (finalInputs) {
             const final = await finalInputs;
-            adPrompts = final.adPrompts;
+            adPrompts = final.adPrompts ?? [];
             if (final.recovery) checks?.cache.clear();
             if (selected && !speakerError && !final.recovery) {
                 const [preferred] = await fittingPrompts(engine, speakerSystemPrompt(true), [final.userPrompt, ...final.alternatives]);
@@ -237,11 +240,12 @@ async function runWebLLM(mlcModel, userPrompt, alternatives, speakerIds, chapter
         };
         if (userPrompt) self.postMessage({ type: "speakers", result: speakerResult });
 
-        chapterPrompts = await chapterPrompts;
         const chapterTitles = [];
         let chapterGenMs = 0;
         let chapterTokens = 0;
-        if (Array.isArray(chapterPrompts) && chapterPrompts.length) {
+        let chapterOutputTokens = 0, titleErrors = 0;
+        async function titleChapters(chapterPrompts) {
+            if (!chapterPrompts.length) return;
             const tCh0 = performance.now();
             for (let i = 0; i < chapterPrompts.length; i++) {
                 self.postMessage({
@@ -262,6 +266,7 @@ async function runWebLLM(mlcModel, userPrompt, alternatives, speakerIds, chapter
                         ...(isQwen3 ? { extra_body: { enable_thinking: false } } : {}),
                     });
                     const u = resp.usage || {};
+                    chapterOutputTokens += u.completion_tokens || 0;
                     chapterTokens += (u.prompt_tokens || 0) + (u.completion_tokens || 0);
                     const parsed = extractJsonObject(resp.choices?.[0]?.message?.content || "");
                     chapterTitles.push({
@@ -269,6 +274,7 @@ async function runWebLLM(mlcModel, userPrompt, alternatives, speakerIds, chapter
                         summary: String(parsed?.summary || "").trim(),
                     });
                 } catch (e) {
+                    titleErrors++;
                     self.postMessage({ type: "log", msg: `Chapter ${i + 1} titling fallback: ${e.message}` });
                     chapterTitles.push({ title: `Chapter ${i + 1}`, summary: "" });
                 }
@@ -282,7 +288,7 @@ async function runWebLLM(mlcModel, userPrompt, alternatives, speakerIds, chapter
         }
 
         async function generateAd(prompt, format) {
-            const resp = await engine.chat.completions.create({
+            const resp = await verifyAdWindow(engine, {
                 messages: [
                     { role: "system", content: format.system },
                     { role: "user", content: isQwen3 ? `${prompt}\n\n/no_think` : prompt },
@@ -292,11 +298,16 @@ async function runWebLLM(mlcModel, userPrompt, alternatives, speakerIds, chapter
                 response_format: { type: "json_object", schema: format.schema },
                 ...(isQwen3 ? { extra_body: { enable_thinking: false } } : {}),
             });
-            const choice = resp.choices?.[0];
-            if (choice?.finish_reason === "length") throw new Error("Ad reply reached the token limit");
-            return extractJsonObject(choice?.message?.content || "");
+            adInputTokens += resp.usage?.prompt_tokens || 0;
+            adOutputTokens += resp.usage?.completion_tokens || 0;
+            if (resp.negative) {
+                adEarlyStops++;
+                return { verdict: resp.verdict, ads: [] };
+            }
+            return extractJsonObject(resp.content);
         }
-        const adResult = await verifyAdWindows(adPrompts, generateAd, msg => self.postMessage(msg), checks?.cache);
+        const adResult = await verifyAdWindows(adPrompts, generateAd, msg => self.postMessage(msg),
+            checks?.cache, verify => scheduleGeneration(chapterPrompts, adPrompts.length, verify, titleChapters));
 
         return {
             adSlowdown: checks?.maxSlowdown ?? 0,
@@ -308,6 +319,8 @@ async function runWebLLM(mlcModel, userPrompt, alternatives, speakerIds, chapter
             chapterGenMs,
             chapterTokens,
             ...adResult,
+            generation: { ...adResult.schedule, chapterOutputTokens, titleErrors,
+                adInputTokens, adOutputTokens, adErrors: adResult.failedAdWindows.length, adEarlyStops },
         };
     } finally {
         await engine.unload?.().catch?.(() => {});
@@ -508,6 +521,6 @@ self.onmessage = async (ev) => {
             : await runTransformersJs(modelId, dtype, userPrompt, speakerIds, chapterPrompts, adPrompts);
         self.postMessage({ type: "done", result });
     } catch (err) {
-        self.postMessage({ type: "error", error: String(err?.stack || err) });
+        self.postMessage({ type: "error", error: errorDetails(err) });
     }
 };
