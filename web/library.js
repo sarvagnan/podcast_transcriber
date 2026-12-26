@@ -1,6 +1,6 @@
 // The list and frequent playback writes never read or rewrite the audio.
 const stores = ["recent", "results", "audio", "positions", "edits"];
-let connection;
+let connection, blobSupport;
 function open() {
     return connection ??= new Promise((resolve, reject) => {
         const req = indexedDB.open("podcast-transcriber", 2);
@@ -12,26 +12,65 @@ function open() {
         req.onerror = () => reject(req.error);
         req.onsuccess = () => {
             const db = req.result;
-            db.onversionchange = db.onclose = () => { db.close(); connection = null; };
+            db.onversionchange = db.onclose = () => { db.close(); connection = blobSupport = null; };
             resolve(db);
         };
     }).catch(error => { connection = null; throw error; });
 }
 
-async function transaction(names, mode, run) {
+async function transaction(names, mode, run, commitNow = false) {
     const db = await open();
     return new Promise((resolve, reject) => {
         const tx = db.transaction(names, mode);
+        // A failed request can still be followed by "complete" after an explicit commit.
+        tx.onerror = event => reject(event.target.error);
         tx.onabort = () => reject(tx.error || new Error("Episode storage unavailable"));
         try {
             const requests = run(...names.map(name => tx.objectStore(name)));
             tx.oncomplete = () => resolve(requests?.map(req => req.result));
-            if (mode === "readwrite") tx.commit?.();
+            if (commitNow) tx.commit?.();
         } catch (error) {
             tx.abort();
             reject(error);
         }
     });
+}
+
+// Ephemeral WebKit can stall if other writes are queued behind a failed Blob.
+// Use one auto-committed request. A put/delete probe in the library itself
+// can leave WebKit reusing the probe's backing file for the next recording.
+async function probeBlobs() {
+    const name = "podcast-transcriber-probe-" + crypto.randomUUID();
+    const db = await new Promise((resolve, reject) => {
+        const req = indexedDB.open(name, 1);
+        req.onupgradeneeded = () => req.result.createObjectStore("probe");
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+    });
+    try {
+        await new Promise((resolve, reject) => {
+            const tx = db.transaction("probe", "readwrite");
+            tx.oncomplete = resolve;
+            tx.onabort = () => reject(tx.error || new Error("Blob probe aborted"));
+            tx.objectStore("probe").put(new Blob(["?"]), 0).onerror = event => reject(event.target.error);
+        });
+        return true;
+    } catch (error) {
+        if (error.name === "UnknownError" || error.name === "DataCloneError") return false;
+        throw error;
+    } finally {
+        db.close();
+        indexedDB.deleteDatabase(name);
+    }
+}
+
+async function storeBytes(blob) {
+    return { bytes: await blob.arrayBuffer(), type: blob.type, name: blob.name, lastModified: blob.lastModified };
+}
+
+function restoreBlob(value) {
+    if (!(value?.bytes instanceof ArrayBuffer)) return value;
+    return value.name === undefined ? new Blob([value.bytes], value) : new File([value.bytes], value.name, value);
 }
 
 export async function episodeId(feed, episode) {
@@ -46,13 +85,19 @@ export async function recentEpisodes() {
         (recent, saved) => [recent.getAll(), saved.getAll()]);
     const byId = new Map(positions.map(item => [item.id, item]));
     for (const row of rows) {
+        if (row.art) row.art = restoreBlob(row.art);
         const saved = byId.get(row.id);
         if (saved?.processedAt === row.processedAt) row.position = saved.position;
     }
     return rows.sort((a, b) => b.processedAt - a.processedAt);
 }
 
-export function saveEpisode(row, data, file, changes) {
+export async function saveEpisode(row, data, file, changes) {
+    blobSupport ??= probeBlobs().catch(error => { blobSupport = null; throw error; });
+    if (!await blobSupport) {
+        if (row.art) row = { ...row, art: await storeBytes(row.art) };
+        file = await storeBytes(file);
+    }
     return transaction(stores, "readwrite", (recent, results, audio, positions, edits) => {
         recent.put(row, row.id);
         results.put(data, row.id);
@@ -64,8 +109,10 @@ export function saveEpisode(row, data, file, changes) {
 }
 
 export async function readEpisode(id) {
-    const [row, data, file, saved, edits] = await transaction(stores, "readonly",
+    const [row, data, audio, saved, edits] = await transaction(stores, "readonly",
         (...tables) => tables.map(table => table.get(id)));
+    const file = restoreBlob(audio);
+    if (row?.art) row.art = restoreBlob(row.art);
     if (row && saved?.processedAt === row.processedAt) row.position = saved.position;
     if (row && data && edits?.processedAt === row.processedAt) {
         if (edits.changes) return [row, data, file, edits.changes];
@@ -90,11 +137,11 @@ export function removeEpisode(id) {
 export function savePosition({ id, processedAt, position }) {
     return transaction(["positions"], "readwrite", store => {
         store.put({ id, processedAt, position }, id);
-    });
+    }, true);
 }
 
 export function saveEdits({ id, processedAt }, changes) {
     return transaction(["edits"], "readwrite", store => {
         store.put({ processedAt, changes }, id);
-    });
+    }, true);
 }
