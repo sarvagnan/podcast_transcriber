@@ -215,6 +215,87 @@ const fs = require("node:fs/promises");
         assert.equal(await page.locator(".reader .ad-label").count(),1);
         await button("Cancel").click();
         if (!local) {
+            // Text history keeps unrelated words mounted, but must still
+            // rebuild rows when a passage wraps or its seek time changes.
+            const replay = await page.evaluate(async () => {
+                const {createPlayer} = await import("./player.js");
+                const {editEpisode} = await import("./editor.js");
+                const root = document.body.appendChild(document.createElement("main"));
+                const player = createPlayer(root,()=>{},()=>{});
+                const turns = Array.from({length:20}, (_,i) => {
+                    const start = i*10;
+                    const words = ["Hello","New York","today."].map((text,j) =>
+                        ({text, start:start+j*3, end:start+j*3+2}));
+                    return {speaker:0, start, end:start+8, words, text:"Hello New York today."};
+                });
+                const chapters = [{startTime:0,title:"Opening"}];
+                const state = {combined:{turns},speakerMap:new Map(),chapters,ads:[],audioSeconds:200};
+                player.transcript(turns);
+                editEpisode(root,player,state,{base:state,storage:"Test",close:()=>{}});
+                const $ = s => root.querySelector(s);
+                const row = i => $(`article[data-turn="${i}"]`);
+                function edit(i,text) {
+                    row(i).querySelector("p").click();
+                    $(".copy").value = text;
+                    $(".copy").blur();
+                }
+                $("audio").currentTime = 4.5;
+                $(".find input").value = "bright today";
+                $(".find input").dispatchEvent(new Event("input"));
+                const other = row(19).querySelector("p [data-at]");
+                edit(0,"Hello very bright today.");
+                $(".reader").scrollTop = 75;
+                function step(action) {
+                    $("."+action).click();
+                    const p = row(0).querySelector("p");
+                    return {
+                        retained:other.isConnected, tab:p.tabIndex, role:p.getAttribute("role"),
+                        scroll:$(".reader").scrollTop, time:$("audio").currentTime,
+                        active:$(".current .now").textContent, matches:$(".matches span").textContent,
+                        selected:$(".selected")?.textContent ?? null,
+                        starts:[...p.querySelectorAll("[data-at]")].map(w=>w.dataset.at),
+                    };
+                }
+                const undo = step("undo"), redo = step("redo");
+                edit(1,"today.");
+                $(".undo").click();
+                $(".redo").click();
+                const seek = row(1).querySelector("button").dataset.at;
+                // A prior edit may still have its original paragraph breaks.
+                edit(2,"word ".repeat(45) + "end。 next");
+                edit(3,"Another change");
+                $(".undo").click();
+                const sizes = i => [...root.querySelectorAll(`article[data-turn="${i}"] p`)]
+                    .map(p => p.querySelectorAll("[data-at]").length);
+                const wrapped = sizes(2);
+                $(".undo").click();
+                const original = sizes(2);
+                $(".redo").click();
+                const rewrapped = sizes(2);
+                edit(3,"word ".repeat(86));
+                $(".undo").click();
+                $(".redo").click();
+                const long = sizes(3);
+                // A new chapter ends the manually marked ad at 10 seconds.
+                $(".ad-toggle").click();
+                $(".new-chapter").click();
+                $(".insert input").value = "10";
+                $(".insert input:last-of-type").value = "Second";
+                $(".insert-now").click();
+                edit(0,"First");
+                $(".undo").click();
+                const ads = root.querySelectorAll(".reader .ad-label").length;
+                $(".discard").click();
+                root.remove();
+                return {undo,redo,seek,wrapped,original,rewrapped,long,ads};
+            });
+            const stable = {retained:true,tab:0,role:"textbox",scroll:75,time:4.5};
+            assert.deepEqual(replay,{
+                undo:{...stable,active:"New York",matches:"No matches",selected:null,starts:["0","3","6"]},
+                redo:{...stable,active:"bright",matches:"1/1",selected:"bright",starts:["0","3","4","6"]},
+                seek:"16", wrapped:[46,1], original:[3], rewrapped:[46,1], long:[85,1], ads:1,
+            });
+
             // A single turn can occupy multiple paragraphs. Editing one must
             // preserve its siblings, the original timing and saved results.
             const result = await page.evaluate(async () => {
