@@ -46,6 +46,21 @@ In a follow-up Chrome 159 run with touch emulation at 390 × 800 px, the same 40
 
 The lower-memory path pays the original cost of rebuilding the transcript. Both paths passed playback and chapter seeking in the 12,592-word offline export. Median return times were 137.7 ms at the 4 GiB hint and 0.9 ms at 8 GiB. Narrow desktop Chrome with no memory hint still returned in 2.2 ms and jumped in 4.5 ms at 40,000 words.
 
+#### Long chapter visits
+
+Eligible players now drop the hidden layout after 15 seconds in Chapters. Returning sooner cancels the timer. In the same 40,000-word Chrome test, short visits took 2.2 ms to open, 1.3 ms to return and 2.5 ms to jump. The first return after a real expiry took 163.9 ms, then the next quick return took 1.7 ms.
+
+Each row below is one fresh Chrome 159 run at 390 × 800 with touch emulation and an 8 GiB hint. Chrome DevTools Protocol reported the embedder heap and layout object count after forced garbage collection at each sample.
+
+| Version | Heap after 1.5 s | Heap after 16 s | Layout objects after 16 s |
+| --- | ---: | ---: | ---: |
+| No expiry (`64feff3`) | 77.72 MiB | 77.44 MiB | 133,329 |
+| 15-second expiry | 77.72 MiB | 20.19 MiB | 468 |
+
+Near the deadline (14.3–15.6 s), the largest gap between animation callbacks was 19 ms before and 20 ms after. Chrome recorded no long task or long animation frame in that interval. Slower devices may still drop frames during teardown.
+
+In a separate headless Chrome run, switching to a second tab produced real hidden and visible events 17 seconds apart. Chrome still reported 133,335 layout objects while hidden. After resuming and collecting garbage, it reported 468. The timer requests release without forcing layout in the background. Suspended tabs can defer the timer or rendering until they resume.
+
 ## Native pipeline
 
 | Stage | Measured performance |

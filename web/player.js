@@ -54,9 +54,13 @@ export function createPlayer(root, onTools, onEdit) {
     // A long hidden transcript can retain 75 MiB. Without a memory hint, be
     // conservative on touch devices while keeping narrow desktop windows fast.
     const memory = navigator.deviceMemory;
-    root.classList.toggle('retain-transcript', memory == null
+    const enoughMemory = memory == null
         ? matchMedia('(pointer: fine) and (hover: hover)').matches
-        : memory >= 8);
+        : memory >= 8;
+    // WebKit and Firefox currently rebuild skipped content at a cost to opening
+    // Chapters. Interactivity support distinguishes engines that reuse layout.
+    const retainLayout = enoughMemory && CSS.supports('interactivity: inert') && CSS.supports('content-visibility: hidden');
+    root.classList.toggle('retain-transcript', retainLayout);
     root.innerHTML = `
     <audio preload="auto"></audio>
     <header class="mast">
@@ -146,7 +150,15 @@ export function createPlayer(root, onTools, onEdit) {
     btn('close').onclick = () => $('.notes').close();
     $('.notes').onclick = e => { if (e.target === $('.notes')) $('.notes').close(); };
 
+    let releaseTimer;
     function tab(browse) {
+        // Retain layout only for short visits. Let the browser apply the change
+        // on its next render, including when a background tab resumes.
+        if (retainLayout) {
+            clearTimeout(releaseTimer);
+            if (browse) releaseTimer = setTimeout(() => root.classList.remove('retain-transcript'), 15000);
+            else root.classList.add('retain-transcript');
+        }
         root.classList.toggle('browsing', browse);
         btn('read').setAttribute('aria-pressed', !browse);
         btn('browse').setAttribute('aria-pressed', browse);
