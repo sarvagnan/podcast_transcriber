@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import errno
 import json
 import os
 import platform
@@ -37,12 +38,13 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from adapters import ADAPTERS, resolve_models
 from model_choices import list_models
-from run import ALL_STAGES, resolve_stages
+from run import ALL_STAGES, check_cached_speech, check_output_links, detach_preview_results, lock_output, resolve_stages
 from transcribe import (
     DEFAULT_MODELS as DEFAULT_TRANSCRIBE_MODELS,
     TRANSCRIBE_BACKEND_CHOICES,
@@ -261,6 +263,28 @@ def _wav_duration(path: Path) -> float:
 
 def _need(path: Path, force: bool) -> bool:
     return force or not path.is_file()
+
+
+def _lock_outputs(jobs: list[EpisodeJob], locks: ExitStack, *, asr: int, cpu: int, diar: int, post: int) -> None:
+    # Hold space for both ends of stdout and the subprocess error pipe. Persistent
+    # ASR workers also pipe stdin and stderr. Leave a few slots for file I/O.
+    reserve = 4 + 8 * asr + 4 * (min(cpu, len(jobs)) + diar + min(post, len(jobs)))
+    try:
+        # Probe the actual available descriptors, including inherited handles.
+        # Only the directory locks survive into the worker phase.
+        with ExitStack() as headroom:
+            for _ in range(reserve):
+                headroom.callback(os.close, os.open(os.devnull, os.O_RDONLY))
+            for job in jobs:
+                lock_output(job.out_dir, locks)
+    except OSError as exc:
+        if exc.errno not in (errno.EMFILE, errno.ENFILE):
+            raise
+        raise SystemExit(
+            f"Not enough file descriptors for {len(jobs)} output locks plus {reserve} descriptors for workers. "
+            "Split the batch, lower the worker counts, or raise the open-file limit and retry. "
+            "No stages started."
+        ) from None
 
 
 def _prep_job(job: EpisodeJob, selected: set[str], args) -> None:
@@ -579,6 +603,11 @@ def _load_jobs(args) -> list[EpisodeJob]:
 
 
 def main() -> None:
+    with ExitStack() as locks:
+        _main(locks)
+
+
+def _main(locks: ExitStack) -> None:
     is_apple_silicon = platform.system() == "Darwin" and platform.machine() == "arm64"
     default_tr_backend = default_transcribe_backend()
 
@@ -712,12 +741,24 @@ def main() -> None:
             _log(f"  - {j.slug:32s} audio={j.audio} language={j.language} -> {j.out_dir}")
         return
 
+    post_stages = selected & {"combine", "correct", "chapters", "ads", "viewer"}
+    _lock_outputs(
+        jobs, locks,
+        asr=asr_workers if "transcribe" in selected else 0,
+        cpu=max(1, args.cpu_workers),
+        diar=int("diarize" in selected),
+        post=max(1, args.llm_workers) if post_stages else 0,
+    )
+    for job in jobs:
+        detach_preview_results(job.out_dir)
+        check_output_links(job.out_dir, job.audio, selected)
+        check_cached_speech(job.wav_path, selected, args.force)
+
     # Only spawn persistent Metal workers if at least one episode actually needs transcription.
     need_any_asr = "transcribe" in selected and any(_need(j.tr_path, args.force) for j in jobs)
     asr_queue: queue.Queue[EpisodeJob | None] = queue.Queue()
     workers: list[CohereMetalBatchWorker] = []
 
-    post_stages = selected & {"combine", "correct", "chapters", "ads", "viewer"}
     job_locks = {j.slug: threading.Lock() for j in jobs}
     job_done_flags = {j.slug: {"tr": False, "diar": False, "post_submitted": False} for j in jobs}
 

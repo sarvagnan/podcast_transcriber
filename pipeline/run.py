@@ -1,6 +1,6 @@
 """End-to-end podcast transcription, diarization, correction, chapterization, and viewer pipeline.
 
-Output layout (inside --out-dir, default: runs/<audio_stem>/):
+Output layout (inside --out-dir, default: runs/<audio_stem>/, or its previews/<seconds>s/ subdirectory):
   audio_16k.wav         16 kHz mono WAV prepared from the input audio
   context.json          RSS show info + episode show notes (when --rss/--context given)
   transcript.json       Raw Cohere ASR words with 10 ms timestamps
@@ -34,11 +34,17 @@ Examples:
 import argparse
 import concurrent.futures
 import json
+import math
+import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
+import wave
+from contextlib import ExitStack
 from pathlib import Path
 
 from adapters import ADAPTERS, resolve_models
@@ -55,6 +61,53 @@ from transcribe import (
 PIPELINE_DIR = Path(__file__).resolve().parent
 ALL_STAGES = ("transcribe", "diarize", "combine", "correct", "chapters", "ads", "viewer")
 DEFAULT_STAGES = tuple(s for s in ALL_STAGES if s != "ads")
+# Keep the root WAV exclusively for full audio. Only expose finished preview
+# stage outputs at their traditional paths when no full results occupy them.
+PREVIEW_RESULTS = (
+    "transcript.json", "diarization.json", "diarization_probs.npy",
+    "combined.json", "combined.md", "combined_recovered.json", "combined_recovered_probs.npy",
+    "corrected.json", "corrected.md", "corrected_edits.json",
+    "chapters.json", "chapters.md", "chapters.ffmeta", "ads.json", "ads.md", "viewer.html",
+)
+PREVIEW_LINK = Path("previews/.latest")
+
+
+def lock_output(root: Path, stack: ExitStack) -> None:
+    """Keep cache checks, stage writes and preview publication in one critical section."""
+    root.mkdir(parents=True, exist_ok=True)
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            handle = stack.enter_context((root / ".pipeline.lock").open("a+b"))
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fd = os.open(root, os.O_RDONLY)
+            stack.callback(os.close, fd)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except (BlockingIOError, PermissionError) as exc:
+        raise SystemExit(f"Cannot lock {root}. Another run may be using this output directory. "
+                         "Retry when it finishes or choose a different --out-dir.") from exc
+
+
+def _check_wav_link(wav: Path, audio: Path | None) -> None:
+    # The batch runner links a ready-to-use WAV directly to its input.
+    if wav.is_symlink() and (audio is None or wav.resolve() != audio.resolve()):
+        raise SystemExit(f"Cannot verify linked WAV {wav}. Supply its original input or use a fresh --out-dir.")
+
+
+def check_output_links(folder: Path, audio: Path | None, selected: set[str]) -> None:
+    _check_wav_link(folder / "audio_16k.wav", audio)
+    for name in (*PREVIEW_RESULTS, "context.json"):
+        path = folder / name
+        if path.is_symlink():
+            # An unused dangling Markdown link is neither a cache hit nor a write target.
+            stage = {"combined.md": "combine", "corrected.md": "correct"}.get(name, path.stem)
+            if path.suffix == ".md" and stage not in selected and not path.exists():
+                continue
+            raise SystemExit(f"Refusing to read or overwrite linked output {path}. Use a fresh --out-dir.")
 
 
 def _log(msg: str, *, to_stderr: bool) -> None:
@@ -76,6 +129,93 @@ def _need(path: Path, force: bool, label: str, *, to_stderr: bool) -> bool:
         _log(f"[{label}] skip (exists: {path})", to_stderr=to_stderr)
         return False
     return True
+
+
+def detach_preview_results(root: Path) -> None:
+    """Full and batch runs must never follow a preview link, even under --force."""
+    for name in PREVIEW_RESULTS:
+        path = root / name
+        if path.is_symlink() and path.readlink() == PREVIEW_LINK / name:
+            path.unlink()
+
+
+def _publish_preview(root: Path, preview: Path) -> None:
+    # Reserve one relative link target so cleanup never removes regular files
+    # or other symlinks. A change of duration must not mix two sets of results.
+    detach_preview_results(root)
+    if any((root / name).exists() or (root / name).is_symlink() for name in PREVIEW_RESULTS):
+        _log(f"[preview] keeping existing results in {root}. Read this preview in {preview}", to_stderr=True)
+        return
+    latest = root / PREVIEW_LINK
+    try:
+        if latest.is_symlink():
+            target = latest.readlink()
+            if re.fullmatch(r"\d+(?:\.\d+)?(?:e[+-]\d+)?s", str(target)):
+                latest.unlink()
+        latest.symlink_to(preview.name, target_is_directory=True)
+        for name in PREVIEW_RESULTS:
+            if (preview / name).is_file():
+                (root / name).symlink_to(PREVIEW_LINK / name)
+    except OSError as exc:
+        detach_preview_results(root)
+        _log(f"[preview] cannot link outputs ({exc}). Read this preview in {preview}", to_stderr=True)
+
+
+def check_cached_speech(wav: Path, selected: set[str], force: bool) -> None:
+    """Older previews left short speech results beside a full WAV without a marker."""
+    results = [
+        wav.with_name(name)
+        for stage, name in (("transcribe", "transcript.json"), ("diarize", "diarization.json"))
+        if (stage in selected or "combine" in selected) and not (force and stage in selected)
+    ]
+    if not any(path.is_file() for path in results):
+        return
+    try:
+        with wave.open(str(wav)) as stream:
+            duration = stream.getnframes() / stream.getframerate()
+    except (EOFError, OSError, wave.Error):
+        return  # No reliable duration to compare.
+    for path in results:
+        if not path.is_file():
+            continue
+        try:
+            seconds = json.loads(path.read_text()).get("audio_seconds")
+        except (ValueError, AttributeError):
+            seconds = None
+        if type(seconds) not in (float, int) or not math.isfinite(seconds):
+            raise SystemExit(f"Cannot verify audio_seconds in {path}. Use a fresh --out-dir or rerun "
+                             "all required stages with --force and the original audio.")
+        # Allow the rounding of timestamps in native JSON writers.
+        if abs(seconds - duration) > 0.001:
+            raise SystemExit(
+                f"{path} reports {seconds}s for a {duration:g}s WAV. This may be an older preview. "
+                "Use a fresh --out-dir or rerun all required stages with --force and the original audio."
+            )
+
+
+def _prepare_audio(source: Path, wav_path: Path, frames: int | None, *, from_cache: bool = False, to_stderr: bool) -> None:
+    # A failed decode (including --force) must never become a cache hit.
+    with tempfile.TemporaryDirectory(dir=wav_path.parent) as folder:
+        temp = Path(folder) / wav_path.name
+        if frames is not None and from_cache:
+            import soundfile as sf
+
+            _log(f"[audio] reading preview from {source}", to_stderr=to_stderr)
+            with sf.SoundFile(temp, "w", 16000, 1, subtype="PCM_16") as out:
+                for block in sf.blocks(source, frames=frames, blocksize=65536, dtype="int16"):
+                    out.write(block)
+        else:
+            ffmpeg = shutil.which("ffmpeg")
+            if not ffmpeg:
+                raise SystemExit("ffmpeg not found on PATH")
+            cmd = [ffmpeg, "-y", "-i", str(source)]
+            if frames is not None:
+                # Count output samples, independent of stream timestamps and duration rounding.
+                fmt = "aformat=sample_rates=16000:sample_fmts=s16:channel_layouts=mono"
+                cmd += ["-af", f"{fmt},atrim=end_sample={frames}"]
+            cmd += ["-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(temp)]
+            _run(cmd, "audio", to_stderr=to_stderr)
+        temp.replace(wav_path)
 
 
 def resolve_stages(args) -> set[str]:
@@ -124,6 +264,11 @@ def final_transcript_text(out_dir: Path, selected: set[str]) -> tuple[Path | Non
 
 
 def main():
+    with ExitStack() as locks:
+        _main(locks)
+
+
+def _main(locks: ExitStack):
     default_diar = "metal" if (platform.system() == "Darwin" and platform.machine() == "arm64") else "transformers"
     default_tr_backend = default_transcribe_backend()
 
@@ -167,7 +312,7 @@ def main():
     add_language_argument(parser)
     parser.add_argument("--batch-size", type=int, default=None, help="ASR chunk batch size (default: 4 for cohere-metal, 8 for transformers/whisper)")
     parser.add_argument("--diarize-backend", choices=["metal", "cpu", "transformers"], default=default_diar)
-    parser.add_argument("--limit-seconds", type=float, help="Optional duration cap for quick tests")
+    parser.add_argument("--limit-seconds", type=float, help="Preview the first N seconds in <out-dir>/previews/<seconds>s/")
     parser.add_argument("--sequential", action="store_true", help="Run transcribe and diarize sequentially instead of in parallel")
 
     # Correction LLM
@@ -225,12 +370,25 @@ def main():
     else:
         raise SystemExit("Provide either an input audio file or --out-dir.")
 
-    out_dir.mkdir(parents=True, exist_ok=True)
+    full_wav = out_dir / "audio_16k.wav"
+    frames = None
+    if args.limit_seconds is not None:
+        samples = args.limit_seconds * 16000
+        if not math.isfinite(samples) or samples < 1:
+            parser.error("--limit-seconds must be finite and cover at least one 16 kHz sample")
+        frames = int(samples)
+        # All stages use existence-based caching, including transcripts and speaker scores.
+        seconds = str(args.limit_seconds).removesuffix(".0")
+        out_dir = out_dir / "previews" / f"{seconds}s"
+        if out_dir.parent.is_symlink() or out_dir.is_symlink():
+            raise SystemExit(f"Refusing to use a linked preview directory: {out_dir}")
     to_stderr = args.stdout
     py = sys.executable
 
     wav_path = out_dir / "audio_16k.wav"
     ctx_path = Path(args.context).expanduser().resolve() if args.context else (out_dir / "context.json")
+    if frames is not None and not args.context and not args.rss and not ctx_path.exists():
+        ctx_path = full_wav.with_name("context.json")
     tr_path = out_dir / "transcript.json"
     diar_path = out_dir / "diarization.json"
     comb_path = out_dir / "combined.json"
@@ -285,20 +443,33 @@ def main():
         return
 
     total_t0 = time.time()
+    root = full_wav.parent
+    lock_output(root, locks)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    if args.transcript_out:
+        dest = Path(args.transcript_out).expanduser()
+        output = dest.resolve()
+        if dest.is_symlink() or output == audio_in or (
+            (output.parent == root or output.is_relative_to(root / "previews"))
+            and output.name.casefold() in (*PREVIEW_RESULTS, "audio_16k.wav", "context.json")
+        ):
+            raise SystemExit(f"--transcript-out conflicts with an input, link or managed output: {dest}")
+    if frames is None:
+        detach_preview_results(out_dir)
+    check_output_links(out_dir, audio_in, selected)
 
     # Prerequisite 1: 16 kHz mono WAV (needed when running transcribe or diarize)
     if ("transcribe" in selected or "diarize" in selected) and _need(wav_path, args.force, "audio", to_stderr=to_stderr):
-        if audio_in is None:
+        source = audio_in
+        if frames is not None and full_wav.is_file() and (not args.force or audio_in is None):
+            _check_wav_link(full_wav, audio_in)
+            source = full_wav
+        if source is None:
             raise SystemExit(f"Stage requires audio input (or existing {wav_path}), but no audio file was given.")
-        if audio_in != wav_path:
-            ffmpeg = shutil.which("ffmpeg")
-            if not ffmpeg:
-                raise SystemExit("ffmpeg not found on PATH")
-            _run(
-                [ffmpeg, "-y", "-i", str(audio_in), "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(wav_path)],
-                "audio",
-                to_stderr=to_stderr,
-            )
+        if source != wav_path:
+            _prepare_audio(source, wav_path, frames, from_cache=source == full_wav, to_stderr=to_stderr)
+
+    check_cached_speech(wav_path, selected, args.force)
 
     # Prerequisite 2: RSS / Context (needed when running correct, chapters, or ads with RSS)
     has_context = False
@@ -524,9 +695,10 @@ def main():
                 to_stderr=to_stderr,
             )
 
+    if frames is not None:
+        _publish_preview(full_wav.parent, out_dir)
     tr_final_path, tr_final_text = final_transcript_text(out_dir, selected)
     if args.transcript_out and tr_final_text is not None:
-        dest = Path(args.transcript_out).expanduser().resolve()
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_text(tr_final_text)
         _log(f"[transcript] copied {tr_final_path.name} -> {dest}", to_stderr=to_stderr)
