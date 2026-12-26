@@ -1,6 +1,7 @@
 //! Show-notes chapter parsing, timestamped beat building, and O(N^2) Adaptive-Lambda DP chapterization.
 //! Single source of truth for `web/chapters.js`, `pipeline/chapterize.py`, and `pipeline/published_chapters.py`.
 
+use std::ops::Range;
 use std::sync::OnceLock;
 
 use regex::Regex;
@@ -462,14 +463,9 @@ pub struct AdaptiveDpResponse {
     pub var_ep: f64,
 }
 
-struct SegmentRow {
-    ends: std::ops::Range<usize>,
-    gains: Vec<f32>,
-}
-
 // Only the episode edges and legal interior cuts can occur on a path to n.
 // Ranges index this compact list, but span checks still use original beat indices.
-fn segment_rows(times: &[f64], min_len: usize, max_span: f64) -> (Vec<usize>, Vec<SegmentRow>) {
+fn segment_rows(times: &[f64], min_len: usize, max_span: f64) -> (Vec<usize>, Vec<Range<usize>>) {
     let n = times.len() - 1;
     let mut cuts = vec![0];
     cuts.extend(
@@ -489,10 +485,7 @@ fn segment_rows(times: &[f64], min_len: usize, max_span: f64) -> (Vec<usize>, Ve
             .find(|&b| times[b] - times[a] > max_span)
             .unwrap_or(n + 1);
         let end = cuts.partition_point(|&b| b < limit);
-        rows.push(SegmentRow {
-            ends: first..end,
-            gains: Vec::new(),
-        });
+        rows.push(first..end);
     }
     (cuts, rows)
 }
@@ -506,11 +499,11 @@ struct PrefixWindow {
 }
 
 impl PrefixWindow {
-    fn new(rows: &[SegmentRow], dim: usize) -> Self {
+    fn new(rows: &[Range<usize>], dim: usize) -> Self {
         let width = rows
             .iter()
             .enumerate()
-            .map(|(i, row)| row.ends.end - i)
+            .map(|(i, row)| row.end - i)
             .max()
             .unwrap_or(1);
         Self {
@@ -550,6 +543,24 @@ impl PrefixWindow {
             self.values[off..off + dim].copy_from_slice(&self.sum);
         }
     }
+}
+
+// Reserve the optional cache after the solver workspace. Repeated timestamps
+// can make the legal graph quadratic, and even 16 MiB may exceed a WASM limit.
+// A smaller (or empty) cache changes only which rows we recompute.
+fn gain_cache(rows: &[Range<usize>]) -> Vec<f32> {
+    const MAX_GAINS: usize = 16 * 1024 * 1024 / size_of::<f32>();
+    let mut count = rows
+        .iter()
+        .map(Range::len)
+        .fold(0, usize::saturating_add)
+        .min(MAX_GAINS);
+    let mut cache = Vec::new();
+    while cache.try_reserve_exact(count).is_err() {
+        count /= 2;
+    }
+    cache.resize(count, 0.0);
+    cache
 }
 
 fn segment_gain(start: &[f32], end: &[f32], len: usize) -> f32 {
@@ -611,7 +622,7 @@ pub fn adaptive_dp_segment(req: &AdaptiveDpRequest, flat_embs: &[f32]) -> Adapti
             .map(|beat| finite_or(beat.start, 0.0)),
     );
     times.push(total_duration);
-    let (cuts, mut rows) = segment_rows(&times, min_len, req.min_per_chapter_min * 60.0);
+    let (boundaries, rows) = segment_rows(&times, min_len, req.min_per_chapter_min * 60.0);
 
     let mut bonus = vec![0.0f32; n + 1];
     for i in 1..n {
@@ -629,43 +640,44 @@ pub fn adaptive_dp_segment(req: &AdaptiveDpRequest, flat_embs: &[f32]) -> Adapti
     }
 
     let mut prefixes = PrefixWindow::new(&rows, dim);
-    // Repeated timestamps can make even the legal graph quadratic. Recompute
-    // excess rows on later lambda passes rather than truncating any candidates.
-    const MAX_CACHED_GAINS: usize = 16 * 1024 * 1024 / size_of::<f32>();
-    let mut cache_left = MAX_CACHED_GAINS;
-    let mut scratch = Vec::new();
-    let mut dp = vec![f32::NEG_INFINITY; cuts.len()];
-    let mut parent = vec![0usize; cuts.len()];
+    let mut scratch = vec![0.0; rows.iter().map(Range::len).max().unwrap_or(0)];
+    let mut dp = vec![f32::NEG_INFINITY; boundaries.len()];
+    let mut parent = vec![0usize; boundaries.len()];
+    let max_cuts = (n / min_len - 1).min(boundaries.len() - 2);
+    let mut cuts = Vec::with_capacity(max_cuts);
+    let dur_min = total_duration / 60.0;
+    let mut mid_cuts = Vec::new();
+    let mut cache = Vec::new();
+    if dur_min >= 8.0 {
+        mid_cuts.reserve_exact(max_cuts);
+        cache = gain_cache(&rows);
+    }
 
-    let mut solve = |lam: f64| -> Vec<usize> {
+    let mut first_pass = true;
+    let mut solve = |lam: f64, path: &mut Vec<usize>| {
+        let mut available = cache.as_mut_slice();
         dp.fill(f32::NEG_INFINITY);
         parent.fill(0);
         prefixes.reset();
         let lam32 = lam as f32;
         // Relax outgoing edges in ascending start order. Strict improvement
         // preserves the original earliest predecessor on ties.
-        for (i, row) in rows.iter_mut().enumerate() {
-            let a = cuts[i];
-            let gains = if !row.gains.is_empty() {
-                &row.gains
-            } else {
-                prefixes.advance(row.ends.end - 1, &cuts, flat_embs);
-                let out = if row.ends.len() <= cache_left {
-                    cache_left -= row.ends.len();
-                    &mut row.gains
-                } else {
-                    scratch.clear();
-                    &mut scratch
-                };
-                let start = prefixes.prefix(i);
-                out.extend(
-                    row.ends
-                        .clone()
-                        .map(|j| segment_gain(start, prefixes.prefix(j), cuts[j] - a)),
-                );
-                out
+        for (i, ends) in rows.iter().enumerate() {
+            let a = boundaries[i];
+            // Same row order and lengths on every pass, so the same rows
+            // always fit. A miss uses one reusable row, with no allocation.
+            let (gains, compute) = match available.split_off_mut(..ends.len()) {
+                Some(row) => (row, first_pass),
+                None => (&mut scratch[..ends.len()], true),
             };
-            for (j, &gain) in row.ends.clone().zip(gains.iter()) {
+            if compute {
+                prefixes.advance(ends.end - 1, &boundaries, flat_embs);
+                let start = prefixes.prefix(i);
+                for (j, gain) in ends.clone().zip(gains.iter_mut()) {
+                    *gain = segment_gain(start, prefixes.prefix(j), boundaries[j] - a);
+                }
+            }
+            for (j, &gain) in ends.clone().zip(gains.iter()) {
                 if i == 0 {
                     dp[j] = gain;
                 } else {
@@ -677,18 +689,17 @@ pub fn adaptive_dp_segment(req: &AdaptiveDpRequest, flat_embs: &[f32]) -> Adapti
                 }
             }
         }
-        let mut path = Vec::new();
-        let mut cur = parent[cuts.len() - 1];
+        first_pass = false;
+        path.clear();
+        let mut cur = parent[boundaries.len() - 1];
         while cur > 0 {
-            path.push(cuts[cur]);
+            path.push(boundaries[cur]);
             cur = parent[cur];
         }
         path.reverse();
-        path
     };
 
-    let mut cuts = solve(lam0);
-    let dur_min = total_duration / 60.0;
+    solve(lam0, &mut cuts);
     if dur_min < 8.0 {
         return AdaptiveDpResponse {
             cuts,
@@ -721,13 +732,13 @@ pub fn adaptive_dp_segment(req: &AdaptiveDpRequest, flat_embs: &[f32]) -> Adapti
             break;
         }
         let mid = 0.5 * (lo + hi);
-        let mid_cuts = solve(mid);
+        solve(mid, &mut mid_cuts);
         let nc = mid_cuts.len() + 1;
         let delta = nc.abs_diff(target);
         if delta < distance || (delta == distance && mid_cuts.len() > cuts.len()) {
             distance = delta;
             chosen_lam = mid;
-            cuts = mid_cuts;
+            std::mem::swap(&mut cuts, &mut mid_cuts);
         }
         if nc < target {
             hi = mid;
