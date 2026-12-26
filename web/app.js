@@ -155,7 +155,7 @@ async function openSaved(slug) {
         state.diarResult = { talkTime };
         player.load({ ...media, title: data.title, show: data.show, notes: data.notes,
             date: data.date, number: data.number, duration: data.duration });
-        enableEditing(data.edits, id);
+        enableEditing(data.edits, id, undefined, meta.headers.get("X-Edit-Version"));
         renderEpisode();
         player.status((data.warnings || []).join(" "));
         episodePath(slug);
@@ -198,8 +198,8 @@ function episodeBase() {
     return { combined: state.combined, ads: state.ads, speakerMap, chapters };
 }
 
-function enableEditing(edits, localId, base = episodeBase()) {
-    editSession = { base, localId, history: edits?.history };
+function enableEditing(edits, localId, base = episodeBase(), version) {
+    editSession = { base, localId, history: edits?.history, version };
     if (edits) Object.assign(state, applyEdits(base, edits, state.audioSeconds));
     editSession.saved = draftEpisode(state);
     player.enableEditing();
@@ -212,12 +212,22 @@ function renderEpisode() {
     renderAds();
 }
 
+const conflictMessage = "This episode changed elsewhere. Your draft is still here. Copy your changes before reloading.";
+
 async function persistEdits(changes) {
-    if (!editSession.localId) return recent.save(changes);
-    const response = await fetch(`/api/episodes/${editSession.localId}/edits`, {
-        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(changes),
+    const session = editSession;
+    if (!session.localId) return recent.save(changes);
+    // Quick edits can arrive before a previous save has returned its version.
+    const body = JSON.stringify(changes);
+    session.pending = (session.pending ?? Promise.resolve()).catch(() => {}).then(async () => {
+        const headers = { "Content-Type": "application/json" };
+        if (session.version) headers["X-Edit-Version"] = session.version;
+        const response = await fetch(`/api/episodes/${session.localId}/edits`, { method: "POST", headers, body });
+        if (response.status === 409) throw new Error(conflictMessage);
+        if (!response.ok) throw new Error("Unable to save local edits. Check the local server and try again.");
+        session.version = response.headers.get("X-Edit-Version") || session.version;
     });
-    if (!response.ok) throw new Error("Unable to save local edits. Check the local server and try again.");
+    return session.pending;
 }
 
 function openEditor() {
@@ -247,8 +257,8 @@ $("studio").addEventListener("change", event => {
     const changes = next.serialize();
     editSession.saved = current;
     editSession.history = changes.history;
-    persistEdits(changes).catch(() =>
-        inputMessage("Could not update this saved episode. Export changes before leaving."));
+    persistEdits(changes).catch(error => inputMessage(error.message === conflictMessage
+        ? conflictMessage : "Could not update this saved episode. Export changes before leaving."));
 });
 
 async function playRecent(id) {
