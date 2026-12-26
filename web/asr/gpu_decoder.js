@@ -95,8 +95,7 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(subgroup_invocation_id) lane:
   let row = wg.x;
   let nb = WORDS >> 3u;
   var acc: array<f32, SLOTS>;
-  // Check once per row. A finished slot may still receive scratch values
-  // while its partner runs, but argmax keeps its history pinned to EOS.
+  // Skip weight loads once every slot has reached EOS.
   var done = 1u;
   for (var slot = 0u; slot < SLOTS; slot++) { done &= states[slot].done; }
   if (done == 0u) {
@@ -110,8 +109,9 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(subgroup_invocation_id) lane:
       let scale = sc[blk];
       let bias = mn[blk];
       for (var slot = 0u; slot < SLOTS; slot++) {
-        // With four slots, skipping ended chunks saves enough work to pay for this branch.
-        if (SLOTS == 4u && states[slot].done != 0u) { continue; }
+        // In pairs and groups of four, only accumulate for active chunks.
+        // A finished slot reduces to zero and argmax keeps its history at EOS.
+        if (SLOTS >= 2u && states[slot].done != 0u) { continue; }
         let base = slot * (WORDS * 2u) + w * 2u;
         let a = x[base];
         let b = x[base + 1u];
