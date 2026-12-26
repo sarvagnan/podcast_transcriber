@@ -123,6 +123,11 @@ function chapter(frame, version) {
     return item;
 }
 
+// The syncsafe length excludes the header and optional ID3v2.4 footer.
+function tagBytes(head, length) {
+    return 10 + length + (head[3] === 4 && (head[5] & 0x10) ? 10 : 0);
+}
+
 export async function embeddedMetadata(file) {
     const result = { cover: null, chapters: [] };
     const head = new Uint8Array(await file.slice(0, 10).arrayBuffer());
@@ -133,6 +138,7 @@ export async function embeddedMetadata(file) {
     // Bound the memory used by malformed tags or very large chapter artwork.
     const limit = Math.min(length, 64 * 1024 * 1024);
     const bytes = new Uint8Array(await file.slice(10, 10 + limit).arrayBuffer());
+    if (bytes.length === length) result.id3Bytes = tagBytes(head, length);
     for (const { id, data } of tagFrames(bytes, version, head[5])) {
         if (id === "APIC" && !result.cover) result.cover = picture(data);
         if (id === "CHAP") {
@@ -164,7 +170,7 @@ export async function chapteredMP3(file, chapters, duration) {
     const length = tagged ? number(head, 6, 7) : 0;
     if (![3,4].includes(version) || length > 64 * 1024 * 1024)
         throw new Error("Unsupported ID3 version or tag size.");
-    const offset = tagged ? 10 + length + (version === 4 && head[5] & 16 ? 10 : 0) : 0;
+    const offset = tagged ? tagBytes(head, length) : 0;
     const audio = file.slice(offset);
     const start = new Uint8Array(await audio.slice(0,4).arrayBuffer());
     if (start[0] !== 255 || (start[1] & 0xe6) !== 0xe2 || (start[1] & 24) === 8 || (start[2] & 12) === 12)

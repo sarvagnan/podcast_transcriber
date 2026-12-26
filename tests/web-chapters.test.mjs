@@ -29,11 +29,13 @@ function chapter(version, start, end, title) {
 for (const version of [3, 4]) {
     test(`ID3v2.${version} preserves titles and millisecond boundaries before and after the cover`, async () => {
         const title = "One & two — 音楽 " + "A".repeat(145);
-        const { cover, chapters } = await embeddedMetadata(tag(version, [
+        const file = tag(version, [
             chapter(version, 57678, 151098, title),
             frame("APIC", Buffer.from("\0image/jpeg\0\x03\0cover"), version),
             chapter(version, 0, 57678, "Original"),
-        ]));
+        ]);
+        const { cover, chapters, id3Bytes } = await embeddedMetadata(new Blob([file, "audio"]));
+        assert.equal(id3Bytes, file.size);
         assert.equal(await cover.text(), "cover");
         assert.deepEqual(chapters, [
             { startTime: 0, endTime: 57.678, title: "Original" },
@@ -41,6 +43,13 @@ for (const version of [3, 4]) {
         ]);
     });
 }
+
+test("the ID3 size includes a v2.4 footer and is omitted for a truncated tag", async () => {
+    const header = Uint8Array.of(4, 0, 0x10, ...size(128, 7));
+    const tag = new Blob(["ID3", header, new Uint8Array(128), "3DI", header]);
+    assert.equal((await embeddedMetadata(new Blob([tag, "audio"]))).id3Bytes, tag.size);
+    assert.equal((await embeddedMetadata(tag.slice(0, 100))).id3Bytes, undefined);
+});
 
 test("absent and malformed chapters leave generation available", async () => {
     for (const file of [new Blob(["no header"]), tag(3, [
