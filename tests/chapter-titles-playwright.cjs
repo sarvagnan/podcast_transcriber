@@ -34,12 +34,17 @@ const chapters = `
             if (!url.startsWith(base)) return route.abort();
             const file = url.slice(base.length) || "index.html";
             if (file === "audio.js") return route.fulfill({ contentType: "text/javascript",
-                body: "export function decodeTo16kMono() { return {duration: 20, pcm: [], ms: 0}; }" });
+                body: `
+                    export function playFileClip() { throw Error("Unexpected audio preview"); }
+                    export function decodeTo16kMono() { return {duration: 20, pcm: [], ms: 0}; }
+                ` });
             if (file === "speech.js" || file === "chapters.js")
                 return route.fulfill({ contentType: "text/javascript", body: file === "speech.js" ? speech : chapters });
             return route.fulfill({ path: path.join(__dirname, "../web", file) });
         });
         await page.addInitScript(() => {
+            // Keep GPU discovery from starting unrelated shader benchmarks.
+            Object.defineProperty(navigator, "gpu", { value: { requestAdapter: async () => null } });
             window.Worker = class {
                 postMessage(msg) {
                     if (msg.chapterPrompts?.length === 20) window.reply = data => this.onmessage({ data });
@@ -52,8 +57,8 @@ const chapters = `
             await page.evaluate(async () => { await import("./app.js"); });
             await page.setInputFiles("#audio-file", { name: "silent.wav", mimeType: "audio/wav", buffer: Buffer.alloc(8) });
             await page.evaluate(() => {
-                // Avoid platform codec and preload differences in headless browsers.
-                Object.defineProperties(document.querySelector("audio"), {
+                // Avoid codec differences even when the player is created on demand.
+                Object.defineProperties(HTMLAudioElement.prototype, {
                     src: { writable: true }, duration: { value: 20 }, currentTime: { value: 0, writable: true },
                 });
                 for (const id of ["enable-llm", "enable-ads", "save-episode"])
