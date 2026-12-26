@@ -269,7 +269,53 @@ pub(crate) fn sample_index(time_sec: f64, sr: usize, max_len: usize) -> usize {
     }
 }
 
-fn compute_acoustic_features(pcm: &[f32], beats: &[BeatInput], sr: usize) -> Vec<f32> {
+/// A bounded view of the episode. The browser supplies samples on demand.
+pub(crate) trait Pcm {
+    fn len(&self) -> usize;
+    fn read(&mut self, start: usize, len: usize) -> &[f32];
+}
+
+impl Pcm for &[f32] {
+    fn len(&self) -> usize {
+        <[f32]>::len(self)
+    }
+
+    fn read(&mut self, start: usize, len: usize) -> &[f32] {
+        &self[start..start + len]
+    }
+}
+
+#[derive(Default)]
+struct BeatLevels {
+    sum_sq: f64,
+    peak: f64,
+    crossings: usize,
+    previous: f64,
+}
+
+impl BeatLevels {
+    // Keep the sample loop small and hot enough for WASM engines to optimize
+    // during the first classification. Return the power sum for this frame.
+    #[inline(never)]
+    fn add_frame(&mut self, frame: &[f32]) -> f64 {
+        let mut frame_sq = 0.0;
+        for &sample in frame {
+            let v = finite_or(sample as f64, 0.0);
+            self.sum_sq += v * v;
+            frame_sq += v * v;
+            if v.abs() > self.peak {
+                self.peak = v.abs();
+            }
+            if self.previous * v < 0.0 {
+                self.crossings += 1;
+            }
+            self.previous = v;
+        }
+        frame_sq
+    }
+}
+
+fn compute_acoustic_features(pcm: &mut dyn Pcm, beats: &[BeatInput], sr: usize) -> Vec<f32> {
     let n = beats.len();
     let mut out = vec![0.0f32; n * 9];
     if n == 0 {
@@ -291,42 +337,28 @@ fn compute_acoustic_features(pcm: &[f32], beats: &[BeatInput], sr: usize) -> Vec
             if i1 <= i0 || i1 - i0 < 800 {
                 continue;
             }
-            let seg = &pcm[i0..i1];
-            let len = seg.len();
-
-            let mut sum_sq = 0.0f64;
-            let mut peak = 0.0f64;
-            let mut zc = 0usize;
-            let mut prev = finite_or(seg[0] as f64, 0.0);
-            for (k, &sample) in seg.iter().enumerate() {
-                let v = finite_or(sample as f64, 0.0);
-                sum_sq += v * v;
-                let av = v.abs();
-                if av > peak {
-                    peak = av;
-                }
-                if k > 0 && prev * v < 0.0 {
-                    zc += 1;
-                }
-                prev = v;
-            }
-            let rms = (sum_sq / (len as f64) + 1e-10).sqrt();
-            let rms_db = 20.0 * rms.log10();
-            let crest = 20.0 * (peak + 1e-10).log10() - rms_db;
-            let zcr = (zc as f64) / ((len - 1).max(1) as f64);
-
+            let len = i1 - i0;
             let n_fr = len / fr_len;
-            let dyn_range = if n_fr >= 3 {
-                let mut fr_db = Vec::with_capacity(n_fr);
-                for f in 0..n_fr {
-                    let mut s2 = 0.0f64;
-                    let slice_f = &seg[f * fr_len..(f + 1) * fr_len];
-                    for &sample in slice_f {
-                        let v = finite_or(sample as f64, 0.0);
-                        s2 += v * v;
+            let mut fr_db = Vec::with_capacity(n_fr);
+            let mut levels = BeatLevels::default();
+            // Read whole 100 ms frames so even an episode-sized beat needs only
+            // four seconds of PCM. Keep sample order and carry crossings across reads.
+            let chunk_len = 40 * fr_len;
+            for start in (i0..i1).step_by(chunk_len) {
+                let samples = pcm.read(start, chunk_len.min(i1 - start));
+                for frame in samples.chunks(fr_len) {
+                    let s2 = levels.add_frame(frame);
+                    if frame.len() == fr_len && n_fr >= 3 {
+                        fr_db.push(10.0 * (s2 / (fr_len as f64) + 1e-10).log10());
                     }
-                    fr_db.push(10.0 * (s2 / (fr_len as f64) + 1e-10).log10());
                 }
+            }
+            let rms = (levels.sum_sq / (len as f64) + 1e-10).sqrt();
+            let rms_db = 20.0 * rms.log10();
+            let crest = 20.0 * (levels.peak + 1e-10).log10() - rms_db;
+            let zcr = (levels.crossings as f64) / ((len - 1).max(1) as f64);
+
+            let dyn_range = if n_fr >= 3 {
                 fr_db.sort_by(|a, b| a.total_cmp(b));
                 percentile_sorted(&fr_db, 90.0) - percentile_sorted(&fr_db, 10.0)
             } else {
@@ -344,8 +376,9 @@ fn compute_acoustic_features(pcm: &[f32], beats: &[BeatInput], sr: usize) -> Vec
                         (((f as f64) * (max_start as f64) / ((n_fft - 1) as f64)) as usize)
                             .min(max_start)
                     };
+                    let window = pcm.read(i0 + rel, FFT_N);
                     for j in 0..FFT_N {
-                        frame_buf[j] = finite_or(seg[rel + j] as f64, 0.0) * hann[j];
+                        frame_buf[j] = finite_or(window[j] as f64, 0.0) * hann[j];
                     }
                     let pow = fft512_power(&frame_buf);
                     for k in 0..FFT_BINS {
@@ -628,7 +661,7 @@ fn build_feature_matrix(
     beats: &[BeatInput],
     embeddings: &[f32],
     dim: usize,
-    pcm: &[f32],
+    pcm: &mut dyn Pcm,
     duration: f64,
     show_title: &str,
 ) -> (Vec<f32>, usize) {
@@ -894,7 +927,16 @@ fn guess_sponsor_label(text: &str, ad_type: &str, sponsors: &[SponsorInput]) -> 
 pub fn classify_ads(
     req: &ClassifyRequest,
     embeddings: &[f32],
-    pcm: &[f32],
+    mut pcm: &[f32],
+    weights: &Weights,
+) -> ClassifyResponse {
+    classify_ads_with_pcm(req, embeddings, &mut pcm, weights)
+}
+
+pub(crate) fn classify_ads_with_pcm(
+    req: &ClassifyRequest,
+    embeddings: &[f32],
+    pcm: &mut dyn Pcm,
     weights: &Weights,
 ) -> ClassifyResponse {
     let n = req.beats.len();
