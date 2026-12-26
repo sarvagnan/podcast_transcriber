@@ -257,6 +257,47 @@ const fs = require("node:fs/promises");
                     };
                 }
                 const undo = step("undo"), redo = step("redo");
+
+                // Composition keys belong to the IME. After composition a
+                // single shortcut should commit and undo the entire field.
+                row(0).querySelector("p").click();
+                const field = $(".copy");
+                field.value = "今日は";
+                field.setSelectionRange(1,3);
+                const key = (target, key, isComposing = false) => target.dispatchEvent(new KeyboardEvent(
+                    "keydown", {key, isComposing, ctrlKey:key==="z", bubbles:true, cancelable:true}));
+                for (const k of ["Enter","Escape","z"]) key(field,k,true);
+                const composing = [field === document.activeElement,field.value,field.selectionStart,field.selectionEnd];
+                key(field,"z");
+                const committed = row(0).querySelector("p").textContent;
+                $(".redo").click();
+                const redone = row(0).querySelector("p").textContent;
+
+                // A selection in an untouched row must clear as it would
+                // after a full render, so another click can open the editor.
+                const selection = window.getSelection();
+                selection.selectAllChildren(row(4).querySelector("p"));
+                key(document.body,"z");
+                const cleared = selection.isCollapsed;
+                $(".voice").click();
+                $(".rename").value = "Ada Lovelace";
+                $(".rename").blur();
+                $(".find input").value = "Lovelace";
+                $(".find input").dispatchEvent(new Event("input"));
+                edit(0,"Hello again");
+                $('[data-id="down"]').click();
+                $(".undo").click();
+                const speaker = [$(".matches span").textContent,$(".selected").textContent,
+                    row(1).querySelector(".voice").textContent];
+                // An unexpected source row must be rebuilt, not patched.
+                row(0).querySelector(".voice").dataset.speaker = "99";
+                $(".redo").click();
+                const restoredSpeaker = $(".voice").dataset.speaker;
+                // Even identical markup can be detached from playback entries.
+                const clone = row(0).cloneNode(true);
+                row(0).replaceWith(clone);
+                $(".undo").click();
+                const resynced = [!clone.isConnected, $(".current .now").textContent];
                 edit(1,"today.");
                 $(".undo").click();
                 $(".redo").click();
@@ -287,12 +328,15 @@ const fs = require("node:fs/promises");
                 const ads = root.querySelectorAll(".reader .ad-label").length;
                 $(".discard").click();
                 root.remove();
-                return {undo,redo,seek,wrapped,original,rewrapped,long,ads};
+                return {undo,redo,composing,committed,redone,cleared,speaker,restoredSpeaker,resynced,
+                    seek,wrapped,original,rewrapped,long,ads};
             });
             const stable = {retained:true,tab:0,role:"textbox",scroll:75,time:4.5};
             assert.deepEqual(replay,{
                 undo:{...stable,active:"New York",matches:"No matches",selected:null,starts:["0","3","6"]},
                 redo:{...stable,active:"bright",matches:"1/1",selected:"bright",starts:["0","3","4","6"]},
+                composing:[true,"今日は",1,3], committed:"Hello very bright today.", redone:"今日は", cleared:true,
+                speaker:["1/20","Ada Lovelace","Ada"], restoredSpeaker:"0", resynced:[true,"bright"],
                 seek:"16", wrapped:[46,1], original:[3], rewrapped:[46,1], long:[85,1], ads:1,
             });
 
