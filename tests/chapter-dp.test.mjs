@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { adaptiveDpSegment } from "../web/chapters.js";
 import { core } from "../web/core_wasm.js";
 
@@ -63,4 +65,10 @@ test("repeated timestamps keep late cuts beyond the gain cache across lambda pas
     assert.deepEqual(adaptiveDpSegment(data, 1, beats, 600, { lamScale: 5000 }), {
         cuts: [2898], chosenLam: 609.1529435883203, varEp: 0.2436611774353281,
     });
+});
+
+test("a 4 MiB WASM limit forces cache fallback without changing tied cuts", () => {
+    // A fresh instance is necessary because WebAssembly memory never shrinks.
+    const fixture = new URL("./fixtures/chapter-dp-limited.mjs", import.meta.url);
+    execFileSync(process.execPath, ["--wasm-max-mem-pages=64", fileURLToPath(fixture)]);
 });
