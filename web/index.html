@@ -166,11 +166,13 @@
 
   <details class="card" id="sample-controls" hidden>
     <summary>Saved local episodes</summary>
+    <span id="sample-status" class="muted" role="status"></span>
+    <button type="button" class="quiet" id="retry-samples" hidden>Retry</button>
     <div class="row">
-      <select id="sample-select" aria-label="Local episode"></select>
-      <button type="button" class="primary" id="open-saved">Open episode</button>
+      <select id="sample-select" aria-label="Local episode" hidden></select>
+      <button type="button" class="primary" id="open-saved" hidden>Open episode</button>
     </div>
-    <button type="button" class="quiet" id="load-sample-btn">Use this audio for a new transcript</button>
+    <button type="button" class="quiet" id="load-sample-btn" hidden>Use this audio for a new transcript</button>
   </details>
 
   <details class="card" id="new-episode">

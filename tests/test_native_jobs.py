@@ -12,6 +12,7 @@ import tempfile
 import threading
 import unittest
 from unittest.mock import patch
+from urllib.parse import quote
 
 from pipeline.client import transcribe as submit_recording
 from pipeline.native_jobs import Job, NativeJobs, NativeError
@@ -129,6 +130,58 @@ class NativePlayer(unittest.TestCase):
         self.assertEqual(post(saved), 200)
         self.assertEqual(self.call(path=path)[1]["edits"], saved)
         self.assertEqual({p: p.read_bytes() for p in originals}, originals)
+
+    def test_sample_summary_matches_cli_and_native_readiness_without_metadata(self):
+        def summary(slug=""):
+            code, data = self.call(path="/api/samples?summary=" + quote(slug, safe=""))
+            self.assertEqual(code, 200)
+            return data
+
+        self.assertEqual(summary(), {"available": False, "ready": False})
+        cli = self.library / "show #1 + 50%"
+        native = self.library / ("native-" + "a" * 32)
+        for episode, duration in [(cli, 120), (native, 60)]:
+            (episode / "base").mkdir(parents=True)
+            (episode / "base/chapters.json").touch()
+            (episode / "episode_meta.json").write_text(json.dumps({"probed_duration_seconds": duration}))
+        self.assertFalse(summary(cli.name)["available"])
+        for episode in (cli, native):
+            (episode / "episode.mp3").touch()
+        (native / "base/corrected.json").touch()
+        (cli / "base/combined.json").touch()
+        self.assertEqual(summary(), {"available": True, "ready": False})
+        self.assertFalse(summary(native.name)["ready"])
+        self.assertFalse(summary(cli.name)["ready"])
+        (native / "base/combined.json").touch()
+        (cli / "base/corrected.json").touch()
+        with patch.object(Path, "read_text", side_effect=AssertionError("metadata read")):
+            self.assertTrue(summary(cli.name)["ready"])
+            self.assertTrue(summary(native.name)["ready"])
+        listing = self.call(path="/api/samples")[1]
+        self.assertEqual([(s["slug"], s["duration"], s["ready"]) for s in listing],
+                         [(native.name, 60, True), (cli.name, 120, True)])
+        (native / "base/chapters.json").unlink()
+        self.assertFalse(summary(native.name)["ready"])
+        (cli / "episode.mp3").unlink()
+        self.assertEqual(summary(cli.name), {"available": True, "ready": False})
+
+    def test_summary_only_opens_exact_local_directories(self):
+        outside = self.library.parent / "outside"
+        (outside / "base").mkdir(parents=True)
+        for file in ("episode.mp3", "base/corrected.json", "base/chapters.json"):
+            (outside / file).touch()
+        self.library.mkdir()
+        (self.library / "alias").symlink_to(outside, target_is_directory=True)
+        self.assertTrue(self.call(path="/api/samples?summary=")[1]["available"])
+        for slug in ("../outside", str(outside), ".", "..", "alias", "alias/.", "\0"):
+            with self.subTest(slug=slug):
+                code, data = self.call(path="/api/samples?summary=" + quote(slug, safe=""))
+                self.assertEqual(code, 200)
+                self.assertFalse(data["ready"])
+        (self.library / "alias").unlink()
+        outside.rename(self.library / "Exact")
+        self.assertFalse(self.call(path="/api/samples?summary=exact")[1]["ready"])
+        self.assertTrue(self.call(path="/api/samples?summary=Exact")[1]["ready"])
 
     def test_cli_episode_can_save_edits_without_native_processing(self):
         self.server.jobs = None
