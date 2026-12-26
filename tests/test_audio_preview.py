@@ -207,6 +207,51 @@ class Preview(unittest.TestCase):
         call.assert_called_once()
         self.assertEqual(sf.info(call.call_args.args[0][2]).frames, 16000)
 
+    @unittest.skipIf(sys.platform == "win32", "requires RLIMIT_NOFILE")
+    def test_batch_descriptor_limit_preserves_results_and_allows_retry(self):
+        # Lower the limit only in a child. Retry there too, so exiting cannot
+        # hide leaked locks. One job has enough inputs to spawn a real viewer.
+        self.out.mkdir()
+        link = self.out / "transcript.json"
+        link.symlink_to(run.PREVIEW_LINK / link.name)
+        ready = self.root / "ready"
+        ready.mkdir()
+        for name in ("transcript", "combined", "corrected", "diarization", "corrected_edits"):
+            (ready / f"{name}.json").write_text('{"audio_seconds":2,"words":[],"turns":[]}')
+        runner = """
+import json, resource, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv.pop(1))
+import batch
+root = Path(sys.argv.pop(1))
+manifest = root / "jobs.json"
+summary = root / "summary.json"
+folders = [root / "out", root / "ready"] + [root / str(i) for i in range(100)]
+sys.argv = ["batch.py", "--manifest", str(manifest), "--viewer", "--summary-out", str(summary)]
+_, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+resource.setrlimit(resource.RLIMIT_NOFILE, (64, hard))
+# 96 locks alone exceed the limit. 60 fit but leave too little for worker pipes.
+for count in (96, 60, 4):
+    manifest.write_text(json.dumps([{"out_dir": str(p)} for p in folders[:count]]))
+    if count == 4:
+        batch.main()
+        break
+    try:
+        batch.main()
+    except SystemExit as exc:
+        assert "file descriptors" in str(exc) and "Split the batch" in str(exc), exc
+    else:
+        raise AssertionError("batch started without enough descriptors")
+    assert (folders[0] / "transcript.json").is_symlink()
+    assert not summary.exists() and not (folders[1] / "viewer.html").exists()
+"""
+        result = subprocess.run([sys.executable, "-c", runner, str(run.PIPELINE_DIR), str(self.root)],
+                                text=True, capture_output=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(link.is_symlink())
+        self.assertTrue((ready / "viewer.html").is_file())
+        self.assertEqual(json.loads((self.root / "summary.json").read_text())["succeeded"], 4)
+
     def test_concurrent_cli_preview_and_full_retry_in_both_orders(self):
         # Two real runner processes. Pause a stand-in speech stage between the
         # cache check and its write, precisely where a preview link used to race.

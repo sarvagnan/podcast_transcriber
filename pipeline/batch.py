@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import errno
 import json
 import os
 import platform
@@ -262,6 +263,28 @@ def _wav_duration(path: Path) -> float:
 
 def _need(path: Path, force: bool) -> bool:
     return force or not path.is_file()
+
+
+def _lock_outputs(jobs: list[EpisodeJob], locks: ExitStack, *, asr: int, cpu: int, diar: int, post: int) -> None:
+    # Hold space for both ends of stdout and the subprocess error pipe. Persistent
+    # ASR workers also pipe stdin and stderr. Leave a few slots for file I/O.
+    reserve = 4 + 8 * asr + 4 * (min(cpu, len(jobs)) + diar + min(post, len(jobs)))
+    try:
+        # Probe the actual available descriptors, including inherited handles.
+        # Only the directory locks survive into the worker phase.
+        with ExitStack() as headroom:
+            for _ in range(reserve):
+                headroom.callback(os.close, os.open(os.devnull, os.O_RDONLY))
+            for job in jobs:
+                lock_output(job.out_dir, locks)
+    except OSError as exc:
+        if exc.errno not in (errno.EMFILE, errno.ENFILE):
+            raise
+        raise SystemExit(
+            f"Not enough file descriptors for {len(jobs)} output locks plus {reserve} descriptors for workers. "
+            "Split the batch, lower the worker counts, or raise the open-file limit and retry. "
+            "No stages started."
+        ) from None
 
 
 def _prep_job(job: EpisodeJob, selected: set[str], args) -> None:
@@ -718,8 +741,14 @@ def _main(locks: ExitStack) -> None:
             _log(f"  - {j.slug:32s} audio={j.audio} language={j.language} -> {j.out_dir}")
         return
 
-    for job in jobs:
-        lock_output(job.out_dir, locks)
+    post_stages = selected & {"combine", "correct", "chapters", "ads", "viewer"}
+    _lock_outputs(
+        jobs, locks,
+        asr=asr_workers if "transcribe" in selected else 0,
+        cpu=max(1, args.cpu_workers),
+        diar=int("diarize" in selected),
+        post=max(1, args.llm_workers) if post_stages else 0,
+    )
     for job in jobs:
         detach_preview_results(job.out_dir)
         check_output_links(job.out_dir, job.audio, selected)
@@ -730,7 +759,6 @@ def _main(locks: ExitStack) -> None:
     asr_queue: queue.Queue[EpisodeJob | None] = queue.Queue()
     workers: list[CohereMetalBatchWorker] = []
 
-    post_stages = selected & {"combine", "correct", "chapters", "ads", "viewer"}
     job_locks = {j.slug: threading.Lock() for j in jobs}
     job_done_flags = {j.slug: {"tr": False, "diar": False, "post_submitted": False} for j in jobs}
 
