@@ -42,7 +42,7 @@ from pathlib import Path
 
 from adapters import ADAPTERS, resolve_models
 from model_choices import list_models
-from run import ALL_STAGES, resolve_stages
+from run import ALL_STAGES, detach_preview_results, resolve_stages
 from transcribe import (
     DEFAULT_MODELS as DEFAULT_TRANSCRIBE_MODELS,
     TRANSCRIBE_BACKEND_CHOICES,
@@ -711,6 +711,9 @@ def main() -> None:
         for j in jobs:
             _log(f"  - {j.slug:32s} audio={j.audio} language={j.language} -> {j.out_dir}")
         return
+
+    for job in jobs:
+        detach_preview_results(job.out_dir)
 
     # Only spawn persistent Metal workers if at least one episode actually needs transcription.
     need_any_asr = "transcribe" in selected and any(_need(j.tr_path, args.force) for j in jobs)

@@ -41,6 +41,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import wave
 from pathlib import Path
 
 from adapters import ADAPTERS, resolve_models
@@ -57,6 +58,15 @@ from transcribe import (
 PIPELINE_DIR = Path(__file__).resolve().parent
 ALL_STAGES = ("transcribe", "diarize", "combine", "correct", "chapters", "ads", "viewer")
 DEFAULT_STAGES = tuple(s for s in ALL_STAGES if s != "ads")
+# Keep the root WAV exclusively for full audio. Only expose finished preview
+# stage outputs at their traditional paths when no full results occupy them.
+PREVIEW_RESULTS = (
+    "transcript.json", "diarization.json", "diarization_probs.npy",
+    "combined.json", "combined.md", "combined_recovered.json", "combined_recovered_probs.npy",
+    "corrected.json", "corrected.md", "corrected_edits.json",
+    "chapters.json", "chapters.md", "chapters.ffmeta", "ads.json", "ads.md", "viewer.html",
+)
+PREVIEW_LINK = Path("previews/.latest")
 
 
 def _log(msg: str, *, to_stderr: bool) -> None:
@@ -78,6 +88,60 @@ def _need(path: Path, force: bool, label: str, *, to_stderr: bool) -> bool:
         _log(f"[{label}] skip (exists: {path})", to_stderr=to_stderr)
         return False
     return True
+
+
+def detach_preview_results(root: Path) -> None:
+    """Full and batch runs must never follow a preview link, even under --force."""
+    for name in PREVIEW_RESULTS:
+        path = root / name
+        if path.is_symlink() and path.readlink() == PREVIEW_LINK / name:
+            path.unlink()
+
+
+def _publish_preview(root: Path, preview: Path) -> None:
+    # Reserve one relative link target so cleanup never removes regular files
+    # or other symlinks. A change of duration must not mix two sets of results.
+    detach_preview_results(root)
+    if any((root / name).exists() or (root / name).is_symlink() for name in PREVIEW_RESULTS):
+        _log(f"[preview] keeping existing results in {root}. Read this preview in {preview}", to_stderr=True)
+        return
+    latest = root / PREVIEW_LINK
+    try:
+        if latest.is_symlink():
+            target = latest.readlink()
+            if target.parent == Path(".") and target.name.endswith("s") and target.name[:1].isdigit():
+                latest.unlink()
+        latest.symlink_to(preview.name, target_is_directory=True)
+        for name in PREVIEW_RESULTS:
+            if (preview / name).is_file():
+                (root / name).symlink_to(PREVIEW_LINK / name)
+    except OSError as exc:
+        detach_preview_results(root)
+        _log(f"[preview] cannot link outputs ({exc}). Read this preview in {preview}", to_stderr=True)
+
+
+def _check_legacy_speech(wav: Path, results: tuple[Path, ...]) -> None:
+    """Older previews left short speech results beside a full WAV without a marker."""
+    if not any(path.is_file() for path in results):
+        return
+    try:
+        with wave.open(str(wav)) as stream:
+            duration = stream.getnframes() / stream.getframerate()
+    except (EOFError, OSError, wave.Error):
+        return  # No reliable duration to compare.
+    for path in results:
+        if not path.is_file():
+            continue
+        try:
+            seconds = json.loads(path.read_text()).get("audio_seconds")
+        except (ValueError, AttributeError):
+            continue
+        # Allow the rounding of timestamps in native JSON writers.
+        if isinstance(seconds, (int, float)) and seconds < duration - 0.001:
+            raise SystemExit(
+                f"{path} covers only {seconds}s of {duration:g}s. This may be an older preview. "
+                "Use a fresh --out-dir or rerun all required stages with --force and the original audio."
+            )
 
 
 def _prepare_audio(source: Path, wav_path: Path, frames: int | None, *, from_cache: bool = False, to_stderr: bool) -> None:
@@ -324,6 +388,8 @@ def main():
         return
 
     total_t0 = time.time()
+    if frames is None:
+        detach_preview_results(out_dir)
 
     # Prerequisite 1: 16 kHz mono WAV (needed when running transcribe or diarize)
     if ("transcribe" in selected or "diarize" in selected) and _need(wav_path, args.force, "audio", to_stderr=to_stderr):
@@ -334,6 +400,9 @@ def main():
             raise SystemExit(f"Stage requires audio input (or existing {wav_path}), but no audio file was given.")
         if source != wav_path:
             _prepare_audio(source, wav_path, frames, from_cache=source == full_wav, to_stderr=to_stderr)
+
+    if frames is None and not args.force and selected & {"transcribe", "diarize", "combine"}:
+        _check_legacy_speech(wav_path, (tr_path, diar_path))
 
     # Prerequisite 2: RSS / Context (needed when running correct, chapters, or ads with RSS)
     has_context = False
@@ -559,6 +628,8 @@ def main():
                 to_stderr=to_stderr,
             )
 
+    if frames is not None:
+        _publish_preview(full_wav.parent, out_dir)
     tr_final_path, tr_final_text = final_transcript_text(out_dir, selected)
     if args.transcript_out and tr_final_text is not None:
         dest = Path(args.transcript_out).expanduser().resolve()

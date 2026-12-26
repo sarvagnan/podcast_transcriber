@@ -1,6 +1,7 @@
 """Preview preparation and cache isolation, without loading speech models."""
 
 import io
+import json
 import shutil
 import subprocess
 import sys
@@ -14,6 +15,7 @@ import numpy as np
 import soundfile as sf
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "pipeline"))
+import batch
 import diarize
 import run
 import transcribe
@@ -51,7 +53,8 @@ class Preview(unittest.TestCase):
         limited = [*stages, "--limit-seconds", "1.23456"]
         self.invoke(self.source, *limited, execute=execute)
         self.assertFalse(self.full.exists())
-        self.assertFalse((self.out / "transcript.json").exists())
+        for name in ("transcript.json", "diarization.json", "combined.json", "corrected.json", "ads.json"):
+            self.assertTrue((self.out / name).samefile(self.preview / name))
         self.assertEqual(sf.info(self.wav).frames, self.frames)
         for stage in ("transcribe", "diarize"):
             self.assertEqual(calls[stage][2], str(self.wav))
@@ -62,12 +65,90 @@ class Preview(unittest.TestCase):
         calls.clear()
         self.invoke(self.source, *stages, execute=execute)
         self.assertEqual(calls["transcribe"][2], str(self.full))
+        self.assertFalse((self.out / "transcript.json").is_symlink())
         self.assertEqual(sf.info(self.full).frames, 32000)
         prefix = sf.read(self.full, frames=self.frames, dtype="int16")[0]
         np.testing.assert_array_equal(sf.read(self.wav, dtype="int16")[0], prefix)
         original = self.full.read_bytes(), self.full.stat().st_mtime_ns
+        (self.out / "transcript.json").write_text('{"text":"original full transcript"}')
         self.invoke(self.source, *limited, "--force", execute=execute)
         self.assertEqual((self.full.read_bytes(), self.full.stat().st_mtime_ns), original)
+        self.assertIn("original full transcript", (self.out / "transcript.json").read_text())
+        self.assertEqual((self.preview / "transcript.json").read_text(), "{}")
+        self.invoke(*stages, execute=Mock(side_effect=AssertionError("must reuse full results")))
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "requires ffmpeg")
+    def test_mp3_output_samples_at_cut_and_eof(self):
+        source = self.root / "source.mp3"
+        subprocess.run(["ffmpeg", "-v", "error", "-i", str(self.source), str(source)], check=True)
+        wav = self.root / "decoded.wav"
+        with patch.object(run, "_run", lambda cmd, *a, **kw: subprocess.run(cmd, check=True, capture_output=True)):
+            run._prepare_audio(source, wav, None, to_stderr=False)
+            reference, rate = sf.read(wav, dtype="int16")
+            self.assertEqual(rate, 16000)
+            self.assertEqual(len(reference), 32000)
+            for frames in (1, 15999, 16000, 16001, 31999, 32000, 32001):
+                with self.subTest(frames=frames):
+                    run._prepare_audio(source, wav, frames, to_stderr=False)
+                    np.testing.assert_array_equal(sf.read(wav, dtype="int16")[0], reference[:frames])
+
+    def test_old_results_and_user_symlinks_survive(self):
+        self.out.mkdir()
+        sf.write(self.full, np.zeros(32000), 16000)
+        transcript = self.out / "transcript.json"
+        transcript.write_text('{"audio_seconds":2,"text":"old"}')
+        custom = self.out / "combined.md"
+        custom.symlink_to("custom.md")
+        self.invoke("--transcribe", execute=Mock(side_effect=AssertionError("cache miss")))
+
+        def execute(cmd, label, **kwargs):
+            Path(cmd[3]).write_text('{"text":"preview"}')
+
+        self.invoke("--transcribe", "--limit-seconds", "1", execute=execute)
+        self.assertIn("old", transcript.read_text())
+        self.assertEqual(custom.readlink(), Path("custom.md"))
+        self.assertIn("preview", (self.out / "previews/1s/transcript.json").read_text())
+
+    def test_legacy_short_transcript_is_not_a_full_cache_hit(self):
+        self.out.mkdir()
+        sf.write(self.full, np.zeros(32000), 16000)
+        transcript = self.out / "transcript.json"
+        transcript.write_text('{"audio_seconds":1,"text":"old preview"}')
+        with self.assertRaisesRegex(SystemExit, "older preview"):
+            self.invoke("--transcribe", execute=Mock(side_effect=AssertionError("unexpected paid retry")))
+        self.assertIn("old preview", transcript.read_text())
+
+    def test_unavailable_symlinks_keep_duration_cache(self):
+        self.preview.mkdir(parents=True)
+        result = self.preview / "combined.md"
+        result.write_text("preview")
+        with patch.object(Path, "symlink_to", side_effect=PermissionError), patch("sys.stderr", io.StringIO()) as err:
+            run._publish_preview(self.out, self.preview)
+        self.assertIn(str(self.preview), err.getvalue())
+        self.assertEqual(result.read_text(), "preview")
+        self.assertFalse((self.out / "combined.md").exists())
+
+    def test_switching_limits_and_batch_never_follow_preview_links(self):
+        self.out.mkdir()
+        sf.write(self.full, np.zeros(32000), 16000)
+
+        def execute(cmd, label, **kwargs):
+            Path(cmd[3]).write_text("{}")
+
+        self.invoke("--transcribe", "--limit-seconds", "1", execute=execute)
+        self.assertTrue((self.out / "transcript.json").is_file())
+        self.invoke("--diarize", "--limit-seconds", "1.5", execute=execute)
+        self.assertFalse((self.out / "transcript.json").is_symlink())
+        self.assertTrue((self.out / "diarization.json").is_file())
+        self.invoke("--transcribe", "--limit-seconds", "1", execute=Mock(side_effect=AssertionError("cache miss")))
+        manifest = self.root / "manifest.json"
+        manifest.write_text(json.dumps([{"audio": str(self.source), "out_dir": str(self.out)}]))
+        argv = ["batch.py", "--manifest", str(manifest), "--transcribe", "--transcribe-backend", "whisper"]
+        with patch.object(sys, "argv", argv), patch.object(batch, "_run_subprocess", return_value=0.1) as call:
+            batch.main()
+        call.assert_called_once()
+        self.assertFalse((self.out / "transcript.json").is_symlink())
+        self.assertTrue((self.out / "previews/1s/transcript.json").is_file())
 
     def test_cached_wav_only_and_different_limits(self):
         self.out.mkdir()
