@@ -1,29 +1,10 @@
-import { wordsText } from "./transcript.js";
+import { loadCore } from "./core_instance.js";
 import { showHint, languageHint } from "./language.js";
-import { setupExports, exportMarkdown, exportChaptersJson } from "./exports.js";
 import { readEpisode, saveEpisode } from "./library.js";
 import { setupRecent } from "./recent.js";
-import { runSpeechTasks } from "./speech.js";
-import { decodeTo16kMono } from "./audio.js";
 import { setupFeed, dateLabel } from "./feed.js";
-import { createPlayer, speakerLabel } from "./player.js";
-import { applyEdits, draftEpisode, editHistory } from "./edits.js";
-import { editEpisode } from "./editor.js";
-import { embeddedMetadata } from "./artwork.js";
-import { SAMPLE_RATE } from "./asr/features.js";
-import { LANGUAGES } from "./asr/modelstore.js";
-import { combineTranscript, speakerStalls, UNKNOWN } from "./combine.js";
+import { LANGUAGES } from "./asr/languages.js";
 import { fmtTime, parseRssXml } from "./rss.js";
-import { runLlmTasksInBrowser } from "./speaker_id.js";
-import { buildChapterTitlePrompts, chaptersFromNotes, embedBeatsInBrowser, segmentChaptersFromBeats, startChapterEmbeddings } from "./chapters.js";
-import { classifyAdsFromBeats, maskDaiTurnsForSpeakerId } from "./ad_classifier.js";
-import {
-    adsFromPublishedChapters,
-    extractShowNotesSponsors,
-    tagTurnsAndChaptersWithAds,
-} from "./ads.js";
-
-const COLORS = ["#2563eb", "#059669", "#d97706", "#9333ea", "#dc2626", "#0891b2", "#4f46e5", "#be185d"];
 
 const DEFAULT_HF_ASR_DIR = "https://huggingface.co/rjwittams/cohere-transcribe-2-nano-onnx-q4/resolve/main/";
 const DEFAULT_HF_DIAR_DIR = "https://huggingface.co/NealCaren/Nemotron-3-Diarization-ONNX/resolve/main/";
@@ -102,8 +83,51 @@ function episodePath(slug) {
     history.replaceState(null, "", url);
 }
 
+// ES module loads cannot be cancelled. Stop waiting and ignore a late result.
+// Retry a failed entry URL once under a fresh key. Nested module failures may
+// still need a reload because the browser caches the whole dependency graph.
+const failedImports = new Set();
+async function loadModule(path) {
+    let timer;
+    try {
+        return await Promise.race([
+            import(failedImports.has(path) ? path + "?retry" : path),
+            new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("Module timeout")), 30000); }),
+        ]);
+    } catch (cause) {
+        failedImports.add(path);
+        throw new Error("Could not load episode tools. Try again or reload the page for the latest version.", { cause });
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+let tools, panel;
+async function loadEpisodeTools() {
+    if (tools) return tools;
+    try {
+        await loadCore();
+    } catch (cause) {
+        throw new Error("Could not load episode processing. Check your connection and try again or reload the page.", { cause });
+    }
+    // WebKit can cache a failed dependency even when its parent URL changes.
+    // Give the editor its own retry URL alongside the processing tools.
+    const [module, editor] = await Promise.all([loadModule("./episode_tools.js"), loadModule("./editor.js")]);
+    if (module.apiVersion !== 2) {
+        failedImports.add("./episode_tools.js");
+        throw new Error("Episode tools have changed. Try again or reload the page for the latest version.");
+    }
+    panel ??= module.setupDetails({ state, player, quickEdit, playClipAt, showTranscript, getAudio: () => recording });
+    tools = { ...module, editEpisode: editor.editEpisode };
+    return tools;
+}
+
 async function episodeMedia(file) {
-    const { cover, chapters } = await embeddedMetadata(file).catch(() => ({ chapters: [] }));
+    const [{ cover, chapters }] = await Promise.all([
+        loadModule("./artwork.js")
+            .then(({ embeddedMetadata }) => embeddedMetadata(file)).catch(() => ({ chapters: [] })),
+        preparePlayer(),
+    ]);
     artworkUrl = cover ? URL.createObjectURL(cover) : null;
     recording = file;
     episodeUrl = URL.createObjectURL(file);
@@ -121,7 +145,7 @@ async function openSaved(slug) {
     try {
         const id = encodeURIComponent(slug);
         const [meta, audio] = await Promise.all([
-            fetch(`/api/episodes/${id}`), fetch(`/samples/${id}/episode.mp3`),
+            fetch(`/api/episodes/${id}`), fetch(`/samples/${id}/episode.mp3`), preparePlayer(),
         ]);
         if (!meta.ok || !audio.ok) throw new Error("Saved episode unavailable. Try generating a transcript.");
         const [data, file] = await Promise.all([meta.json(), audio.blob()]);
@@ -140,13 +164,12 @@ async function openSaved(slug) {
         state.speakerMap = new Map(Object.entries(data.speakers || {}).map(([id, info]) => [Number(id), info]));
         state.ads = data.adReport?.ads || [];
         state.llmResult = { nativeAdReport: data.adReport };
-        const published = data.native ? [] : media.chapters ?? chaptersFromNotes(data.notes, data.duration);
+        const published = data.native ? [] : media.chapters ?? [];
         state.chapters = published.length ? published : data.chapters;
-        state.chapterSource = published.length ? (media.chapters ? "embedded" : "show-notes")
+        state.chapterSource = published.length ? "embedded"
             : data.method === "local-dp" ? "native" : data.method || "local";
         const talkTime = {};
         for (const turn of data.turns) {
-            turn.text ??= wordsText(turn.words);
             if (turn.speaker_name && !state.speakerMap.has(turn.speaker)) {
                 state.speakerMap.set(turn.speaker, { name: turn.speaker_name });
             }
@@ -155,11 +178,10 @@ async function openSaved(slug) {
         state.diarResult = { talkTime };
         player.load({ ...media, title: data.title, show: data.show, notes: data.notes,
             date: data.date, number: data.number, duration: data.duration });
-        enableEditing(data.edits, id);
-        renderEpisode();
-        player.status((data.warnings || []).join(" "));
         episodePath(slug);
         openPlayer();
+        finishSaved({ edits: data.edits, localId: id, warning: (data.warnings || []).join(" "),
+            parseNotes: !data.native && !media.chapters });
     } catch (error) {
         inputMessage(error.message);
     } finally {
@@ -168,19 +190,27 @@ async function openSaved(slug) {
 }
 $("open-saved").onclick = () => openSaved($("sample-select").value);
 
-const player = createPlayer($("player"), () => {
+function leavePlayer() {
     player.pause();
     recent.leavePlayer();
     $("player").hidden = true;
     $("studio").hidden = false;
     document.title = "Podcast Transcriber · Open episode";
     $("return-player").focus();
-}, openEditor);
+}
 
-const audio = $("player").querySelector("audio");
-const recent = setupRecent({ audio, play: playRecent, message: inputMessage });
+let player, audio;
+async function preparePlayer() {
+    if (player) return;
+    const { createPlayer } = await loadModule("./player.js");
+    // History and a direct link may both request the same player.
+    if (player) return;
+    player = createPlayer($("player"), leavePlayer, openEditor);
+    audio = $("player").querySelector("audio");
+    recent.watchAudio(audio);
+}
 
-const exportButton = setupExports($("player"), state, () => recording);
+const recent = setupRecent({ preparePlayer, play: playRecent, message: inputMessage });
 let editSession;
 // Processing details can be edited while another model is still running.
 const beforeQuickEdit = new WeakMap();
@@ -200,16 +230,16 @@ function episodeBase() {
 
 function enableEditing(edits, localId, base = episodeBase()) {
     editSession = { base, localId, history: edits?.history };
-    if (edits) Object.assign(state, applyEdits(base, edits, state.audioSeconds));
-    editSession.saved = draftEpisode(state);
+    if (edits) Object.assign(state, tools.applyEdits(base, edits, state.audioSeconds));
+    editSession.saved = tools.draftEpisode(state);
     player.enableEditing();
-    exportButton.hidden = false;
+    panel.exportButton.hidden = false;
 }
 
 function renderEpisode() {
-    renderSpeakersAndTranscript();
+    panel.renderSpeakersAndTranscript();
     renderChapters("No chapters yet. Add one in Edit episode.");
-    renderAds();
+    panel.renderAds();
 }
 
 async function persistEdits(changes) {
@@ -222,16 +252,16 @@ async function persistEdits(changes) {
 
 function openEditor() {
     const { base, localId, history } = editSession;
-    editEpisode($("player"), player, state, {
+    tools.editEpisode($("player"), player, state, {
         base, history,
         storage: localId ? "Saved with this local episode" : recent.saved ? "Saved in this browser"
             : "Session only. Export before leaving.",
         async save(changes) {
-            const updated = applyEdits(base, changes, state.audioSeconds);
+            const updated = tools.applyEdits(base, changes, state.audioSeconds);
             await persistEdits(changes);
             Object.assign(state, updated);
             editSession.history = changes.history;
-            editSession.saved = draftEpisode(state);
+            editSession.saved = tools.draftEpisode(state);
         },
         close: renderEpisode,
     });
@@ -241,8 +271,8 @@ function openEditor() {
 $("studio").addEventListener("change", event => {
     if (!editSession || !event.target.matches(".sp-input, .ch-title")) return;
     const { base, history, saved } = editSession;
-    const current = draftEpisode(state);
-    const next = editHistory(base, saved, history);
+    const current = tools.draftEpisode(state);
+    const next = tools.editHistory(base, saved, history);
     next.replace(current);
     const changes = next.serialize();
     editSession.saved = current;
@@ -251,11 +281,44 @@ $("studio").addEventListener("change", event => {
         inputMessage("Could not update this saved episode. Export changes before leaving."));
 });
 
+// Audio can open without the editor. A late import must never change a newer
+// episode or resume playback after the listener has returned to the studio.
+async function finishSaved({ edits, localId, warning, parseNotes }) {
+    const src = episodeUrl;
+    player.status("Loading transcript tools…");
+    try {
+        const loaded = await loadEpisodeTools();
+        if (src !== episodeUrl) return;
+        if (parseNotes) {
+            const published = loaded.chaptersFromNotes(state.context.episode.show_notes, state.audioSeconds);
+            if (published.length) {
+                state.chapters = published;
+                state.chapterSource = "show-notes";
+            }
+        }
+        for (const turn of state.combined.turns) turn.text ??= loaded.wordsText(turn.words);
+        enableEditing(edits, localId);
+        renderEpisode();
+        player.status(warning);
+    } catch (error) {
+        if (src !== episodeUrl) return;
+        // Never present the unedited transcript as the saved version.
+        if (!edits) {
+            showTranscript();
+            player.setChapters(state.chapters, "No chapters available.");
+        } else {
+            player.transcript([], "Saved transcript edits unavailable.");
+            player.setChapters([], "Saved chapter edits unavailable.");
+        }
+        player.status((edits ? "Audio only. " : "Editing unavailable. ") + error.message);
+    }
+}
+
 async function playRecent(id) {
     setBusy(true);
     inputMessage("Opening saved episode…");
     try {
-        const [row, data, file, edits] = await readEpisode(id);
+        const [[row, data, file, edits]] = await Promise.all([readEpisode(id), preparePlayer()]);
         if (!row || !data || !file) {
             await recent.refresh();
             throw new Error("This recording is no longer saved. Choose the episode again to transcribe it.");
@@ -270,13 +333,15 @@ async function playRecent(id) {
         const ep = data.context?.episode;
         player.load({ src: episodeUrl, art: artworkUrl, title: row.title, show: row.show,
             duration: row.duration, date: dateLabel(ep?.pub_date), notes: ep?.show_notes });
-        enableEditing(edits);
-        renderEpisode();
-        player.status(row.warning);
         if (row.position) audio.currentTime = row.position;
         recent.track(row);
         openPlayer();
-        audio.play().catch(() => player.status("Press Play to start the saved audio."));
+        finishSaved({ edits, warning: row.warning });
+        const src = episodeUrl;
+        audio.play().catch(error => {
+            if (error.name !== "AbortError" && src === episodeUrl && !$("player").hidden)
+                player.status("Press Play to start the saved audio.");
+        });
     } catch (error) {
         inputMessage(error.message);
     } finally {
@@ -310,13 +375,13 @@ $("return-player").onclick = openPlayer;
 function resetEpisode() {
     editSession = null;
     recent.reset();
-    player.pause();
+    player?.pause();
     inputMessage("");
     episodePath(null);
     if (artworkUrl) URL.revokeObjectURL(artworkUrl);
     if (episodeUrl) URL.revokeObjectURL(episodeUrl);
     episodeUrl = recording = null;
-    exportButton.hidden = true;
+    if (panel) panel.exportButton.hidden = true;
     if (state.playSrc) state.playSrc.stop();
     Object.assign(state, { combined: null, audioBuffer16k: null, audioSeconds: 0,
         asrResult: null, diarResult: null, speakerMap: new Map(), chapters: [], chapterSource: null, ads: [], llmResult: null });
@@ -397,6 +462,7 @@ function playClipAt(startSec, maxDur = 5.0) {
         clip.play().catch(() => inputMessage("Could not play the preview."));
         return;
     }
+    const { SAMPLE_RATE } = tools;
     const i0 = Math.max(0, Math.floor(startSec * SAMPLE_RATE));
     const i1 = Math.min(state.audioBuffer16k.length, Math.floor((startSec + maxDur) * SAMPLE_RATE));
     if (i1 <= i0) return;
@@ -408,16 +474,6 @@ function playClipAt(startSec, maxDur = 5.0) {
     src.connect(state.playCtx.destination);
     src.start();
     state.playSrc = src;
-}
-
-function playSpeakerClip(speakerId) {
-    if (!state.combined) return;
-    // Find longest turn for this speaker to give a clear 5-second preview
-    const spTurns = state.combined.turns.filter((t) => t.speaker === speakerId);
-    if (!spTurns.length) return;
-    const best = [...spTurns].sort((a, b) => (b.end - b.start) - (a.end - a.start))[0];
-    const durSec = Math.min(5.0, Math.max(1.5, best.end - best.start));
-    playClipAt(best.start, durSec);
 }
 
 function renderChapters(emptyMessage) {
@@ -470,45 +526,6 @@ function renderChapters(emptyMessage) {
     card.hidden = false;
 }
 
-function renderAds() {
-    const card = $("ads-card");
-    const list = $("ads-list");
-    if (!state.ads || !state.ads.length) {
-        card.hidden = true;
-        list.innerHTML = "";
-        return;
-    }
-    list.innerHTML = "";
-    for (const ad of state.ads) {
-        const row = document.createElement("div");
-        row.className = "ad-row";
-        row.innerHTML = `
-            <button type="button" class="ch-ts" data-ad-jump="${ad.start}">${fmtTime(ad.start)}–${fmtTime(ad.end)}</button>
-            <span class="ad-badge">${ad.ad_type === "manual" ? "AD" : ad.ad_type === "dai_ad" ? "DAI AD" : "SPONSOR"}${ad.sponsor ? " · " + ad.sponsor.replace(/</g, "&lt;") : ""}</span>
-            <span class="muted">(${Math.round(ad.duration)}s)</span>
-            <button type="button" class="btn-mini" data-ad-play="${ad.start}">▶ 5s</button>
-            <span class="ch-sum">${(ad.reason || "").replace(/</g, "&lt;")}</span>
-        `;
-        list.appendChild(row);
-    }
-    list.querySelectorAll("[data-ad-play]").forEach((btn) => {
-        btn.addEventListener("click", () => playClipAt(Number(btn.dataset.adPlay), 5.0));
-    });
-    list.querySelectorAll("[data-ad-jump]").forEach((btn) => {
-        btn.addEventListener("click", () => {
-            const t = Number(btn.dataset.adJump);
-            const turns = $("transcript-list").querySelectorAll(".turn");
-            for (const el of turns) {
-                if (Number(el.dataset.end) >= t + 0.5) {
-                    el.scrollIntoView({ behavior: "smooth", block: "start" });
-                    break;
-                }
-            }
-        });
-    });
-    card.hidden = false;
-}
-
 function exportAdsJson() {
     const adSec = Math.round((state.ads || []).reduce((a, x) => a + (x.duration || 0), 0) * 100) / 100;
     const original = state.llmResult?.nativeAdReport;
@@ -529,89 +546,6 @@ function exportAdsJson() {
     a.href = URL.createObjectURL(blob);
     a.download = "ads.json";
     a.click();
-}
-
-function renderSpeakersAndTranscript({ namesOnly = false } = {}) {
-    if (!state.combined) return;
-    $("diagnostics").hidden = false;
-    if (namesOnly) player.setSpeakerNames(state.speakerMap);
-    else showTranscript();
-    const spIds = [...new Set(state.combined.turns.map((t) => t.speaker))].sort((a, b) => a - b);
-    const spContainer = $("speakers-list");
-    spContainer.innerHTML = "";
-
-    for (const sp of spIds) {
-        if (sp === UNKNOWN) continue;
-        const entry = state.speakerMap.get(sp) || { name: `Speaker ${sp}`, role: "unknown", evidence: "" };
-        const talkSec = state.diarResult?.talkTime?.[sp] ?? 0;
-        const row = document.createElement("div");
-        row.className = "speaker-row";
-        row.innerHTML = `
-            <span class="dot" style="background:${COLORS[sp % COLORS.length]}"></span>
-            <span class="sp-id">S${sp}</span>
-            <input type="text" class="sp-input" data-sp="${sp}" />
-            <span class="sp-role"></span>
-            <span class="sp-time">${talkSec.toFixed(1)}s</span>
-            <button type="button" class="btn-mini" data-play="${sp}">▶ 5s</button>
-            <span class="sp-ev"></span>
-        `;
-        row.querySelector(".sp-input").value = entry.name;
-        row.querySelector(".sp-role").textContent = entry.role || "unknown";
-        row.querySelector(".sp-ev").textContent = entry.evidence || "";
-        spContainer.appendChild(row);
-    }
-
-    spContainer.querySelectorAll(".sp-input").forEach((inp) => {
-        inp.addEventListener("input", (e) => {
-            const sp = Number(e.target.dataset.sp);
-            const cur = state.speakerMap.get(sp) || { name: "", role: "unknown", evidence: "" };
-            quickEdit(cur, "name", e.target.value);
-            state.speakerMap.set(sp, cur);
-            player.setSpeakerNames(state.speakerMap);
-            renderTranscriptOnly();
-        });
-    });
-    spContainer.querySelectorAll("[data-play]").forEach((btn) => {
-        btn.addEventListener("click", () => playSpeakerClip(Number(btn.dataset.play)));
-    });
-
-    renderTranscriptOnly();
-    $("results-card").hidden = false;
-}
-
-function renderTranscriptOnly() {
-    if (!state.combined) return;
-    const q = ($("search-box").value || "").trim().toLowerCase();
-    const hideAds = $("hide-ads")?.checked ?? false;
-    const out = $("transcript-list");
-    const html = [];
-    const seen = new Set();
-    for (const t of state.combined.turns) {
-        const name = state.speakerMap.get(t.speaker)?.name || `Speaker ${t.speaker}`;
-        const label = speakerLabel(seen, t.speaker, name);
-        if (hideAds && t.is_ad) continue;
-        if (q && !t.text.toLowerCase().includes(q) && !name.toLowerCase().includes(q)) continue;
-        const color = t.speaker === UNKNOWN ? "inherit" : COLORS[t.speaker % COLORS.length];
-        let adBadges = "";
-        if (t.is_ad && t.ad) {
-            adBadges = `<span class="ad-badge">AD · ${(t.ad.sponsor || "Sponsor").replace(/</g, "&lt;")}</span>`;
-        } else if (t.ad_spans?.length) {
-            adBadges = t.ad_spans
-                .map((s) => `<span class="ad-badge">AD ${fmtTime(s.start)}–${fmtTime(s.end)} · ${(s.sponsor || "Sponsor").replace(/</g, "&lt;")}</span>`)
-                .join(" ");
-        }
-        html.push(
-            `<div class="turn${t.is_ad ? " turn-ad" : ""}" data-start="${t.start}" data-end="${t.end}">
-                <div class="turn-head">
-                    <span class="ts">${fmtTime(t.start)}</span>
-                    <span class="spk" style="color:${color}">${label.replaceAll("&", "&amp;").replaceAll("<", "&lt;")}</span>
-                    ${adBadges}
-                </div>
-                <div class="turn-text">${t.text.replaceAll("&", "&amp;").replaceAll("<", "&lt;")}</div>
-            </div>`,
-        );
-    }
-    out.innerHTML = html.join("");
 }
 
 async function loadSample(slug) {
@@ -639,7 +573,7 @@ async function loadSample(slug) {
 async function transcribeAudio(dec, asrDir, bench, tTotal0, onPartial) {
     setStage("asr", 0.05, "Loading transcription model…");
     const tAsrLoad0 = performance.now();
-    const { Transcriber } = await import("./asr/asr.js");
+    const { Transcriber } = await loadModule("./asr/asr.js");
     const transcriber = await Transcriber.load({
         base: "./",
         dir: asrDir,
@@ -699,6 +633,11 @@ async function transcribeAudio(dec, asrDir, bench, tTotal0, onPartial) {
     }
 }
 
+async function decodeAudio(file) {
+    const { decodeTo16kMono } = await loadModule("./audio.js");
+    return decodeTo16kMono(await file.arrayBuffer());
+}
+
 async function runPipeline(cover = "", id = null) {
     if (!state.audioFile) {
         inputMessage("Choose an audio file or a local episode first.");
@@ -737,8 +676,8 @@ async function runPipeline(cover = "", id = null) {
         }
         if (media.chapters) usePublishedChapters(media.chapters, "embedded");
         // 0. Audio decode
-        setStage("decode", 0.2, "Decoding audio to 16 kHz mono...");
-        const dec = await decodeTo16kMono(await state.audioFile.arrayBuffer());
+        setStage("decode", 0.2, "Loading transcription tools and decoding audio…");
+        const [dec] = await Promise.all([decodeAudio(state.audioFile), loadEpisodeTools()]);
         state.audioBuffer16k = dec.pcm;
         state.audioSeconds = dec.duration;
         setStage("decode", 1, `${fmtTime(dec.duration)} decoded in ${(dec.ms / 1000).toFixed(2)}s`);
@@ -746,6 +685,12 @@ async function runPipeline(cover = "", id = null) {
         bench.stages.decode = { ms: Math.round(dec.ms) };
         log(`Decoded ${fmtTime(dec.duration)} (${dec.pcm.length.toLocaleString()} samples) in ${(dec.ms / 1000).toFixed(2)}s`);
 
+        const {
+            chaptersFromNotes, combineTranscript, speakerStalls, UNKNOWN, runSpeechTasks,
+            buildChapterTitlePrompts, embedBeatsInBrowser, segmentChaptersFromBeats, startChapterEmbeddings,
+            classifyAdsFromBeats, maskDaiTurnsForSpeakerId, adsFromPublishedChapters,
+            extractShowNotesSponsors, tagTurnsAndChaptersWithAds, runLlmTasksInBrowser, editHistory, draftEpisode,
+        } = tools;
         if (!media.chapters) {
             const chapters = chaptersFromNotes(ep?.show_notes, dec.duration);
             if (chapters.length) usePublishedChapters(chapters, "show-notes");
@@ -794,7 +739,7 @@ async function runPipeline(cover = "", id = null) {
                     speakers: llmRes.speakers,
                 };
                 log(`Speaker ID complete: ${llmRes.speakers.map((s) => `S${s.id}=${s.name} (${s.role})`).join(", ")}`);
-                renderSpeakersAndTranscript({ namesOnly: true });
+                panel.renderSpeakersAndTranscript({ namesOnly: true });
                 bench.stages.speakerId.visibleMs = Math.round(performance.now() - tTotal0);
             },
             onChapterProgress: (msg, frac) => setStage("chapters", frac, msg),
@@ -889,12 +834,12 @@ async function runPipeline(cover = "", id = null) {
         }
         bench.stages.combine = { ms: Math.round(combMs), turns: combined.turns.length, smoothed: combined.smoothed };
         log(`Combined into ${combined.turns.length} turns in ${combMs.toFixed(0)} ms (${combined.smoothed} smoothed)`);
-        renderSpeakersAndTranscript();
+        panel.renderSpeakersAndTranscript();
 
         // 4a. Shared BGE-small beat embeddings (reused by chapters, DAI speaker masking, and opt-in external ads)
         let dpRes = null;
         if (!state.chapterSource) renderChapters();
-        renderAds();
+        panel.renderAds();
 
         if (result.recovery) embeddings?.cancel();
         let embedError = null;
@@ -959,9 +904,9 @@ async function runPipeline(cover = "", id = null) {
                 ads: state.ads,
             };
             log(`Using ${state.ads.length} ad(s) from ${sourceLabel} chapters (${adSec.toFixed(0)}s total).`);
-            renderAds();
+            panel.renderAds();
             renderChapters();
-            renderTranscriptOnly();
+            panel.renderTranscriptOnly();
         } else if (wantAds) {
             setStage("ads", 0.15, "Classifying external ads...");
             adsTask = adClassifierPromise.then(clsRes => {
@@ -985,9 +930,9 @@ async function runPipeline(cover = "", id = null) {
                     ads: state.ads,
                 };
                 log(`External ads classified in ${clsRes.ms}ms: ${state.ads.length} ad(s) (${adSec.toFixed(0)}s total)`);
-                renderAds();
+                panel.renderAds();
                 renderChapters();
-                renderTranscriptOnly();
+                panel.renderTranscriptOnly();
             });
         } else {
             setStage("ads", 1, "Skipped");
@@ -1141,8 +1086,11 @@ async function runPipeline(cover = "", id = null) {
         }));
         log(`ALL DONE in ${(totalMs / 1000).toFixed(1)}s!`);
     } catch (err) {
-        player.status(`Processing stopped. ${err.message || err} Use Open episode to try again.`);
-        if (!state.chapters.length) player.setChapters([], "Chapters unavailable.");
+        if (!player) inputMessage(err.message);
+        else {
+            player.status(`Processing stopped. ${err.message || err} Use Open episode to try again.`);
+            if (!state.chapters.length) player.setChapters([], "Chapters unavailable.");
+        }
         bench.error = String(err?.stack || err);
         log(`ERROR: ${err?.message || err}`);
         console.error(err);
@@ -1173,6 +1121,7 @@ $("rss-file").addEventListener("change", async (e) => {
     const f = e.target.files?.[0];
     if (!f) return;
     const xml = await f.text();
+    if (f !== $("rss-file").files[0] || $("run-btn").disabled) return;
     const epQuery = $("rss-episode")?.value || "";
     let context;
     try { context = parseRssXml(xml, epQuery); }
@@ -1223,10 +1172,6 @@ $("load-sample-btn").addEventListener("click", async () => {
 });
 
 $("run-btn").addEventListener("click", () => startProcessing());
-$("search-box").addEventListener("input", renderTranscriptOnly);
-$("hide-ads")?.addEventListener("change", renderTranscriptOnly);
-$("export-md-btn").addEventListener("click", () => exportMarkdown(state));
-$("export-chapters-btn").addEventListener("click", () => exportChaptersJson(state));
 $("export-ads-btn")?.addEventListener("click", exportAdsJson);
 
 // Expose helper for automated browser testing
@@ -1240,6 +1185,12 @@ if (localServer) window.__runSample = async (slug, { enableLlm = true, enableCha
     await runPipeline();
     return window.__podcastBench;
 };
+
+// A slow local catalog must not replace a recording or feed the listener
+// has selected since navigation. Native completion still opens its own job.
+let choseSource = false;
+$("studio").addEventListener("input", () => { choseSource = true; }, { once: true });
+$("studio").addEventListener("submit", () => { choseSource = true; }, { once: true });
 
 async function loadAvailableSamples(openId) {
     try {
@@ -1262,7 +1213,7 @@ async function loadAvailableSamples(openId) {
         sel.onchange = () => {
             $("open-saved").hidden = sel.selectedOptions[0]?.dataset.ready !== "true";
         };
-        const selected = openId || new URLSearchParams(location.search).get("episode");
+        const selected = openId || (!choseSource && new URLSearchParams(location.search).get("episode"));
         if ((openId || !$("run-btn").disabled) && selected && samples.some(s => s.slug === selected && s.ready)) {
             sel.value = selected;
             await openSaved(selected);
@@ -1273,15 +1224,30 @@ async function loadAvailableSamples(openId) {
     }
 }
 
+// A selection can precede the module script, especially on a cold connection.
+$("run-btn").disabled = false;
+for (const id of ["audio-file", "rss-file"]) {
+    if ($(id).files.length) {
+        choseSource = true;
+        $(id).dispatchEvent(new Event("change"));
+    }
+}
+window.finishStartup?.();
+
 detectEnv();
 if (localServer) {
     try {
-        const response = await fetch("/api/native", { cache: "no-store" });
+        const response = await fetch("/api/native", { cache: "no-store", signal: AbortSignal.timeout(15000) });
         const config = response.ok && await response.json();
         if (config.enabled) {
-            const { setupNative } = await import("./native.js");
+            const { setupNative } = await loadModule("./native.js");
+            const alreadyProcessing = $("run-btn").disabled || episodeUrl;
             native = setupNative({ setBusy, message: inputMessage, open: loadAvailableSamples,
                 current: config.job, catalog: config.catalog });
+            if (alreadyProcessing && config.job?.state !== "running") {
+                $("processor").value = "browser";
+                $("processor").dispatchEvent(new Event("change"));
+            }
         }
     } catch (error) {
         console.warn("Native processing unavailable", error);

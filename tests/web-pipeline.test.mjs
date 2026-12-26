@@ -212,7 +212,13 @@ test("late worker messages cannot publish names after cancellation or replace fi
     assert.deepEqual(names, ["Alex Lee"]);
 });
 
-test("dedicated module workers do not transitively import top-level-await core_wasm.js", async () => {
+test("model storage still exports the same language list as the feed", async () => {
+    const { LANGUAGES } = await import("../web/asr/languages.js");
+    const store = await import("../web/asr/modelstore.js");
+    assert.equal(store.LANGUAGES, LANGUAGES);
+});
+
+test("feed startup stays within budget and workers avoid top-level-await core_wasm.js", async () => {
     const { readFileSync } = await import("node:fs");
     const { fileURLToPath } = await import("node:url");
     const importRe = /(?:^|\n)\s*(?:import|export)\s+(?:[^'"]*?\s+from\s+)?["'](\.[^"']+)["']/g;
@@ -226,6 +232,23 @@ test("dedicated module workers do not transitively import top-level-await core_w
         }
         return seen;
     }
+    const entry = new URL("../web/app.js", import.meta.url);
+    const html = readFileSync(new URL("./index.html", entry), "utf8");
+    const modules = collectImports(entry);
+    for (const [, href] of html.matchAll(/<link rel="modulepreload"[^>]*href="([^"]+)"/g)) {
+        collectImports(new URL(href, entry), modules);
+    }
+    const startup = [...modules];
+    assert.ok(!startup.some(url => url.endsWith("/core_wasm.js")), "feed setup must work without the processing core");
+    assert.ok(!startup.some(url => url.endsWith("/asr/modelstore.js")), "language selection must not load model storage");
+    for (const module of ["player.js", "details.js", "exports.js"]) {
+        assert.ok(!startup.some(url => url.endsWith("/" + module)), `cold feed must not fetch ${module}`);
+    }
+    const inline = [...html.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/g)]
+        .reduce((sum, match) => sum + Buffer.byteLength(match[1]), 0);
+    const bytes = startup.reduce((sum, url) => sum + readFileSync(new URL(url)).length, inline);
+    assert.ok(bytes < 149_240, `startup JS (${bytes} bytes) must stay below 10% of the original 1,492,398 bytes`);
+
     for (const workerFile of ["../web/llm_worker.js", "../web/diar_worker.js", "../web/embed_worker.js"]) {
         const graph = [...collectImports(new URL(workerFile, import.meta.url))];
         assert.equal(

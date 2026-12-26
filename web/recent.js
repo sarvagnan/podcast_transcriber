@@ -4,7 +4,7 @@ import { recentEpisodes, removeEpisode, saveEdits, savePosition } from "./librar
 
 const $ = id => document.getElementById(id);
 
-export function setupRecent({ audio, play, message }) {
+export function setupRecent({ audio, preparePlayer, play, message }) {
     const save = $("save-episode");
     const preference = "podcast-transcriber.save-episodes";
     try { save.checked = localStorage.getItem(preference) !== "false"; } catch {}
@@ -13,6 +13,7 @@ export function setupRecent({ audio, play, message }) {
     };
     const list = $("recent-list");
     const urls = [];
+    let playable;
     let rows = [], current, limit = 5;
     function render() {
         for (const url of urls.splice(0)) URL.revokeObjectURL(url);
@@ -50,7 +51,11 @@ export function setupRecent({ audio, play, message }) {
     }
     async function refresh() {
         rows = await recentEpisodes();
-        render();
+        // Keep unrelated feed choices usable while saved playback loads.
+        // Reveal Play only after preparation, or let the listener retry on failure.
+        if (rows.length && !audio) {
+            playable = preparePlayer().catch(error => message(error.message)).then(render);
+        } else render();
     }
     $("more-recent").onclick = () => { limit += 5; render(); };
     const ready = refresh().catch(() => message("Browser storage unavailable. Export your results before leaving."));
@@ -67,12 +72,17 @@ export function setupRecent({ audio, play, message }) {
         if (row?.processedAt === current.processedAt) row.position = position;
         if (!$("studio").hidden && force) render();
     }
-    for (const event of ["seeked", "pause", "ended"]) audio.addEventListener(event, () => remember(true));
-    audio.addEventListener("timeupdate", () => remember(false));
+    function watchAudio(element) {
+        audio = element;
+        for (const event of ["seeked", "pause", "ended"]) audio.addEventListener(event, () => remember(true));
+        audio.addEventListener("timeupdate", () => remember(false));
+    }
+    if (audio) watchAudio(audio);
     window.addEventListener("pagehide", () => remember(true));
     document.addEventListener("visibilitychange", () => { if (document.hidden) remember(true); });
     return {
-        ready, refresh,
+        ready, refresh, watchAudio,
+        get playable() { return playable; },
         get saved() { return !!current; },
         save(changes) { if (current) return saveEdits(current, changes); },
         has: id => rows.some(r => r.id === id),

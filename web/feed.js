@@ -118,7 +118,8 @@ export function setupFeed({ setBusy, transcribe, recent, play }) {
             row.querySelector("small").textContent = [dateLabel(ep.pub_date), duration(ep.duration), language].filter(Boolean).join(" · ");
             row.disabled = true;
             ep.key ??= episodeId(feed.url, ep).catch(() => null);
-            Promise.all([recent.ready, ep.key]).then(([, id]) => {
+            Promise.all([recent.ready, ep.key]).then(async ([, id]) => {
+                if (recent.has(id)) await recent.playable;
                 ep.id = id;
                 if (id) row.dataset.id = id;
                 if (recent.has(id)) row.querySelector(".transcribe").firstChild.data = "Play";
@@ -189,7 +190,7 @@ export function setupFeed({ setBusy, transcribe, recent, play }) {
 
     const shows = $("show-results"), term = $("show-search"), country = $("country");
     const region = new Intl.Locale(navigator.language).region;
-    if (/^[A-Z]{2}$/.test(region)) country.value = region;
+    if (!country.dataset.edited && /^[A-Z]{2}$/.test(region)) country.value = region;
     $("directory").onsubmit = async event => {
         event.preventDefault();
         const query = term.value.trim();
