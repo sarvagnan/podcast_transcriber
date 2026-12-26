@@ -4,7 +4,16 @@ const number = (bytes, offset, bits = 8) =>
     bytes.subarray(offset, offset + 4).reduce((n, byte) => n * (2 ** bits) + byte, 0);
 
 function unsync(bytes) {
-    return bytes.filter((byte, i) => byte !== 0 || bytes[i - 1] !== 0xff);
+    // Avoid filter's temporary list of retained bytes for large artwork.
+    const decoded = new Uint8Array(bytes.length);
+    let length = 0;
+    for (let i = 0; i < bytes.length; i++) {
+        const byte = bytes[i];
+        decoded[length++] = byte;
+        // Skip only the inserted zero, so FF 00 00 becomes FF 00.
+        if (byte === 0xff && bytes[i + 1] === 0) i++;
+    }
+    return decoded.subarray(0, length);
 }
 
 // ID3v2.2 frames with equivalent v2.3 payloads. PIC also needs a MIME type.

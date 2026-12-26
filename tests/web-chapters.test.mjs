@@ -1,19 +1,19 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { embeddedMetadata } from "../web/artwork.js";
+import { chapteredMP3, embeddedMetadata } from "../web/artwork.js";
 import { adaptiveDpSegment, chaptersFromNotes } from "../web/chapters.js";
 
 function size(number, bits = 8) {
     return Buffer.from([3, 2, 1, 0].map(i => (number >>> (bits * i)) & ((1 << bits) - 1)));
 }
 
-function frame(id, payload, version) {
-    return Buffer.concat([Buffer.from(id), size(payload.length, version === 4 ? 7 : 8), Buffer.alloc(2), payload]);
+function frame(id, payload, version, flags = 0) {
+    return Buffer.concat([Buffer.from(id), size(payload.length, version === 4 ? 7 : 8), Buffer.of(0, flags), payload]);
 }
 
-function tag(version, frames) {
+function tag(version, frames, flags = 0) {
     const bytes = Buffer.concat(frames);
-    return new Blob(["ID3", Uint8Array.of(version, 0, 0), size(bytes.length, 7), bytes]);
+    return new Blob(["ID3", Uint8Array.of(version, 0, flags), size(bytes.length, 7), bytes]);
 }
 
 function chapter(version, start, end, title) {
@@ -39,6 +39,44 @@ for (const version of [3, 4]) {
             { startTime: 0, endTime: 57.678, title: "Original" },
             { startTime: 57.678, endTime: 151.098, title },
         ]);
+    });
+}
+
+const audio = Buffer.of(255, 251, 144, 100);
+const pictureHeader = Buffer.from("\0image/jpeg\0\x03\0");
+
+async function checkArtwork(input, expected, nextFrame) {
+    const exported = await chapteredMP3(input, [{ startTime: 0, title: "New" }], 3);
+    for (const file of [input, exported]) {
+        const { cover } = await embeddedMetadata(file);
+        assert.deepEqual(Buffer.from(await cover.arrayBuffer()), expected);
+    }
+    const bytes = Buffer.from(await exported.arrayBuffer());
+    assert.deepEqual(bytes.subarray(-audio.length), audio);
+    assert.ok(bytes.includes(nextFrame));
+}
+
+// Run with a small JS heap using node --max-old-space-size=16 --test tests/web-chapters.test.mjs
+test("ID3v2.3 decodes a large unsynchronised cover before applying frame sizes", async () => {
+    const image = Buffer.alloc(2 * 1024 * 1024, 42);
+    image.set([255, 0, 255, 224]);
+    const encoded = Buffer.concat([Buffer.of(255, 0, 0, 255, 0, 224), image.subarray(4)]);
+    // v2.3 declares the original APIC length, but the tag length includes inserted zeros.
+    const header = Buffer.concat([Buffer.from("APIC"), size(pictureHeader.length + image.length), Buffer.alloc(2)]);
+    const next = frame("TIT2", Buffer.from("\0After cover"), 3);
+    const input = new Blob([tag(3, [header, pictureHeader, encoded, next], 0x80), audio]);
+    await checkArtwork(input, image, next);
+});
+
+for (const [tagFlags, frameFlags] of [[0, 0], [0, 2], [0x80, 0], [0x80, 2]]) {
+    test(`ID3v2.4 respects unsynchronisation bits (tag ${tagFlags}, frame ${frameFlags})`, async () => {
+        const image = Buffer.of(255, 0, 255, 224, 255, 255);
+        const encoded = tagFlags || frameFlags ? Buffer.of(255, 0, 0, 255, 0, 224, 255, 0, 255, 0) : image;
+        const payload = Buffer.concat([size(pictureHeader.length + image.length, 7), pictureHeader, encoded]);
+        const apic = frame("APIC", payload, 4, frameFlags | 1); // Data length indicator.
+        const next = frame("PRIV", Buffer.from("owner\0data"), 4);
+        const input = new Blob([tag(4, [apic, next], tagFlags), audio]);
+        await checkArtwork(input, image, next);
     });
 }
 
