@@ -1,15 +1,83 @@
 // Uses a saved browser fixture or a local test episode with the same turns.
-const { chromium } = require(process.env.PW || "playwright");
+const engine = require(process.env.PW || "playwright")[process.env.PW_BROWSER || "chromium"];
 const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
+
+async function checkTextInput(page) {
+    const passage = page.locator(".reader article p").first();
+    const field = page.locator(".copy");
+    const select = (start,end) => field.evaluate((el,[a,b]) => el.setSelectionRange(a,b),[start,end]);
+    const state = () => field.evaluate(el => [el.value,el.selectionStart,el.selectionEnd,
+        el === document.activeElement]);
+    const cdp = page.context().browser()?.browserType().name() === "chromium"
+        ? await page.context().newCDPSession(page) : null;
+    const compose = text => cdp.send("Input.imeSetComposition",{
+        text, selectionStart:0, selectionEnd:text.length,
+    });
+    await passage.click();
+    await select(5,5);
+    if (cdp) {
+        await compose("かな");
+        assert.deepEqual(await state(),["Helloかな there",5,7,true]);
+        await page.keyboard.press("Escape");
+        await compose("");
+        assert.deepEqual(await state(),["Hello there",5,5,true]);
+        assert.ok(await page.isDisabled(".undo"));
+        assert.ok(await page.isDisabled(".save"));
+    } else {
+        // Playwright exposes text insertion but no IME session on these engines.
+        await page.keyboard.insertText("かな");
+        await page.keyboard.press("Escape");
+        assert.equal(await passage.textContent(),"Hello there");
+        await passage.click();
+    }
+    await select(6,11);
+    if (cdp) {
+        await compose("にほん");
+        await compose("日本");
+        assert.deepEqual(await state(),["Hello 日本",6,8,true]);
+        await cdp.send("Input.insertText",{text:"日本語"});
+    } else {
+        await page.keyboard.insertText("日本語");
+    }
+    assert.deepEqual(await state(),["Hello 日本語",9,9,true]);
+    await page.keyboard.press("Control+z");
+    assert.equal(await passage.textContent(),"Hello there");
+    assert.ok(await page.isDisabled(".undo"));
+    await page.keyboard.press("Control+Shift+z");
+    assert.equal(await passage.textContent(),"Hello 日本語");
+    assert.ok(await page.isDisabled(".redo"));
+
+    // Canceling preedit over a selection may remove the selected text.
+    // Escape outside composition must still discard the entire field edit.
+    await passage.click();
+    await select(6,9);
+    if (cdp) {
+        await compose("中国");
+        await compose("");
+        await cdp.detach();
+    } else {
+        await page.keyboard.insertText("中国");
+    }
+    await page.keyboard.press("Escape");
+    assert.equal(await passage.textContent(),"Hello 日本語");
+    await page.keyboard.press("Control+z");
+    assert.equal(await passage.textContent(),"Hello there");
+    assert.ok(await page.isDisabled(".undo"));
+}
 
 (async () => {
     const base = new URL(process.argv[2]);
     assert.ok(["localhost", "127.0.0.1"].includes(base.hostname));
     const local = base.searchParams.has("episode");
-    const browser = await chromium.launch({ channel: process.env.PW_CHANNEL });
+    const viewport = local ? { width: 1280, height: 850 } : { width: 390, height: 760 };
+    // WebKit needs a disk-backed IndexedDB for the saved audio File. An
+    // empty directory argument creates a disposable Playwright profile.
+    const webkit = process.env.PW_BROWSER === "webkit";
+    const browser = webkit ? await engine.launchPersistentContext("",{viewport})
+        : await engine.launch({ channel: process.env.PW_CHANNEL });
     try {
-        const page = await browser.newPage({viewport: local ? { width: 1280, height: 850 } : { width: 390, height: 760 }});
+        const page = webkit ? browser.pages()[0] : await browser.newPage({viewport});
         page.setDefaultTimeout(6000);
         const errors = [];
         page.on("pageerror", e => errors.push(e.message));
@@ -68,6 +136,11 @@ const fs = require("node:fs/promises");
         };
         await open();
         assert.deepEqual(await labels(),["Speaker 0","Grace Hopper","Speaker 0"]);
+        if (!local) {
+            await edit();
+            await checkTextInput(page);
+            await button("Cancel").click();
+        }
         const rename = async name => {
             await page.locator(".reader .voice").first().click();
             await page.fill(".rename",name);
@@ -215,6 +288,131 @@ const fs = require("node:fs/promises");
         assert.equal(await page.locator(".reader .ad-label").count(),1);
         await button("Cancel").click();
         if (!local) {
+            // Text history keeps unrelated words mounted, but must still
+            // rebuild rows when a passage wraps or its seek time changes.
+            const replay = await page.evaluate(async () => {
+                const {createPlayer} = await import("./player.js");
+                const {editEpisode} = await import("./editor.js");
+                const root = document.body.appendChild(document.createElement("main"));
+                const player = createPlayer(root,()=>{},()=>{});
+                const turns = Array.from({length:20}, (_,i) => {
+                    const start = i*10;
+                    const words = ["Hello","New York","today."].map((text,j) =>
+                        ({text, start:start+j*3, end:start+j*3+2}));
+                    return {speaker:0, start, end:start+8, words, text:"Hello New York today."};
+                });
+                const chapters = [{startTime:0,title:"Opening"}];
+                const state = {combined:{turns},speakerMap:new Map(),chapters,ads:[],audioSeconds:200};
+                player.transcript(turns);
+                editEpisode(root,player,state,{base:state,storage:"Test",close:()=>{}});
+                const $ = s => root.querySelector(s);
+                const row = i => $(`article[data-turn="${i}"]`);
+                function edit(i,text) {
+                    row(i).querySelector("p").click();
+                    $(".copy").value = text;
+                    $(".copy").blur();
+                }
+                $("audio").currentTime = 4.5;
+                $(".find input").value = "bright today";
+                $(".find input").dispatchEvent(new Event("input"));
+                const other = row(19).querySelector("p [data-at]");
+                edit(0,"Hello very bright today.");
+                $(".reader").scrollTop = 75;
+                function step(action) {
+                    $("."+action).click();
+                    const p = row(0).querySelector("p");
+                    return {
+                        retained:other.isConnected, tab:p.tabIndex, role:p.getAttribute("role"),
+                        scroll:$(".reader").scrollTop, time:$("audio").currentTime,
+                        active:$(".current .now").textContent, matches:$(".matches span").textContent,
+                        selected:$(".selected")?.textContent ?? null,
+                        starts:[...p.querySelectorAll("[data-at]")].map(w=>w.dataset.at),
+                    };
+                }
+                const undo = step("undo"), redo = step("redo");
+
+                // Composition keys belong to the IME. After composition a
+                // single shortcut should commit and undo the entire field.
+                row(0).querySelector("p").click();
+                const field = $(".copy");
+                field.value = "今日は";
+                field.setSelectionRange(1,3);
+                const key = (target, key, isComposing = false) => target.dispatchEvent(new KeyboardEvent(
+                    "keydown", {key, isComposing, ctrlKey:key==="z", bubbles:true, cancelable:true}));
+                for (const k of ["Enter","Escape","z"]) key(field,k,true);
+                const composing = [field === document.activeElement,field.value,field.selectionStart,field.selectionEnd];
+                key(field,"z");
+                const committed = row(0).querySelector("p").textContent;
+                $(".redo").click();
+                const redone = row(0).querySelector("p").textContent;
+
+                // A selection in an untouched row must clear as it would
+                // after a full render, so another click can open the editor.
+                const selection = window.getSelection();
+                selection.selectAllChildren(row(4).querySelector("p"));
+                key(document.body,"z");
+                const cleared = selection.isCollapsed;
+                $(".voice").click();
+                $(".rename").value = "Ada Lovelace";
+                $(".rename").blur();
+                $(".find input").value = "Lovelace";
+                $(".find input").dispatchEvent(new Event("input"));
+                edit(0,"Hello again");
+                $('[data-id="down"]').click();
+                $(".undo").click();
+                const speaker = [$(".matches span").textContent,$(".selected").textContent,
+                    row(1).querySelector(".voice").textContent];
+                // An unexpected source row must be rebuilt, not patched.
+                row(0).querySelector(".voice").dataset.speaker = "99";
+                $(".redo").click();
+                const restoredSpeaker = $(".voice").dataset.speaker;
+                // Even identical markup can be detached from playback entries.
+                const clone = row(0).cloneNode(true);
+                row(0).replaceWith(clone);
+                $(".undo").click();
+                const resynced = [!clone.isConnected, $(".current .now").textContent];
+                edit(1,"today.");
+                $(".undo").click();
+                $(".redo").click();
+                const seek = row(1).querySelector("button").dataset.at;
+                // A prior edit may still have its original paragraph breaks.
+                edit(2,"word ".repeat(45) + "end。 next");
+                edit(3,"Another change");
+                $(".undo").click();
+                const sizes = i => [...root.querySelectorAll(`article[data-turn="${i}"] p`)]
+                    .map(p => p.querySelectorAll("[data-at]").length);
+                const wrapped = sizes(2);
+                $(".undo").click();
+                const original = sizes(2);
+                $(".redo").click();
+                const rewrapped = sizes(2);
+                edit(3,"word ".repeat(86));
+                $(".undo").click();
+                $(".redo").click();
+                const long = sizes(3);
+                // A new chapter ends the manually marked ad at 10 seconds.
+                $(".ad-toggle").click();
+                $(".new-chapter").click();
+                $(".insert input").value = "10";
+                $(".insert input:last-of-type").value = "Second";
+                $(".insert-now").click();
+                edit(0,"First");
+                $(".undo").click();
+                const ads = root.querySelectorAll(".reader .ad-label").length;
+                $(".discard").click();
+                root.remove();
+                return {undo,redo,composing,committed,redone,cleared,speaker,restoredSpeaker,resynced,
+                    seek,wrapped,original,rewrapped,long,ads};
+            });
+            const stable = {retained:true,tab:0,role:"textbox",scroll:75,time:4.5};
+            assert.deepEqual(replay,{
+                undo:{...stable,active:"New York",matches:"No matches",selected:null,starts:["0","3","6"]},
+                redo:{...stable,active:"bright",matches:"1/1",selected:"bright",starts:["0","3","4","6"]},
+                composing:[true,"今日は",1,3], committed:"Hello very bright today.", redone:"今日は", cleared:true,
+                speaker:["1/20","Ada Lovelace","Ada"], restoredSpeaker:"0", resynced:[true,"bright"],
+                seek:"16", wrapped:[46,1], original:[3], rewrapped:[46,1], long:[85,1], ads:1,
+            });
+
             // A single turn can occupy multiple paragraphs. Editing one must
             // preserve its siblings, the original timing and saved results.
             const result = await page.evaluate(async () => {
