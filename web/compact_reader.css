@@ -2,6 +2,10 @@
   content-visibility: auto;
   contain-intrinsic-block-size: auto 1416px;
 }
+.episode-player .reader.compact > .destination {
+  content-visibility: visible;
+  contain: layout style paint;
+}
 .episode-player .compact .speaking button { color: var(--primary); background: var(--wash) }
 .episode-player .compact p { cursor: pointer }
 ::highlight(current) { background-color: var(--wash) }
