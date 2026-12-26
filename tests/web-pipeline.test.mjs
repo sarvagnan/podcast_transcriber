@@ -212,7 +212,7 @@ test("late worker messages cannot publish names after cancellation or replace fi
     assert.deepEqual(names, ["Alex Lee"]);
 });
 
-test("dedicated module workers do not transitively import top-level-await core_wasm.js", async () => {
+test("feed startup and dedicated workers do not transitively import top-level-await core_wasm.js", async () => {
     const { readFileSync } = await import("node:fs");
     const { fileURLToPath } = await import("node:url");
     const importRe = /(?:^|\n)\s*(?:import|export)\s+(?:[^'"]*?\s+from\s+)?["'](\.[^"']+)["']/g;
@@ -226,6 +226,11 @@ test("dedicated module workers do not transitively import top-level-await core_w
         }
         return seen;
     }
+    const startup = [...collectImports(new URL("../web/app.js", import.meta.url))];
+    assert.ok(!startup.some(url => url.endsWith("/core_wasm.js")), "feed setup must work without the processing core");
+    const bytes = startup.reduce((sum, url) => sum + readFileSync(new URL(url)).length, 0);
+    assert.ok(bytes < 149_240, `startup JS (${bytes} bytes) must stay below 10% of the original 1,492,398 bytes`);
+
     for (const workerFile of ["../web/llm_worker.js", "../web/diar_worker.js", "../web/embed_worker.js"]) {
         const graph = [...collectImports(new URL(workerFile, import.meta.url))];
         assert.equal(

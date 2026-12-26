@@ -1,27 +1,11 @@
-import { wordsText } from "./transcript.js";
 import { showHint, languageHint } from "./language.js";
 import { setupExports, exportMarkdown, exportChaptersJson } from "./exports.js";
 import { readEpisode, saveEpisode } from "./library.js";
 import { setupRecent } from "./recent.js";
-import { runSpeechTasks } from "./speech.js";
-import { decodeTo16kMono } from "./audio.js";
 import { setupFeed, dateLabel } from "./feed.js";
 import { createPlayer, speakerLabel } from "./player.js";
-import { applyEdits, draftEpisode, editHistory } from "./edits.js";
-import { editEpisode } from "./editor.js";
-import { embeddedMetadata } from "./artwork.js";
-import { SAMPLE_RATE } from "./asr/features.js";
 import { LANGUAGES } from "./asr/modelstore.js";
-import { combineTranscript, speakerStalls, UNKNOWN } from "./combine.js";
 import { fmtTime, parseRssXml } from "./rss.js";
-import { runLlmTasksInBrowser } from "./speaker_id.js";
-import { buildChapterTitlePrompts, chaptersFromNotes, embedBeatsInBrowser, segmentChaptersFromBeats, startChapterEmbeddings } from "./chapters.js";
-import { classifyAdsFromBeats, maskDaiTurnsForSpeakerId } from "./ad_classifier.js";
-import {
-    adsFromPublishedChapters,
-    extractShowNotesSponsors,
-    tagTurnsAndChaptersWithAds,
-} from "./ads.js";
 
 const COLORS = ["#2563eb", "#059669", "#d97706", "#9333ea", "#dc2626", "#0891b2", "#4f46e5", "#be185d"];
 
@@ -102,8 +86,21 @@ function episodePath(slug) {
     history.replaceState(null, "", url);
 }
 
+// Fetch the core alongside its JS dependents so its download can overlap audio I/O.
+let tools;
+async function loadEpisodeTools() {
+    try {
+        const [module] = await Promise.all([import("./episode_tools.js"), import("./core_wasm.js")]);
+        tools = module;
+        return tools;
+    } catch (cause) {
+        throw new Error("Could not load episode processing. Check your connection and reload the page.", { cause });
+    }
+}
+
 async function episodeMedia(file) {
-    const { cover, chapters } = await embeddedMetadata(file).catch(() => ({ chapters: [] }));
+    const { cover, chapters } = await import("./artwork.js")
+        .then(({ embeddedMetadata }) => embeddedMetadata(file)).catch(() => ({ chapters: [] }));
     artworkUrl = cover ? URL.createObjectURL(cover) : null;
     recording = file;
     episodeUrl = URL.createObjectURL(file);
@@ -120,8 +117,8 @@ async function openSaved(slug) {
     inputMessage("Opening episode…");
     try {
         const id = encodeURIComponent(slug);
-        const [meta, audio] = await Promise.all([
-            fetch(`/api/episodes/${id}`), fetch(`/samples/${id}/episode.mp3`),
+        const [meta, audio, { chaptersFromNotes, wordsText }] = await Promise.all([
+            fetch(`/api/episodes/${id}`), fetch(`/samples/${id}/episode.mp3`), loadEpisodeTools(),
         ]);
         if (!meta.ok || !audio.ok) throw new Error("Saved episode unavailable. Try generating a transcript.");
         const [data, file] = await Promise.all([meta.json(), audio.blob()]);
@@ -200,8 +197,8 @@ function episodeBase() {
 
 function enableEditing(edits, localId, base = episodeBase()) {
     editSession = { base, localId, history: edits?.history };
-    if (edits) Object.assign(state, applyEdits(base, edits, state.audioSeconds));
-    editSession.saved = draftEpisode(state);
+    if (edits) Object.assign(state, tools.applyEdits(base, edits, state.audioSeconds));
+    editSession.saved = tools.draftEpisode(state);
     player.enableEditing();
     exportButton.hidden = false;
 }
@@ -222,16 +219,16 @@ async function persistEdits(changes) {
 
 function openEditor() {
     const { base, localId, history } = editSession;
-    editEpisode($("player"), player, state, {
+    tools.editEpisode($("player"), player, state, {
         base, history,
         storage: localId ? "Saved with this local episode" : recent.saved ? "Saved in this browser"
             : "Session only. Export before leaving.",
         async save(changes) {
-            const updated = applyEdits(base, changes, state.audioSeconds);
+            const updated = tools.applyEdits(base, changes, state.audioSeconds);
             await persistEdits(changes);
             Object.assign(state, updated);
             editSession.history = changes.history;
-            editSession.saved = draftEpisode(state);
+            editSession.saved = tools.draftEpisode(state);
         },
         close: renderEpisode,
     });
@@ -241,8 +238,8 @@ function openEditor() {
 $("studio").addEventListener("change", event => {
     if (!editSession || !event.target.matches(".sp-input, .ch-title")) return;
     const { base, history, saved } = editSession;
-    const current = draftEpisode(state);
-    const next = editHistory(base, saved, history);
+    const current = tools.draftEpisode(state);
+    const next = tools.editHistory(base, saved, history);
     next.replace(current);
     const changes = next.serialize();
     editSession.saved = current;
@@ -255,7 +252,7 @@ async function playRecent(id) {
     setBusy(true);
     inputMessage("Opening saved episode…");
     try {
-        const [row, data, file, edits] = await readEpisode(id);
+        const [[row, data, file, edits]] = await Promise.all([readEpisode(id), loadEpisodeTools()]);
         if (!row || !data || !file) {
             await recent.refresh();
             throw new Error("This recording is no longer saved. Choose the episode again to transcribe it.");
@@ -397,6 +394,7 @@ function playClipAt(startSec, maxDur = 5.0) {
         clip.play().catch(() => inputMessage("Could not play the preview."));
         return;
     }
+    const { SAMPLE_RATE } = tools;
     const i0 = Math.max(0, Math.floor(startSec * SAMPLE_RATE));
     const i1 = Math.min(state.audioBuffer16k.length, Math.floor((startSec + maxDur) * SAMPLE_RATE));
     if (i1 <= i0) return;
@@ -541,7 +539,7 @@ function renderSpeakersAndTranscript({ namesOnly = false } = {}) {
     spContainer.innerHTML = "";
 
     for (const sp of spIds) {
-        if (sp === UNKNOWN) continue;
+        if (sp === tools.UNKNOWN) continue;
         const entry = state.speakerMap.get(sp) || { name: `Speaker ${sp}`, role: "unknown", evidence: "" };
         const talkSec = state.diarResult?.talkTime?.[sp] ?? 0;
         const row = document.createElement("div");
@@ -591,7 +589,7 @@ function renderTranscriptOnly() {
         const label = speakerLabel(seen, t.speaker, name);
         if (hideAds && t.is_ad) continue;
         if (q && !t.text.toLowerCase().includes(q) && !name.toLowerCase().includes(q)) continue;
-        const color = t.speaker === UNKNOWN ? "inherit" : COLORS[t.speaker % COLORS.length];
+        const color = t.speaker === tools.UNKNOWN ? "inherit" : COLORS[t.speaker % COLORS.length];
         let adBadges = "";
         if (t.is_ad && t.ad) {
             adBadges = `<span class="ad-badge">AD · ${(t.ad.sponsor || "Sponsor").replace(/</g, "&lt;")}</span>`;
@@ -699,6 +697,11 @@ async function transcribeAudio(dec, asrDir, bench, tTotal0, onPartial) {
     }
 }
 
+async function decodeAudio(file) {
+    const { decodeTo16kMono } = await import("./audio.js");
+    return decodeTo16kMono(await file.arrayBuffer());
+}
+
 async function runPipeline(cover = "", id = null) {
     if (!state.audioFile) {
         inputMessage("Choose an audio file or a local episode first.");
@@ -737,8 +740,8 @@ async function runPipeline(cover = "", id = null) {
         }
         if (media.chapters) usePublishedChapters(media.chapters, "embedded");
         // 0. Audio decode
-        setStage("decode", 0.2, "Decoding audio to 16 kHz mono...");
-        const dec = await decodeTo16kMono(await state.audioFile.arrayBuffer());
+        setStage("decode", 0.2, "Loading transcription tools and decoding audio…");
+        const [dec] = await Promise.all([decodeAudio(state.audioFile), loadEpisodeTools()]);
         state.audioBuffer16k = dec.pcm;
         state.audioSeconds = dec.duration;
         setStage("decode", 1, `${fmtTime(dec.duration)} decoded in ${(dec.ms / 1000).toFixed(2)}s`);
@@ -746,6 +749,12 @@ async function runPipeline(cover = "", id = null) {
         bench.stages.decode = { ms: Math.round(dec.ms) };
         log(`Decoded ${fmtTime(dec.duration)} (${dec.pcm.length.toLocaleString()} samples) in ${(dec.ms / 1000).toFixed(2)}s`);
 
+        const {
+            chaptersFromNotes, combineTranscript, speakerStalls, UNKNOWN, runSpeechTasks,
+            buildChapterTitlePrompts, embedBeatsInBrowser, segmentChaptersFromBeats, startChapterEmbeddings,
+            classifyAdsFromBeats, maskDaiTurnsForSpeakerId, adsFromPublishedChapters,
+            extractShowNotesSponsors, tagTurnsAndChaptersWithAds, runLlmTasksInBrowser, editHistory, draftEpisode,
+        } = tools;
         if (!media.chapters) {
             const chapters = chaptersFromNotes(ep?.show_notes, dec.duration);
             if (chapters.length) usePublishedChapters(chapters, "show-notes");

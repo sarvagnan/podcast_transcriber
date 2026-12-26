@@ -73,6 +73,15 @@
   }
 </style>
 <link rel="stylesheet" href="./feed.css">
+<script type="module" src="./app.js"></script>
+<link rel="modulepreload" fetchpriority="low" href="./feed.js">
+<link rel="modulepreload" fetchpriority="low" href="./language.js">
+<link rel="modulepreload" fetchpriority="low" href="./library.js">
+<link rel="modulepreload" fetchpriority="low" href="./recent.js">
+<link rel="modulepreload" fetchpriority="low" href="./rss.js">
+<link rel="modulepreload" fetchpriority="low" href="./asr/modelstore.js">
+<link rel="modulepreload" fetchpriority="low" href="./player.js">
+<link rel="modulepreload" fetchpriority="low" href="./exports.js">
 </head>
 <body>
 <main id="player" hidden tabindex="-1"></main>
@@ -268,6 +277,5 @@
   </section>
   </details>
 </div>
-<script type="module" src="./app.js"></script>
 </body>
 </html>
