@@ -49,6 +49,35 @@ export function speakerLabel(seen, id, name) {
     return name;
 }
 
+// Carry the matched prefix across turns (Knuth–Morris–Pratt). Grow the
+// fallback table only as far as the transcript actually matches a paste.
+function wordMatcher(q) {
+    const first = q[0], fallback = [0], owners = [];
+    let matched = 0, next = 0;
+    function advance(length, c) {
+        while (length && q[length] !== c) length = fallback[length - 1];
+        return q[length] === c ? length + 1 : 0;
+    }
+    return (text, word, found) => {
+        if (!matched && !text.includes(first)) return;
+        // Use UTF-16 offsets just like String.indexOf, including case expansions.
+        for (let i = 0; i < text.length; i++) {
+            matched = advance(matched, text[i]);
+            if (!matched) { next = 0; continue; }
+            // A ring of word indices maps the last q.length units to the DOM,
+            // even after falling back to a shorter overlapping prefix.
+            owners[next++] = word;
+            if (next === q.length) next = 0;
+            if (matched === q.length) {
+                found(owners[next], word);
+                matched = next = 0; // Non-overlapping results.
+            } else if (matched > fallback.length) {
+                fallback.push(advance(fallback[matched - 2], text[i]));
+            }
+        }
+    };
+}
+
 export function createPlayer(root, onTools, onEdit) {
     root.classList.add('episode-player');
     root.innerHTML = `
@@ -340,6 +369,10 @@ export function createPlayer(root, onTools, onEdit) {
         if (e.key === ' ') { e.preventDefault(); btn('play').click(); }
     });
 
+    function showCount() {
+        $('.matches span').textContent = hits.length ? (hit+1) + '/' + hits.length : 'No matches';
+        btn('up').disabled = btn('down').disabled = !hits.length;
+    }
     function showHit(step) {
         if (hits.length) {
             hits[hit]?.classList.remove('selected');
@@ -347,47 +380,73 @@ export function createPlayer(root, onTools, onEdit) {
             hits[hit].classList.add('selected');
             reveal(hits[hit], reader, true);
         }
-        $('.matches span').textContent = hits.length ? (hit+1) + '/' + hits.length : 'No matches';
-        btn('up').disabled = btn('down').disabled = !hits.length;
+        showCount();
     }
-    function find(keep = null) {
+
+    const precedes = (a, b) => a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING;
+    let searchState = null;
+    function scan(first, labels) {
+        const { q, consume } = searchState;
+        const added = [];
+        function found(start, end) {
+            added.push(entries[start].el);
+            // Repeated hits in one word share a highlight, even across appends.
+            for (let i = Math.max(start, searchState.markedUntil); i <= end; i++)
+                entries[i].el.classList.add('match');
+            searchState.markedUntil = end + 1;
+        }
+        for (let i = first; i < entries.length; i++) {
+            const { before, el } = entries[i];
+            if (i && before) consume(' ', i, found);
+            consume(el.textContent.toLowerCase().replace(/\s+/g, ' '), i, found);
+        }
+
+        const wordHits = added.length;
+        for (const label of labels) {
+            if (label.title.toLowerCase().includes(q)) {
+                label.classList.add("match");
+                added.push(label);
+            }
+        }
+        if (wordHits && added.length > wordHits)
+            added.sort((a, b) => precedes(a, b) ? -1 : 1);
+        return added;
+    }
+    function extendSearch(first, labels) {
+        const added = scan(first, labels);
+        if (!added.length) return;
+        // Only the first hit can span the boundary and precede old speaker hits.
+        let at = hits.length;
+        while (at && precedes(added[0], hits[at-1])) at--;
+        if (at < hits.length) {
+            hits.splice(at, 0, added.shift());
+            if (at <= hit) hit++;
+        }
+        for (const el of added) hits.push(el);
+        if (hit < 0) showHit(1);
+        else showCount();
+    }
+    function find(preserveSelection = false) {
         for (const el of reader.querySelectorAll('.match')) el.classList.remove('match','selected');
-        const q = search.value.trim().toLowerCase().replace(/\s+/g, ' ');
+        const value = search.value;
+        const q = value.trim().toLowerCase().replace(/\s+/g, ' ');
+        // A rename can insert speaker hits before a word with several matches.
+        const keep = preserveSelection && q === searchState?.q ? hits[hit] : null;
+        const occurrence = keep ? hit - hits.indexOf(keep) : 0;
         hits = [];
         hit = -1;
+        searchState = q ? { value, q, consume: wordMatcher(q), markedUntil: 0 } : null;
         if (q && matches.hidden) resumeFollow = follow;
         if (!q && !matches.hidden && resumeFollow) following(true);
         matches.hidden = !q;
         if (!q) return;
         following(false);
-        let text = '';
-        const starts = entries.map(({ before, el }) => {
-            if (text && before) text += ' ';
-            const start = text.length;
-            text += el.textContent.toLowerCase().replace(/\s+/g, ' ');
-            return start;
-        });
-        let i = 0;
-        for (let pos = text.indexOf(q); pos >= 0; pos = text.indexOf(q, pos+q.length)) {
-            while (i + 1 < entries.length && starts[i + 1] <= pos) i++;
-            hits.push(entries[i].el);
-            for (let j = i; j < entries.length && starts[j] < pos + q.length; j++)
-                entries[j].el.classList.add('match');
-        }
-        for (const label of reader.querySelectorAll(".voice")) {
-            if (label.title.toLowerCase().includes(q)) {
-                label.classList.add("match");
-                hits.push(label);
-            }
-        }
-        if (hits.some(el => el.classList.contains("voice"))) {
-            hits.sort((a, b) => a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1);
-        }
-        const previous = hits.indexOf(keep);
-        if (previous >= 0) hit = previous - 1;
+        hits = scan(0, reader.querySelectorAll('.voice'));
+        const previous = keep ? hits.indexOf(keep) : -1;
+        if (previous >= 0) hit = previous + occurrence - 1;
         showHit(1);
     }
-    search.oninput = find;
+    search.oninput = () => find();
     search.onkeydown = e => {
         if (e.key === 'Enter') showHit(e.shiftKey ? -1 : 1);
         if (e.key === 'Escape') btn('clear').click();
@@ -431,10 +490,11 @@ export function createPlayer(root, onTools, onEdit) {
         entries = entries.slice(0, first).concat(updated, entries.slice(first + count));
         active = -1;
         sync();
-        if (search.value) find();
+        if (searchState || search.value) find();
     }
 
     function appendTurns(turns) {
+        const first = entries.length;
         const frag = document.createDocumentFragment();
         for (const [index, t] of turns.entries()) {
             if (!t.words?.length) continue;
@@ -470,8 +530,12 @@ export function createPlayer(root, onTools, onEdit) {
                 count++;
             }
         }
+        // A restored input value may have changed without an input event.
+        const value = search.value;
+        const labels = first && value === searchState?.value ? frag.querySelectorAll('.voice') : null;
         reader.append(frag);
-        if (search.value) find();
+        if (labels) extendSearch(first, labels);
+        else if (searchState || value.trim()) find();
         sync();
     }
     reader.onclick = e => {
@@ -545,6 +609,7 @@ export function createPlayer(root, onTools, onEdit) {
         $('.track-text b').textContent = data.title;
         status();
         search.value = '';
+        searchState = null;
         matches.hidden = true;
         hits = [];
         audio.src = data.src;
@@ -588,9 +653,12 @@ export function createPlayer(root, onTools, onEdit) {
                 const id = Number(label.dataset.speaker);
                 labelVoice(label, id, speakers.get(id)?.name ?? label.title);
             }
-            if (search.value) find(hits[hit]);
+            if (searchState || search.value) find(true);
         },
-        append(turn) { reader.querySelector('.empty')?.remove(); appendTurns([turn]); },
+        append(turn) {
+            if (reader.firstElementChild?.classList.contains('empty')) reader.firstElementChild.remove();
+            appendTurns([turn]);
+        },
         pause() { audio.pause(); },
         refresh() { sync(true); }
     };
