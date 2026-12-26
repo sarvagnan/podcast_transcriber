@@ -102,8 +102,9 @@ function episodePath(slug) {
     history.replaceState(null, "", url);
 }
 
-async function episodeMedia(file) {
+async function episodeMedia(file, signal) {
     const { cover, chapters } = await embeddedMetadata(file).catch(() => ({ chapters: [] }));
+    signal?.throwIfAborted();
     artworkUrl = cover ? URL.createObjectURL(cover) : null;
     recording = file;
     episodeUrl = URL.createObjectURL(file);
@@ -115,56 +116,99 @@ function inputMessage(message) {
     $("input-message").textContent = message;
 }
 
-async function openSaved(slug) {
+function prepareSaved(data) {
+    resetEpisode();
+    state.audioFile = null;
+    state.context = null;
+    $("audio-file").value = "";
+    $("rss-file").value = "";
+    $("audio-label").textContent = "Choose audio";
+    $("rss-label").textContent = "none";
+    showHint(null);
+    state.audioSeconds = data.duration;
+    state.context = { show: { title: data.show }, episode: { title: data.title, show_notes: data.notes } };
+    state.combined = { turns: data.turns };
+    state.speakerMap = new Map(Object.entries(data.speakers || {}).map(([id, info]) => [Number(id), info]));
+    state.ads = data.adReport?.ads || [];
+    state.llmResult = { nativeAdReport: data.adReport };
+    const talkTime = {};
+    for (const turn of data.turns) {
+        turn.text ??= wordsText(turn.words);
+        if (turn.speaker_name && !state.speakerMap.has(turn.speaker)) {
+            state.speakerMap.set(turn.speaker, { name: turn.speaker_name });
+        }
+        talkTime[turn.speaker] = (talkTime[turn.speaker] || 0) + turn.end - turn.start;
+    }
+    state.diarResult = { talkTime };
+    return { title: data.title, show: data.show, notes: data.notes,
+        date: data.date, number: data.number, duration: data.duration };
+}
+
+let readingWhileLoading;
+function openSaved(slug) {
+    const controller = new AbortController();
+    // A resumed native job releases the studio controls when this returns.
+    // Let it finish on leave, even if a Blob read is still parsing ID3 tags.
+    const cancelled = new Promise(resolve =>
+        controller.signal.addEventListener("abort", () => resolve(), { once: true }));
+    return Promise.race([loadSaved(slug, controller), cancelled]);
+}
+
+async function loadSaved(slug, controller) {
+    const { signal } = controller;
     setBusy(true);
     inputMessage("Opening episode…");
     try {
         const id = encodeURIComponent(slug);
-        const [meta, audio] = await Promise.all([
-            fetch(`/api/episodes/${id}`), fetch(`/samples/${id}/episode.mp3`),
-        ]);
-        if (!meta.ok || !audio.ok) throw new Error("Saved episode unavailable. Try generating a transcript.");
-        const [data, file] = await Promise.all([meta.json(), audio.blob()]);
-        resetEpisode();
-        state.audioFile = null;
-        state.context = null;
-        $("audio-file").value = "";
-        $("rss-file").value = "";
-        $("audio-label").textContent = "Choose audio";
-        $("rss-label").textContent = "none";
-        showHint(null);
-        const media = await episodeMedia(file);
-        state.audioSeconds = data.duration;
-        state.context = { show: { title: data.show }, episode: { title: data.title, show_notes: data.notes } };
-        state.combined = { turns: data.turns };
-        state.speakerMap = new Map(Object.entries(data.speakers || {}).map(([id, info]) => [Number(id), info]));
-        state.ads = data.adReport?.ads || [];
-        state.llmResult = { nativeAdReport: data.adReport };
+        async function request(path) {
+            const response = await fetch(path, { signal });
+            if (!response.ok) throw new Error("Saved episode unavailable. Try generating a transcript.");
+            return response;
+        }
+        // Preserve an existing session on download failure. Saved corrections
+        // also need the final chapter base before we show any transcript.
+        const canPreview = player.attachMedia && !recording && !state.audioFile && !state.context;
+        const transcript = request(`/api/episodes/${id}`).then(async response => {
+            const data = await response.json();
+            if (canPreview && !signal.aborted && !data.edits) {
+                const info = prepareSaved(data);
+                player.load({ ...info, chapters: data.native ? data.chapters : [] });
+                showTranscript();
+                player.status(["Downloading audio for playback…", ...(data.warnings || [])].join(" "));
+                readingWhileLoading = controller;
+                episodePath(slug);
+                openPlayer();
+            }
+            return data;
+        });
+        const audio = request(`/samples/${id}/episode.mp3`).then(response => response.blob());
+        const [data, file] = await Promise.all([transcript, audio]);
+        signal.throwIfAborted();
+        const preview = readingWhileLoading === controller;
+        const info = preview ? null : prepareSaved(data);
+        const media = await episodeMedia(file, signal);
         const published = data.native ? [] : media.chapters ?? chaptersFromNotes(data.notes, data.duration);
         state.chapters = published.length ? published : data.chapters;
         state.chapterSource = published.length ? (media.chapters ? "embedded" : "show-notes")
             : data.method === "local-dp" ? "native" : data.method || "local";
-        const talkTime = {};
-        for (const turn of data.turns) {
-            turn.text ??= wordsText(turn.words);
-            if (turn.speaker_name && !state.speakerMap.has(turn.speaker)) {
-                state.speakerMap.set(turn.speaker, { name: turn.speaker_name });
-            }
-            talkTime[turn.speaker] = (talkTime[turn.speaker] || 0) + turn.end - turn.start;
-        }
-        state.diarResult = { talkTime };
-        player.load({ ...media, title: data.title, show: data.show, notes: data.notes,
-            date: data.date, number: data.number, duration: data.duration });
+        if (preview) player.attachMedia(media);
+        else player.load({ ...media, ...info });
         enableEditing(data.edits, id);
-        renderEpisode();
+        renderEpisode({ keepTranscript: preview });
         player.status((data.warnings || []).join(" "));
-        episodePath(slug);
-        openPlayer();
+        readingWhileLoading = null;
+        if (!preview) {
+            episodePath(slug);
+            openPlayer();
+        }
     } catch (error) {
-        inputMessage(error.message);
-    } finally {
-        setBusy(false);
+        if (signal.aborted) return;
+        controller.abort();
+        if (readingWhileLoading === controller) {
+            player.status("Audio download failed. Use Open episode to try again.");
+        } else inputMessage(error.message);
     }
+    setBusy(false);
 }
 $("open-saved").onclick = () => openSaved($("sample-select").value);
 
@@ -174,6 +218,18 @@ const player = createPlayer($("player"), () => {
     $("player").hidden = true;
     $("studio").hidden = false;
     document.title = "Podcast Transcriber · Open episode";
+    if (readingWhileLoading) {
+        readingWhileLoading.abort();
+        readingWhileLoading = null;
+        resetEpisode();
+        state.context = null;
+        setBusy(false);
+        $("sample-controls").open = true;
+        // An on-demand library may still be fetching the selected episode.
+        const open = $("open-saved");
+        (open.hidden ? $("sample-controls").querySelector("summary") : open).focus();
+        return;
+    }
     $("return-player").focus();
 }, openEditor);
 
@@ -206,8 +262,8 @@ function enableEditing(edits, localId, base = episodeBase()) {
     exportButton.hidden = false;
 }
 
-function renderEpisode() {
-    renderSpeakersAndTranscript();
+function renderEpisode(options) {
+    renderSpeakersAndTranscript(options);
     renderChapters("No chapters yet. Add one in Edit episode.");
     renderAds();
 }
@@ -531,11 +587,11 @@ function exportAdsJson() {
     a.click();
 }
 
-function renderSpeakersAndTranscript({ namesOnly = false } = {}) {
+function renderSpeakersAndTranscript({ namesOnly = false, keepTranscript = false } = {}) {
     if (!state.combined) return;
     $("diagnostics").hidden = false;
     if (namesOnly) player.setSpeakerNames(state.speakerMap);
-    else showTranscript();
+    else if (!keepTranscript) showTranscript();
     const spIds = [...new Set(state.combined.turns.map((t) => t.speaker))].sort((a, b) => a - b);
     const spContainer = $("speakers-list");
     spContainer.innerHTML = "";
