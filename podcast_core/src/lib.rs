@@ -776,6 +776,7 @@ mod tests {
                 legacy: false,
                 measure_leads: None,
                 unresolved: None,
+                window: None,
             },
             &ok_probs,
         );
