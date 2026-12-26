@@ -9,7 +9,7 @@ import { setupFeed, dateLabel } from "./feed.js";
 import { createPlayer, speakerLabel } from "./player.js";
 import { canOverlapSpeech, desktopWithoutHints } from "./asr/desktop.js";
 import { playFileClip } from "./audio.js";
-import { LANGUAGES } from "./asr/modelstore.js";
+import { LANGUAGES } from "./asr/languages.js";
 import { profileAsr, profileSpeechOverlap } from "./asr/profile.js";
 import { benchmarkReadback, DEFAULT_BATCH, SLOW_BATCH } from "./asr/readback.js";
 import { fmtTime, parseRssXml } from "./rss.js";
