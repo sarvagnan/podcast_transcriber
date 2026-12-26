@@ -87,7 +87,9 @@ const { chromium, firefox, webkit } = require(process.env.PW || "playwright");
         await page.click("#episode-list button");
         await page.locator("#player .notice").filter({ hasText: /reload the page/i }).waitFor();
         assert.deepEqual(playback, ["/player.js"]);
-        assert.deepEqual(requests, ["rss", "audio", "wasm"]);
+        // Audio and the shared core request start together on selection.
+        // The failed core must not be requested again when processing begins.
+        assert.deepEqual(requests.slice(1).sort(), ["audio", "wasm"]);
         await page.click('[data-id="tools"]');
         await page.press("#rss-url", "Enter");
         await page.locator("#episode-list button:enabled").waitFor();
@@ -98,7 +100,7 @@ const { chromium, firefox, webkit } = require(process.env.PW || "playwright");
         assert.match(await page.textContent("#audio-label"), /local.wav/);
         await page.click("#run-btn");
         await page.getByText("Native processing cancelled.").waitFor();
-        assert.deepEqual(requests, ["rss", "audio", "wasm", "rss", "native"]);
+        assert.deepEqual(requests.slice(3), ["rss", "native"]);
         // Retry in the same tab after WASM initially failed. Simulate an old deployment.
         blockCore = false;
         tools = "old";
