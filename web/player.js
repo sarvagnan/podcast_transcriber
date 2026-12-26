@@ -355,6 +355,7 @@ export function createPlayer(root, onTools, onEdit) {
     }
 
     const precedes = (a, b) => a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING;
+    const query = () => search.value.trim().toLowerCase().replace(/\s+/g, ' ');
     let searchState = null;
     function scan(first, labels) {
         const { q, starts } = searchState;
@@ -379,9 +380,11 @@ export function createPlayer(root, onTools, onEdit) {
         // Only an unmatched suffix shorter than q can start a future hit.
         // Keep its word offsets, even if the suffix begins mid-word.
         const cut = Math.max(end, text.length - q.length + 1);
-        while (i + 1 < starts.length && starts[i + 1] <= cut) i++;
+        // Work back from the end so a miss doesn't walk the full transcript again.
+        let suffix = starts.length - 1;
+        while (suffix > 0 && starts[suffix] > cut) suffix--;
         searchState.tail = text.slice(cut);
-        searchState.starts = searchState.tail ? starts.slice(i).map(start => start - cut) : [];
+        searchState.starts = searchState.tail ? starts.slice(suffix).map(start => start - cut) : [];
 
         const wordHits = added.length;
         for (const label of labels) {
@@ -408,9 +411,12 @@ export function createPlayer(root, onTools, onEdit) {
         if (hit < 0) showHit(1);
         else showCount();
     }
-    function find(keep = null) {
+    function find(preserveSelection = false) {
         for (const el of reader.querySelectorAll('.match')) el.classList.remove('match','selected');
-        const q = search.value.trim().toLowerCase().replace(/\s+/g, ' ');
+        const q = query();
+        // A rename can insert speaker hits before a word with several matches.
+        const keep = preserveSelection && q === searchState?.q ? hits[hit] : null;
+        const occurrence = keep ? hit - hits.indexOf(keep) : 0;
         hits = [];
         hit = -1;
         searchState = q ? { q, tail: '', starts: [] } : null;
@@ -420,11 +426,11 @@ export function createPlayer(root, onTools, onEdit) {
         if (!q) return;
         following(false);
         hits = scan(0, reader.querySelectorAll('.voice'));
-        const previous = hits.indexOf(keep);
-        if (previous >= 0) hit = previous - 1;
+        const previous = keep ? hits.indexOf(keep) : -1;
+        if (previous >= 0) hit = previous + occurrence - 1;
         showHit(1);
     }
-    search.oninput = find;
+    search.oninput = () => find();
     search.onkeydown = e => {
         if (e.key === 'Enter') showHit(e.shiftKey ? -1 : 1);
         if (e.key === 'Escape') btn('clear').click();
@@ -468,7 +474,7 @@ export function createPlayer(root, onTools, onEdit) {
         entries = entries.slice(0, first).concat(updated, entries.slice(first + count));
         active = -1;
         sync();
-        if (search.value) find();
+        if (searchState || search.value) find();
     }
 
     function appendTurns(turns) {
@@ -508,10 +514,12 @@ export function createPlayer(root, onTools, onEdit) {
                 count++;
             }
         }
-        const labels = searchState && first ? frag.querySelectorAll('.voice') : null;
+        // A restored input value may have changed without an input event.
+        const q = query();
+        const labels = first && q === searchState?.q ? frag.querySelectorAll('.voice') : null;
         reader.append(frag);
         if (labels) extendSearch(first, labels);
-        else if (searchState) find();
+        else if (searchState || q) find();
         sync();
     }
     reader.onclick = e => {
@@ -629,7 +637,7 @@ export function createPlayer(root, onTools, onEdit) {
                 const id = Number(label.dataset.speaker);
                 labelVoice(label, id, speakers.get(id)?.name ?? label.title);
             }
-            if (search.value) find(hits[hit]);
+            if (searchState || search.value) find(true);
         },
         append(turn) {
             if (reader.firstElementChild?.classList.contains('empty')) reader.firstElementChild.remove();

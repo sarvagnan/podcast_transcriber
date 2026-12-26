@@ -97,6 +97,10 @@ const { chromium } = require(process.env.PW || "playwright");
         await input.press("Shift+Enter");
         await append(["哈"]);
         assert.equal(await count(), "4/5"); // Same word node as hit 3.
+        await page.evaluate(() => player.setSpeakerNames(new Map([[0, { name: "Grace Hopper" }]])));
+        assert.equal(await count(), "4/5");
+        await input.press("Enter");
+        assert.equal(await selected(), "哈");
         await page.getByRole("button", { name: "Clear search" }).click();
         await append(["哈"]);
         assert.deepEqual(await marked(), []);
@@ -112,6 +116,43 @@ const { chromium } = require(process.env.PW || "playwright");
         await input.fill("new episode");
         assert.equal(await count(), "1/1");
         assert.deepEqual(await marked(), ["new", "episode"]);
+
+        // Values restored without an input event must invalidate the streaming suffix.
+        await input.evaluate(el => { el.value = "episode intro"; });
+        await append(["intro"]);
+        assert.deepEqual(await marked(), ["episode", "intro"]);
+        await input.evaluate(el => { el.value = ""; });
+        await append(["episode", "intro"]);
+        assert.deepEqual(await marked(), []);
+        assert.equal(await page.locator(".matches").isHidden(), true);
+
+        // Switch from dense matches to a rare phrase starting mid-word, crossing
+        // a paragraph break and several appends, with a rename and edit in between.
+        const filler = Array(84).fill("the");
+        await page.evaluate(() => player.transcript([]));
+        await append([...filler, "prefixXY", { text: "lo", before: "" }]);
+        await input.fill("the");
+        assert.equal(await count(), "1/84");
+        await input.fill("xylophone solo");
+        assert.deepEqual(await marked(), []);
+        await append([{ text: "phone", before: "" }]);
+        await page.evaluate(() => player.setSpeakerNames(new Map([[0, { name: "Grace" }]])));
+        await append([]);
+        await append(["solo"]);
+        assert.equal(await count(), "1/1");
+        assert.deepEqual(await marked(), ["prefixXY", "lo", "phone", "solo"]);
+        await page.evaluate(() => player.replacePassage(document.querySelector(".reader article:last-child p"),
+            [{ text: "duet", start: 0 }]));
+        assert.equal(await count(), "No matches");
+        await append(["solo"]);
+        assert.deepEqual(await marked(), []);
+        await input.fill("the");
+        assert.equal(await count(), "1/84");
+        await append(filler);
+        assert.equal(await count(), "1/168");
+        await input.press("Shift+Enter");
+        assert.equal(await count(), "168/168");
+        assert.equal(await page.locator(".reader .match").count(), 168);
         assert.deepEqual(errors, []);
         console.log("Streaming search, navigation, highlight stability and edits passed");
     } finally {
