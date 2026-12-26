@@ -157,6 +157,8 @@ uv run python pipeline/run.py --out-dir runs/episode --rss feed.xml \
 
 The batch runner keeps the Metal recognizer loaded across episodes. By default it uses one worker for the 2B model and two for Nano. While the GPU transcribes, the CPU can prepare audio, fetch metadata and separate speakers. Later stages can process a finished episode while the next one transcribes.
 
+Each output directory uses one file descriptor for its lock until the batch finishes. Before changing cached results or starting a stage, the runner checks that it can also open the descriptors needed for worker pipes and file I/O. If it runs out, it releases the locks. Retry with a smaller manifest, fewer workers or a higher open-file limit.
+
 ```bash
 # Process multiple audio files
 uv run python pipeline/batch.py ep1.mp3 ep2.mp3 ep3.mp3 --out-root runs/batch
