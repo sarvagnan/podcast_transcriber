@@ -4,7 +4,14 @@ let connection;
 function open() {
     return connection ??= new Promise((resolve, reject) => {
         const req = indexedDB.open("podcast-transcriber", 4);
+        let blocked = false;
+        req.onblocked = () => {
+            blocked = true;
+            reject(new DOMException("Close other Podcast Transcriber tabs and reload to open saved episodes.", "BlockedError"));
+        };
         req.onupgradeneeded = () => {
+            // A blocked request cannot be cancelled until its upgrade begins.
+            if (blocked) return req.transaction.abort();
             for (const name of stores) {
                 if (!req.result.objectStoreNames.contains(name)) req.result.createObjectStore(name);
             }
@@ -12,17 +19,12 @@ function open() {
             // upgrades. Store the display order once, without artwork or positions.
             const recent = req.transaction.objectStore("recent");
             if (recent.indexNames.contains("processedAt")) recent.deleteIndex("processedAt");
-            const order = req.result.createObjectStore("order");
-            const all = recent.getAll();
-            all.onsuccess = () => {
-                // getAll returns primary key order, so ties stay in ascending ID order.
-                const sorted = all.result.sort(newestFirst);
-                order.put({ ids: sorted.map(r => r.id), times: sorted.map(r => r.processedAt) }, "recent");
-            };
+            rebuildOrder(recent, req.result.createObjectStore("order"));
         };
         req.onerror = () => reject(req.error);
         req.onsuccess = () => {
             const db = req.result;
+            if (blocked) return db.close();
             db.onversionchange = db.onclose = () => { db.close(); connection = null; };
             resolve(db);
         };
@@ -61,6 +63,36 @@ function newestFirst(a, b) {
     return b.processedAt - a.processedAt;
 }
 
+// Retain only IDs and dates between batches, not every episode's artwork.
+// The upgrade or repair transaction excludes writers until the snapshot is saved.
+function rebuildOrder(recent, order) {
+    const batch = 1024, entries = [];
+    function read(range) {
+        const request = recent.getAll(range, batch);
+        request.onsuccess = () => {
+            const rows = request.result;
+            for (const { id, processedAt } of rows) entries.push({ id, processedAt });
+            if (rows.length === batch) {
+                const last = rows.at(-1).id;
+                if (range && !range.includes(last)) return recent.transaction.abort();
+                return read(IDBKeyRange.lowerBound(last, true));
+            }
+            // Stable sort keeps primary key order for tied dates.
+            entries.sort(newestFirst);
+            order.put({ ids: entries.map(r => r.id), times: entries.map(r => r.processedAt) }, "recent");
+        };
+    }
+    read();
+}
+
+function validOrder(value) {
+    if (!Array.isArray(value?.ids) || !Array.isArray(value.times)) return false;
+    const { ids, times } = value;
+    return ids.length === times.length && ids.every((id, i) =>
+        typeof id === "string" && Number.isFinite(times[i]) &&
+        (!i || times[i - 1] > times[i] || (times[i - 1] === times[i] && ids[i - 1] < id)));
+}
+
 export async function recentEpisodes() {
     const [rows, positions] = await transaction(["recent", "positions"], "readonly",
         (recent, saved) => [recent.getAll(), saved.getAll()]);
@@ -70,33 +102,61 @@ export async function recentEpisodes() {
 }
 
 // Read feed membership, visible rows and playback positions in one snapshot.
-export async function recentPage(limit) {
-    const [order, ...items] = await transaction(["recent", "positions", "order"], "readonly",
+async function readPage(limit) {
+    let snapshot;
+    const items = await transaction(["recent", "positions", "order"], "readonly",
         (recent, saved, order) => {
-            const current = order.get("recent");
-            const requests = [current];
+            const count = recent.count(), current = order.get("recent");
+            const requests = [];
             current.onsuccess = () => {
-                for (const id of current.result.ids.slice(0, limit)) {
+                const value = current.result;
+                if (!validOrder(value) || value.ids.length !== count.result) return;
+                snapshot = value;
+                for (const id of value.ids.slice(0, limit)) {
                     requests.push(recent.get(id), saved.get(id));
                 }
             };
             return requests;
         });
-    const rows = [];
+    if (!snapshot) return null;
+    const ids = new Set(snapshot.ids), rows = [];
+    if (ids.size !== snapshot.ids.length) return null;
     for (let i = 0; i < items.length; i += 2) {
-        restorePosition(items[i], items[i + 1]);
-        rows.push(items[i]);
+        const row = items[i];
+        if (!row || row.id !== snapshot.ids[i / 2] || row.processedAt !== snapshot.times[i / 2]) return null;
+        restorePosition(row, items[i + 1]);
+        rows.push(row);
     }
-    return { rows, ids: new Set(order.ids) };
+    return { rows, ids };
+}
+
+export async function recentPage(limit) {
+    const page = await readPage(limit);
+    if (page) return page;
+    // Never write back data from a previous transaction. Another tab may have
+    // saved or deleted an episode since the inconsistent snapshot was read.
+    try {
+        await transaction(["recent", "order"], "readwrite", rebuildOrder);
+    } catch {
+        // Even if storage is full, a missing cache should not hide recordings.
+        const all = await recentEpisodes();
+        return { rows: all.slice(0, limit), ids: new Set(all.map(row => row.id)) };
+    }
+    const repaired = await readPage(limit);
+    if (!repaired) throw new Error("Could not restore saved episode order");
+    return repaired;
 }
 
 // Only saves and deletions affect ordering. Keep the parallel ID and time
 // arrays in the same transaction as the episode, including across tabs.
-function updateOrder(order, id, processedAt) {
+function updateOrder(recent, order, id, processedAt) {
     const current = order.get("recent");
     current.onsuccess = () => {
+        // All episode mutations are already queued ahead of a repair scan.
+        if (!validOrder(current.result)) return rebuildOrder(recent, order);
         const { ids, times } = current.result;
         const old = ids.indexOf(id);
+        if (old < 0 ? processedAt === undefined : times[old] === processedAt) return;
         if (old >= 0) {
             ids.splice(old, 1);
             times.splice(old, 1);
@@ -114,7 +174,7 @@ function updateOrder(order, id, processedAt) {
 
 export function saveEpisode(row, data, file, changes) {
     return transaction([...stores, "order"], "readwrite", (recent, results, audio, positions, edits, order) => {
-        updateOrder(order, row.id, row.processedAt);
+        updateOrder(recent, order, row.id, row.processedAt);
         recent.put(row, row.id);
         results.put(data, row.id);
         audio.put(file, row.id);
@@ -144,7 +204,7 @@ export async function readEpisode(id) {
 
 export function removeEpisode(id) {
     return transaction([...stores, "order"], "readwrite", (...tables) => {
-        updateOrder(tables.pop(), id);
+        updateOrder(tables[0], tables.pop(), id);
         for (const table of tables) table.delete(id);
     });
 }

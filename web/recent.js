@@ -61,7 +61,8 @@ export function setupRecent({ audio, play, message }) {
             message("Could not load more saved episodes.");
         } finally { more.disabled = false; }
     };
-    const ready = refresh().catch(() => message("Browser storage unavailable. Export your results before leaving."));
+    const ready = refresh().catch(error => message(error.name === "BlockedError" ? error.message :
+        "Browser storage unavailable. Export your results before leaving."));
     function failed() {
         message("Could not update this saved episode. Export changes before leaving.");
     }
