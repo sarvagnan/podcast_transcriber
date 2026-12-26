@@ -125,3 +125,62 @@ test("a four-hour prefix replays bounded word and score windows on ordinary spee
     assert.ok(last.length >= segments.length - 2);
     assert.deepEqual(result.turns, full(last, scores));
 });
+
+test("in-place ASR corrections invalidate closed turns without mutating the opening prompt", () => {
+    const { segments, scores } = recording(120);
+    const join = prefixTranscript();
+    const opening = join(segments, scores).turns;
+    const saved = structuredClone(opening);
+    const chunk = segments[0];
+    for (const correct of [
+        () => { chunk.words[3].text = "corrected!"; },
+        () => { chunk.words[4].before = ""; },
+        () => { chunk.words[5].start += 0.02; },
+        () => { chunk.words[5].end -= 0.01; },
+        () => { chunk.words.splice(1, 1); },
+        () => { chunk.words = chunk.words.toReversed(); },
+    ]) {
+        correct();
+        assert.deepEqual(join(segments, scores), { turns: full(segments, scores), unchanged: 0 });
+    }
+    assert.deepEqual(opening, saved);
+});
+
+test("shared score clones reuse one pass, never a retry or a shifted or shorter timeline", () => {
+    const { segments, scores } = recording(120);
+    function shared(pass, speaker) {
+        const probs = new Float32Array(new SharedArrayBuffer(scores.probs.byteLength));
+        for (let i = 0; i < scores.frames; i++) probs[8 * i + (speaker + Math.floor(i / 500)) % 3] = 1;
+        return { ...scores, probs, scoreStream: pass };
+    }
+    const join = prefixTranscript();
+    const first = shared("initial", 0);
+    join(segments.slice(0, 2), first);
+    const next = join(segments, structuredClone(first));
+    assert.ok(next.unchanged > 0);
+    assert.deepEqual(next.turns, full(segments, first));
+    const retry = shared("retry", 1);
+    for (const changed of [
+        retry,
+        { ...retry, frames: 6000 },
+        { ...retry, probs: retry.probs.subarray(8000), frames: retry.frames - 1000 },
+        shared(undefined, 2),
+        shared(undefined, 0),
+    ]) {
+        assert.deepEqual(join(segments, changed), { turns: full(segments, changed), unchanged: 0 });
+    }
+});
+
+test("a turn spanning many updates closes at the same word and yields the same beats", () => {
+    const { segments, scores } = recording(900);
+    scores.probs.fill(0);
+    for (let i = 0; i < scores.frames; i++) scores.probs[i * 8 + (i < 84000 ? 0 : 1)] = 1;
+    const join = prefixTranscript();
+    for (let n = 3; n <= segments.length; n += 3) {
+        const items = segments.slice(0, n);
+        const { turns } = join(items, scores);
+        const expected = full(items, scores);
+        assert.deepEqual(turns, expected);
+        assert.deepEqual(buildBeats(turns.slice(0, -1)), buildBeats(expected.slice(0, -1)));
+    }
+});

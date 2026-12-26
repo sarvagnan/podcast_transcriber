@@ -52,11 +52,15 @@ test("shared scores publish immutable frames without the model's lookahead", asy
     });
     assert.deepEqual(previews.map(p => p.frames), [2720, 5440]);
     assert.ok(final.probs.buffer instanceof SharedArrayBuffer);
-    for (const { frames, probs, snapshot } of previews) {
+    assert.ok(final.scoreStream);
+    for (const { frames, probs, snapshot, scoreStream } of previews) {
+        assert.equal(scoreStream, final.scoreStream);
         assert.equal(probs.buffer, final.probs.buffer);
         assert.equal(probs.length, frames * 8);
         assert.deepEqual(probs, snapshot);
     }
+    const retry = await model.diarize(audio, { streamScores: true });
+    assert.notEqual(retry.scoreStream, final.scoreStream);
     globalThis.crossOriginIsolated = false;
     step = 0;
     const fallback = await model.diarize(audio, {

@@ -94,22 +94,41 @@ export function combineTranscript(words, diarResult, options) {
     };
 }
 
-// Committed score frames and published ASR chunks are immutable. Keep closed
-// turns, but recompute the open turn and its alignment context on each update.
+// Keep a snapshot of the ASR fields used for alignment, text and timing.
+// A segment or its word list can be corrected without changing its identity.
+function matchesChunk(snapshot, segment) {
+    const words = segment?.words ?? [];
+    if (snapshot.segment !== segment || snapshot.words.length !== words.length) return false;
+    for (let i = 0; i < words.length; i++) {
+        const a = snapshot.words[i], b = words[i];
+        if (a.text !== b.text || a.before !== b.before || a.start !== b.start || a.end !== b.end) return false;
+    }
+    return true;
+}
+
+// Keep closed turns, but recompute the open turn and its alignment context.
 // The final join (including any speaker recovery) always uses combineTranscript.
 export function prefixTranscript() {
-    let previous = [], closed = [], tail = [], skip = 0, priorBuffer;
-    return (segments, { probs, frames }) => {
-        // Shared scores arrive in new wrappers over the same committed data.
-        // A replacement non-streaming result or inserted ASR chunk invalidates the cache.
-        if ((priorBuffer instanceof ArrayBuffer && priorBuffer !== probs.buffer) ||
-            previous.some((s, i) => s !== segments[i])) {
+    let previous = [], closed = [], tail = [], skip = 0, prior, legacy = false;
+    return (segments, { probs, frames, scoreStream }) => {
+        function fullJoin() {
+            const words = segments.flatMap(s => s.words || []);
+            const { turns } = combineTranscript(words, { probs, frames, unresolved: [] });
+            return { turns, unchanged: 0 };
+        }
+        if (legacy) return fullJoin();
+        // Structured cloning creates a new wrapper on each shared-buffer
+        // message. Only a single diarizer pass guarantees immutable frames.
+        const source = scoreStream ?? probs.buffer;
+        if (prior && (prior.source !== source || prior.offset !== probs.byteOffset ||
+            frames < prior.frames || previous.some((s, i) => !matchesChunk(s, segments[i])))) {
             previous = [];
             closed = [];
             tail = [];
             skip = 0;
         }
-        const words = tail.concat(segments.slice(previous.length).flatMap(s => s.words || []));
+        const added = segments.slice(previous.length);
+        const words = tail.concat(added.flatMap(s => s.words || []));
         // Include a guard frame for decimal timestamp parsing and point words.
         let first = frames, last = 0;
         for (const w of words) {
@@ -123,15 +142,23 @@ export function prefixTranscript() {
             probs: probs.subarray(first * NUM_SPEAKERS, last * NUM_SPEAKERS),
             frames: last - first, unresolved: [],
         }, {}, { frame_offset: first, skip_words: skip });
-        if (!result?.resume) throw new Error("Prefix alignment unavailable");
+        // A cached older WASM ignores window offsets. Discard its result
+        // and keep preparing complete batches via the original full join.
+        if (!result?.resume) {
+            legacy = true;
+            return fullJoin();
+        }
         const { keep_turns, from_word, skip_words } = result.resume;
         const unchanged = closed.length;
         const turns = closed.concat(result.turns);
         closed = turns.slice(0, unchanged + keep_turns);
         tail = words.slice(from_word);
         skip = skip_words;
-        previous = segments.slice();
-        priorBuffer = probs.buffer;
+        for (const segment of added) {
+            const words = (segment.words ?? []).map(({ text, before, start, end }) => ({ text, before, start, end }));
+            previous.push({ segment, words });
+        }
+        prior = { source, offset: probs.byteOffset, frames };
         return { turns, unchanged };
     };
 }
