@@ -1,12 +1,14 @@
 // No server, user profile, network services or model downloads required.
 const assert = require("node:assert/strict");
 const path = require("node:path");
-const { chromium } = require(process.env.PW || "playwright");
+const { chromium, firefox } = require(process.env.PW || "playwright");
+const engine = process.argv.includes("--firefox") ? firefox : chromium;
 
 async function fixture(browser) {
-    const page = await browser.newPage();
+    const context = await browser.newContext();
+    const page = await context.newPage();
     const root = path.resolve("web");
-    await page.route("**/*", route => {
+    await context.route("**/*", route => {
         const url = new URL(route.request().url());
         if (url.origin !== "http://localhost") return route.abort();
         if (url.pathname === "/") return route.fulfill({ contentType: "text/html", body: `
@@ -25,7 +27,8 @@ async function seed({ version = 2, size, art }) {
         const req = indexedDB.open("podcast-transcriber", version);
         req.onupgradeneeded = () => {
             for (const name of ["recent", "positions", "results", "audio"]) req.result.createObjectStore(name);
-            if (version === 2) req.result.createObjectStore("edits");
+            if (version >= 2) req.result.createObjectStore("edits");
+            if (version === 3) req.transaction.objectStore("recent").createIndex("processedAt", "processedAt");
         };
         req.onsuccess = () => resolve(req.result);
         req.onerror = () => reject(req.error);
@@ -58,7 +61,7 @@ async function seed({ version = 2, size, art }) {
         if (!size) {
             tx.objectStore("results").put({ chapters: [] }, "a");
             tx.objectStore("audio").put(new Blob(["test"]), "a");
-            if (version === 2) tx.objectStore("edits").put({ processedAt: 1, changes: ["test"] }, "a");
+            if (version >= 2) tx.objectStore("edits").put({ processedAt: 1, changes: ["test"] }, "a");
         }
         await new Promise((resolve, reject) => {
             tx.oncomplete = resolve;
@@ -111,13 +114,16 @@ async function start(page) {
 }
 
 async function regression(browser) {
-    for (const version of [1, 2]) {
+    for (const version of [1, 2, 3]) {
         const page = await fixture(browser);
         const errors = [];
         page.on("pageerror", e => errors.push(e.message));
         await page.evaluate(seed, { version, art: true });
+        const first = await start(page);
+        assert.deepEqual(first.reads, { order: 1, recent: 18, positions: 5 });
+        await page.context().setOffline(false);
         const { reads } = await start(page);
-        assert.deepEqual(reads, { keys: 13, recent: 5, positions: 5 });
+        assert.deepEqual(reads, { order: 1, recent: 5, positions: 5 });
         const titles = () => page.locator(".replay b").allTextContents();
         const order = [..."mbcdefghijkla"];
         assert.deepEqual(await titles(), order.slice(0, 5));
@@ -129,7 +135,7 @@ async function regression(browser) {
             const all = await lib.recentEpisodes();
             return [row.position, data.chapters, await file.text(), changes, all.map(r => r.id),
                 all.every(r => recent.has(r.id)), recent.has("unknown")];
-        }), [45, [], "test", version === 2 ? ["test"] : undefined, order, true, false]);
+        }), [45, [], "test", version >= 2 ? ["test"] : undefined, order, true, false]);
 
         // Interrupt a read after it has started. Keep the old list and allow a retry.
         const more = () => page.locator("#more-recent").evaluate(button => button.onclick());
@@ -137,6 +143,8 @@ async function regression(browser) {
             const get = IDBObjectStore.prototype.get;
             IDBObjectStore.prototype.get = function (...args) {
                 const req = get.apply(this, args);
+                // Abort during a position read, after the order lookup queued the page.
+                if (this.name !== "positions") return req;
                 IDBObjectStore.prototype.get = get;
                 req.addEventListener("success", () => this.transaction.abort());
                 return req;
@@ -162,6 +170,40 @@ async function regression(browser) {
         assert.equal(await page.locator(".replay strong").first().textContent(), "Play");
         assert.equal(await page.locator(".transcribe").textContent(), "Transcribe");
         assert.equal(await page.evaluate(() => recent.has("a")), false);
+        // A separate connection can insert a tie and replace a row out of order.
+        await page.context().setOffline(false);
+        const other = await page.context().newPage();
+        await other.goto("http://localhost/");
+        await other.evaluate(async () => {
+            const api = await import("./library.js");
+            const save = (id, processedAt) => api.saveEpisode({ id, processedAt, title: id },
+                {}, new Blob([id]));
+            await save("cc", 2);
+            await save("l", 1);
+            await api.removeEpisode("g");
+        });
+        await Promise.all([page, other].map((tab, i) => tab.evaluate(async i => {
+            const api = await import("./library.js");
+            const id = "new" + i;
+            await api.saveEpisode({ id, title: id, processedAt: 6 }, {}, new Blob([id]));
+        }, i)));
+        await other.close();
+        await page.evaluate(() => recent.refresh());
+        assert.deepEqual(await titles(), ["new0", "new1", "m", "b", "c", "cc", ..."defhijkl"]);
+        assert.deepEqual(await page.evaluate(async () => {
+            const put = IDBObjectStore.prototype.put;
+            IDBObjectStore.prototype.put = function (...args) {
+                const req = put.apply(this, args);
+                if (this.name === "order") this.transaction.abort();
+                return req;
+            };
+            let aborted = false;
+            try { await lib.removeEpisode("m"); } catch { aborted = true; }
+            IDBObjectStore.prototype.put = put;
+            const { rows, ids } = await lib.recentPage(20);
+            return [aborted, ids.has("m"), rows[0].id, rows.map(row => row.id).join(",") ===
+                (await lib.recentEpisodes()).map(row => row.id).join(",")];
+        }), [true, true, "new0", true]);
         assert.deepEqual(errors, []);
         await page.context().close();
     }
@@ -169,12 +211,14 @@ async function regression(browser) {
     const page = await fixture(browser);
     await page.evaluate(seed, { size: 1 });
     await page.addInitScript(() => {
-        const createIndex = IDBObjectStore.prototype.createIndex;
-        IDBObjectStore.prototype.createIndex = function (...args) {
-            const index = createIndex.apply(this, args);
-            IDBObjectStore.prototype.createIndex = createIndex;
-            this.transaction.abort();
-            return index;
+        const put = IDBObjectStore.prototype.put;
+        IDBObjectStore.prototype.put = function (...args) {
+            const request = put.apply(this, args);
+            if (this.name === "order") {
+                IDBObjectStore.prototype.put = put;
+                this.transaction.abort();
+            }
+            return request;
         };
     });
     await assert.rejects(start(page), /Browser storage unavailable/);
@@ -186,12 +230,19 @@ async function regression(browser) {
 }
 
 async function benchmark(browser) {
-    console.log("Chromium", browser.version(), "offline, times in ms");
-    for (const [size, art, rate] of [[5,1,1], [50,1,1], [500,1,1], [2000,1,1], [2000,1,4], [10000,0,4]]) {
+    console.log(engine.name(), browser.version(), "offline, times in ms");
+    const slow = engine === chromium ? 4 : 1;
+    let cases = [[5, 1, 1], [50, 1, 1], [500, 1, 1], [2000, 1, 1], [10000, 0, slow]];
+    if (engine === chromium) cases.push([2000, 1, 4]);
+    if (process.argv.includes("--large")) cases = Array(3).fill([10000, 0, slow]);
+    if (process.argv.includes("--art")) cases = Array(3).fill([2000, 1, slow]);
+    for (const [size, art, rate] of cases) {
         const page = await fixture(browser);
         const bytes = await page.evaluate(seed, { size, art });
-        const session = await page.context().newCDPSession(page);
-        await session.send("Emulation.setCPUThrottlingRate", { rate });
+        if (rate > 1) {
+            const session = await page.context().newCDPSession(page);
+            await session.send("Emulation.setCPUThrottlingRate", { rate });
+        }
         const first = await start(page);
         await page.context().setOffline(false);
         const cold = await start(page);
@@ -207,14 +258,29 @@ async function benchmark(browser) {
         assert.equal(await page.locator(".replay").count(), 5);
         assert.equal(await page.locator(".replay strong").first().textContent(), "Resume 0:00:45");
         assert.ok(await page.evaluate(i => recent.has(String(i).padStart(64, "0")), size - 1));
+        // Include the write cost of keeping the ordering data up to date.
+        const writes = await page.evaluate(async () => {
+            const saves = [], deletes = [];
+            const row = { id: "new", processedAt: Date.now(), title: "New", duration: 100, size: 1 };
+            for (let i = 0; i < 7; i++) {
+                const t = performance.now();
+                await lib.saveEpisode(row, {}, new Blob(["x"]));
+                const saved = performance.now();
+                await lib.removeEpisode(row.id);
+                saves.push(saved - t);
+                deletes.push(performance.now() - saved);
+            }
+            const median = values => values.sort((a, b) => a - b)[3];
+            return { save: median(saves), remove: median(deletes) };
+        });
         console.log(JSON.stringify({ size, bytes, rate, first: first.elapsed, upgrade: first.upgrade,
-            cold: cold.elapsed, warm, reads: cold.reads }, (_, v) => typeof v === "number" ? +v.toFixed(1) : v));
+            cold: cold.elapsed, warm, ...writes, reads: cold.reads }, (_, v) => typeof v === "number" ? +v.toFixed(1) : v));
         await page.context().close();
     }
 }
 
 (async () => {
-    const browser = await chromium.launch({ channel: process.env.PW_CHANNEL });
+    const browser = await engine.launch(engine === chromium ? { channel: process.env.PW_CHANNEL } : {});
     try {
         if (process.argv.includes("--bench")) await benchmark(browser);
         else await regression(browser);
