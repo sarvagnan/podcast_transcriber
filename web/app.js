@@ -1241,40 +1241,102 @@ if (localServer) window.__runSample = async (slug, { enableLlm = true, enableCha
     return window.__podcastBench;
 };
 
-async function loadAvailableSamples(openId) {
-    try {
-        const resp = await fetch("/api/samples");
-        if (!resp.ok) throw new Error("Could not load the local library.");
-        const samples = await resp.json();
-        if (!Array.isArray(samples)) throw new Error("Invalid library response.");
-        if (openId && !samples.some(s => s.slug === openId && s.ready)) throw new Error("Episode unavailable.");
-        if (!samples.length) return;
-        const sel = $("sample-select");
-        sel.replaceChildren();
-        for (const s of samples) {
-            const opt = document.createElement("option");
-            opt.value = s.slug;
-            opt.textContent = s.label;
-            opt.dataset.ready = String(s.ready);
-            sel.appendChild(opt);
-        }
-        $("sample-controls").hidden = false;
-        sel.onchange = () => {
-            $("open-saved").hidden = sel.selectedOptions[0]?.dataset.ready !== "true";
-        };
-        const selected = openId || new URLSearchParams(location.search).get("episode");
-        if ((openId || !$("run-btn").disabled) && selected && samples.some(s => s.slug === selected && s.ready)) {
-            sel.value = selected;
-            await openSaved(selected);
-        }
-        sel.onchange();
-    } catch {
-        if (openId) inputMessage("Episode saved. Reload the local player to open it.");
+function setupLocalLibrary() {
+    const controls = $("sample-controls"), select = $("sample-select");
+    const status = $("sample-status"), retry = $("retry-samples");
+    const urlEpisode = () => new URLSearchParams(location.search).get("episode");
+    let selected, summaryRequest, listRequest;
+
+    async function fetchSamples(query, signal) {
+        const timeout = AbortSignal.timeout(query ? 15000 : 60000);
+        const response = await fetch("/api/samples" + query, {
+            signal: AbortSignal.any?.([signal, timeout]) ?? signal,
+        });
+        if (!response.ok) throw new Error();
+        return response.json();
     }
+
+    select.onchange = () => {
+        selected = select.value;
+        $("open-saved").hidden = select.selectedOptions[0]?.dataset.ready !== "true";
+    };
+
+    function listState(message, failed = false) {
+        status.hidden = !message;
+        status.textContent = message;
+        retry.hidden = !failed;
+        select.hidden = $("load-sample-btn").hidden = !!message;
+        if (message) {
+            select.replaceChildren();
+            $("open-saved").hidden = true;
+        }
+    }
+
+    async function loadList() {
+        listRequest?.abort();
+        listState("Loading local episodes…");
+        if (!controls.open) return;
+        listRequest = new AbortController();
+        const { signal } = listRequest;
+        try {
+            const samples = await fetchSamples("", signal);
+            if (signal.aborted || !controls.open) return;
+            if (!Array.isArray(samples)) throw new Error();
+            if (!samples.length) return listState("No local episodes found.", true);
+
+            const options = document.createDocumentFragment();
+            for (const sample of samples) {
+                if (!sample.slug || typeof sample.slug !== "string") throw new Error();
+                const option = new Option(sample.label, sample.slug);
+                option.dataset.ready = String(sample.ready);
+                option.selected = sample.slug === selected;
+                options.append(option);
+            }
+            select.replaceChildren(options);
+            listState("");
+            select.onchange();
+        } catch {
+            if (!signal.aborted) listState("Could not load the local library.", true);
+        }
+    }
+    controls.ontoggle = retry.onclick = loadList;
+
+    return async function refresh(openId) {
+        // Native completion supersedes both startup and any pre-save listing.
+        summaryRequest?.abort();
+        listRequest?.abort();
+        summaryRequest = new AbortController();
+        const { signal } = summaryRequest;
+        const requested = openId || urlEpisode() || "";
+        if (openId) selected = openId;
+        if (controls.open) listState("Loading local episodes…");
+        try {
+            const data = await fetchSamples("?summary=" + encodeURIComponent(requested), signal);
+            if (signal.aborted) return;
+            // Older servers ignore the query and return the full array.
+            const { available, ready } = Array.isArray(data)
+                ? { available: !!data.length, ready: data.some(s => s.slug === requested && s.ready) }
+                : data;
+            if (typeof available !== "boolean" || typeof ready !== "boolean" || (openId && !ready)) {
+                throw new Error();
+            }
+            controls.hidden = !available;
+            const autoOpen = requested && ready && (openId || (!$("run-btn").disabled && requested === urlEpisode()));
+            if (autoOpen) selected = requested;
+            if (controls.open && available) loadList();
+            if (autoOpen) await openSaved(requested);
+        } catch {
+            if (signal.aborted || !openId) return;
+            inputMessage("Episode saved. Reload the local player to open it.");
+            controls.hidden = false;
+            if (controls.open) loadList();
+        }
+    };
 }
 
 detectEnv();
 if (localServer) {
+    const loadAvailableSamples = setupLocalLibrary();
     try {
         const response = await fetch("/api/native", { cache: "no-store" });
         const config = response.ok && await response.json();

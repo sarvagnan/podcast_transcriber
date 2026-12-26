@@ -17,6 +17,7 @@ import http.client
 import ipaddress
 import json
 import mimetypes
+import os
 import posixpath
 import re
 import socket
@@ -38,6 +39,30 @@ from pipeline.native_jobs import NativeError, NativeJobs, native_episode, read_c
 WEB_DIR = REPO_ROOT / "web"
 SAMPLES_DIR = REPO_ROOT / "runs" / "podcasts"
 NATIVE_ID = re.compile(r"native-[0-9a-f]{32}")
+
+
+def sample_ready(directory):
+    transcript = "combined.json" if NATIVE_ID.fullmatch(directory.name) else "corrected.json"
+    return all((directory / "base" / file).is_file() for file in (transcript, "chapters.json"))
+
+
+def sample_summary(slug):
+    available = ready = False
+    if SAMPLES_DIR.is_dir():
+        # Match actual entry names, never build a filesystem path from the query.
+        with os.scandir(SAMPLES_DIR) as entries:
+            for entry in entries:
+                if available and entry.name != slug:
+                    continue
+                directory = Path(entry.path)
+                if not directory.is_dir() or not (directory / "episode.mp3").is_file():
+                    continue
+                available = True
+                if not slug or entry.name == slug:
+                    # Linked audio folders are listed, but saved_episode rejects aliases.
+                    ready = bool(slug) and not entry.is_symlink() and sample_ready(directory)
+                    break
+    return {"available": available, "ready": ready}
 
 
 def saved_episode(slug):
@@ -405,6 +430,9 @@ class Handler(SimpleHTTPRequestHandler):
                     data.setdefault("warnings", []).append("Could not load edits. Showing the original episode.")
             return self._send_json(200, data)
         if clean == "/api/samples":
+            query = parse_qs(parts.query, keep_blank_values=True)
+            if "summary" in query:
+                return self._send_json(200, sample_summary(query["summary"][0]))
             samples = []
             if SAMPLES_DIR.is_dir():
                 for d in sorted(SAMPLES_DIR.iterdir()):
@@ -424,8 +452,7 @@ class Handler(SimpleHTTPRequestHandler):
                             label = f"{title} ({dur_str})" if dur > 0 else title
                         except Exception:
                             pass
-                    transcript = "combined.json" if NATIVE_ID.fullmatch(d.name) else "corrected.json"
-                    ready = all((d / "base" / file).is_file() for file in (transcript, "chapters.json"))
+                    ready = sample_ready(d)
                     samples.append({"slug": d.name, "label": label, "duration": dur, "ready": ready})
                 samples.sort(key=lambda x: x["duration"])
             body = json.dumps(samples).encode("utf-8")
