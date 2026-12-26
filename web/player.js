@@ -340,6 +340,10 @@ export function createPlayer(root, onTools, onEdit) {
         if (e.key === ' ') { e.preventDefault(); btn('play').click(); }
     });
 
+    function showCount() {
+        $('.matches span').textContent = hits.length ? (hit+1) + '/' + hits.length : 'No matches';
+        btn('up').disabled = btn('down').disabled = !hits.length;
+    }
     function showHit(step) {
         if (hits.length) {
             hits[hit]?.classList.remove('selected');
@@ -347,42 +351,75 @@ export function createPlayer(root, onTools, onEdit) {
             hits[hit].classList.add('selected');
             reveal(hits[hit], reader, true);
         }
-        $('.matches span').textContent = hits.length ? (hit+1) + '/' + hits.length : 'No matches';
-        btn('up').disabled = btn('down').disabled = !hits.length;
+        showCount();
+    }
+
+    const precedes = (a, b) => a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING;
+    let searchState = null;
+    function scan(first, labels) {
+        const { q, starts } = searchState;
+        let text = searchState.tail;
+        // Retained offsets refer to the last few entries before this batch.
+        const base = first - starts.length;
+        for (let i = first; i < entries.length; i++) {
+            const { before, el } = entries[i];
+            if (text && before) text += ' ';
+            starts.push(text.length);
+            text += el.textContent.toLowerCase().replace(/\s+/g, ' ');
+        }
+        const added = [];
+        let i = 0, end = 0;
+        for (let pos = text.indexOf(q); pos >= 0; pos = text.indexOf(q, pos+q.length)) {
+            while (i + 1 < starts.length && starts[i + 1] <= pos) i++;
+            added.push(entries[base + i].el);
+            end = pos + q.length;
+            for (let j = i; j < starts.length && starts[j] < end; j++)
+                entries[base + j].el.classList.add('match');
+        }
+        // Only an unmatched suffix shorter than q can start a future hit.
+        // Keep its word offsets, even if the suffix begins mid-word.
+        const cut = Math.max(end, text.length - q.length + 1);
+        while (i + 1 < starts.length && starts[i + 1] <= cut) i++;
+        searchState.tail = text.slice(cut);
+        searchState.starts = searchState.tail ? starts.slice(i).map(start => start - cut) : [];
+
+        const wordHits = added.length;
+        for (const label of labels) {
+            if (label.title.toLowerCase().includes(q)) {
+                label.classList.add("match");
+                added.push(label);
+            }
+        }
+        if (wordHits && added.length > wordHits)
+            added.sort((a, b) => precedes(a, b) ? -1 : 1);
+        return added;
+    }
+    function extendSearch(first, labels) {
+        const added = scan(first, labels);
+        if (!added.length) return;
+        // Only the first hit can span the boundary and precede old speaker hits.
+        let at = hits.length;
+        while (at && precedes(added[0], hits[at-1])) at--;
+        if (at < hits.length) {
+            hits.splice(at, 0, added.shift());
+            if (at <= hit) hit++;
+        }
+        for (const el of added) hits.push(el);
+        if (hit < 0) showHit(1);
+        else showCount();
     }
     function find(keep = null) {
         for (const el of reader.querySelectorAll('.match')) el.classList.remove('match','selected');
         const q = search.value.trim().toLowerCase().replace(/\s+/g, ' ');
         hits = [];
         hit = -1;
+        searchState = q ? { q, tail: '', starts: [] } : null;
         if (q && matches.hidden) resumeFollow = follow;
         if (!q && !matches.hidden && resumeFollow) following(true);
         matches.hidden = !q;
         if (!q) return;
         following(false);
-        let text = '';
-        const starts = entries.map(({ before, el }) => {
-            if (text && before) text += ' ';
-            const start = text.length;
-            text += el.textContent.toLowerCase().replace(/\s+/g, ' ');
-            return start;
-        });
-        let i = 0;
-        for (let pos = text.indexOf(q); pos >= 0; pos = text.indexOf(q, pos+q.length)) {
-            while (i + 1 < entries.length && starts[i + 1] <= pos) i++;
-            hits.push(entries[i].el);
-            for (let j = i; j < entries.length && starts[j] < pos + q.length; j++)
-                entries[j].el.classList.add('match');
-        }
-        for (const label of reader.querySelectorAll(".voice")) {
-            if (label.title.toLowerCase().includes(q)) {
-                label.classList.add("match");
-                hits.push(label);
-            }
-        }
-        if (hits.some(el => el.classList.contains("voice"))) {
-            hits.sort((a, b) => a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1);
-        }
+        hits = scan(0, reader.querySelectorAll('.voice'));
         const previous = hits.indexOf(keep);
         if (previous >= 0) hit = previous - 1;
         showHit(1);
@@ -435,6 +472,7 @@ export function createPlayer(root, onTools, onEdit) {
     }
 
     function appendTurns(turns) {
+        const first = entries.length;
         const frag = document.createDocumentFragment();
         for (const [index, t] of turns.entries()) {
             if (!t.words?.length) continue;
@@ -470,8 +508,10 @@ export function createPlayer(root, onTools, onEdit) {
                 count++;
             }
         }
+        const labels = searchState && first ? frag.querySelectorAll('.voice') : null;
         reader.append(frag);
-        if (search.value) find();
+        if (labels) extendSearch(first, labels);
+        else if (searchState) find();
         sync();
     }
     reader.onclick = e => {
@@ -545,6 +585,7 @@ export function createPlayer(root, onTools, onEdit) {
         $('.track-text b').textContent = data.title;
         status();
         search.value = '';
+        searchState = null;
         matches.hidden = true;
         hits = [];
         audio.src = data.src;
@@ -590,7 +631,10 @@ export function createPlayer(root, onTools, onEdit) {
             }
             if (search.value) find(hits[hit]);
         },
-        append(turn) { reader.querySelector('.empty')?.remove(); appendTurns([turn]); },
+        append(turn) {
+            if (reader.firstElementChild?.classList.contains('empty')) reader.firstElementChild.remove();
+            appendTurns([turn]);
+        },
         pause() { audio.pause(); },
         refresh() { sync(true); }
     };
