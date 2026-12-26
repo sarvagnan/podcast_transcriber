@@ -225,7 +225,9 @@ const player = createPlayer($("player"), () => {
         state.context = null;
         setBusy(false);
         $("sample-controls").open = true;
-        $("open-saved").focus();
+        // An on-demand library may still be fetching the selected episode.
+        const open = $("open-saved");
+        (open.hidden ? $("sample-controls").querySelector("summary") : open).focus();
         return;
     }
     $("return-player").focus();
