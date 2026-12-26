@@ -15,7 +15,7 @@ import { canOverlapSpeech, desktopWithoutHints } from "./asr/desktop.js";
 import { playFileClip } from "./audio.js";
 import { SAMPLE_RATE } from "./asr/features.js";
 import { LANGUAGES } from "./asr/modelstore.js";
-import { combineTranscript, speakerStalls, speechPrefix, UNKNOWN } from "./combine.js";
+import { combineTranscript, prefixTranscript, speakerStalls, speechPrefix, UNKNOWN } from "./combine.js";
 import { profileAsr, profileSpeechOverlap } from "./asr/profile.js";
 import { benchmarkReadback, DEFAULT_BATCH, SLOW_BATCH } from "./asr/readback.js";
 import { fmtTime, parseRssXml } from "./rss.js";
@@ -925,20 +925,20 @@ async function runPipeline(cover = "", { id = null, optimizeStep = false, autoDi
 
         const webLLM = modelId.startsWith("webllm:");
         let stalled = false, namingReady;
+        const joinPrefix = prefixTranscript();
         const prefix = speechPrefix((segments, seconds, separated) => {
             const canName = wantSpeakerId && !naming && webLLM;
             const remaining = dec.duration - seconds;
             if (stalled || dec.duration < 900 || seconds >= dec.duration ||
                 (!embeddings && remaining < 90) || !(wantEmbeddings || canName)) return;
             try {
-                const words = segments.flatMap(s => s.words || []);
-                if (!bench.stages.overlap && speakerStalls(words, separated).length) {
+                if (!bench.stages.overlap && speakerStalls(segments.flatMap(s => s.words || []), separated).length) {
                     stalled = true;
                     return;
                 }
-                const { turns } = combineTranscript(words, { ...separated, unresolved: [] });
+                const { turns, unchanged } = joinPrefix(segments, separated);
                 bench.stages.overlap ??= { startMs: Math.round(performance.now() - tTotal0), seconds };
-                if (embeddings) embeddings.update(turns);
+                if (embeddings) embeddings.update(turns, unchanged);
                 else if (wantEmbeddings) embeddings = startChapterEmbeddings(turns, log, new Map([[UNKNOWN, { name: "Unknown speaker" }]]));
                 const startNaming = canName && turns.length > 20 && remaining >= 90;
                 if (startNaming) {

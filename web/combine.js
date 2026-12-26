@@ -8,7 +8,7 @@ const FRAME_SEC = 0.01;
 export const UNKNOWN = -1;
 
 // Either speech task can lead. Only send complete transcription chunks covered
-// by committed speaker scores. Throttle the repeated full-prefix joins.
+// by committed speaker scores. Keep the first prompt and batch cadence fixed.
 export function speechPrefix(onPrefix) {
     let segments = [], scores, next = 480;
     function advance() {
@@ -59,7 +59,7 @@ export function validRecovery(words, original, fresh, regions) {
     return !!res?.valid;
 }
 
-export function combineTranscript(words, diarResult, { minProb = 0.3, maxFlipRun = 2 } = {}) {
+function align(words, diarResult, { minProb = 0.3, maxFlipRun = 2 } = {}, window) {
     const { probs, frames } = diarResult;
     const payload = {
         words: (words || []).map((w) => ({
@@ -78,13 +78,60 @@ export function combineTranscript(words, diarResult, { minProb = 0.3, maxFlipRun
         max_turn_gap: 2.5,
         strip_closing_quotes: true,
         legacy: false,
+        window,
         ...(diarResult.unresolved !== undefined ? { unresolved: diarResult.unresolved } : {}),
     };
-    const res = callJsonF32("pc_combine_transcript_json", payload, probs);
+    return callJsonF32("pc_combine_transcript_json", payload, probs);
+}
+
+export function combineTranscript(words, diarResult, options) {
+    const res = align(words, diarResult, options);
     return {
         turns: res?.turns || [],
         wordCount: res?.wordCount ?? 0,
         lowConfCount: res?.lowConfCount ?? 0,
         smoothed: res?.smoothed ?? 0,
+    };
+}
+
+// Committed score frames and published ASR chunks are immutable. Keep closed
+// turns, but recompute the open turn and its alignment context on each update.
+// The final join (including any speaker recovery) always uses combineTranscript.
+export function prefixTranscript() {
+    let previous = [], closed = [], tail = [], skip = 0, priorBuffer;
+    return (segments, { probs, frames }) => {
+        // Shared scores arrive in new wrappers over the same committed data.
+        // A replacement non-streaming result or inserted ASR chunk invalidates the cache.
+        if ((priorBuffer instanceof ArrayBuffer && priorBuffer !== probs.buffer) ||
+            previous.some((s, i) => s !== segments[i])) {
+            previous = [];
+            closed = [];
+            tail = [];
+            skip = 0;
+        }
+        const words = tail.concat(segments.slice(previous.length).flatMap(s => s.words || []));
+        // Include a guard frame for decimal timestamp parsing and point words.
+        let first = frames, last = 0;
+        for (const w of words) {
+            const start = Number(w.start || 0);
+            first = Math.min(first, Math.floor(start / FRAME_SEC) - 1);
+            last = Math.max(last, Math.ceil(Math.max(start, w.end || 0) / FRAME_SEC) + 2);
+        }
+        first = Math.max(0, first);
+        last = Math.min(frames, Math.max(first, last));
+        const result = align(words, {
+            probs: probs.subarray(first * NUM_SPEAKERS, last * NUM_SPEAKERS),
+            frames: last - first, unresolved: [],
+        }, {}, { frame_offset: first, skip_words: skip });
+        if (!result?.resume) throw new Error("Prefix alignment unavailable");
+        const { keep_turns, from_word, skip_words } = result.resume;
+        const unchanged = closed.length;
+        const turns = closed.concat(result.turns);
+        closed = turns.slice(0, unchanged + keep_turns);
+        tail = words.slice(from_word);
+        skip = skip_words;
+        previous = segments.slice();
+        priorBuffer = probs.buffer;
+        return { turns, unchanged };
     };
 }
