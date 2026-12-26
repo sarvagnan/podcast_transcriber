@@ -241,6 +241,9 @@ test("feed startup stays within budget and workers avoid top-level-await core_wa
     const startup = [...modules];
     assert.ok(!startup.some(url => url.endsWith("/core_wasm.js")), "feed setup must work without the processing core");
     assert.ok(!startup.some(url => url.endsWith("/asr/modelstore.js")), "language selection must not load model storage");
+    for (const module of ["player.js", "details.js", "exports.js"]) {
+        assert.ok(!startup.some(url => url.endsWith("/" + module)), `cold feed must not fetch ${module}`);
+    }
     const inline = [...html.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/g)]
         .reduce((sum, match) => sum + Buffer.byteLength(match[1]), 0);
     const bytes = startup.reduce((sum, url) => sum + readFileSync(new URL(url)).length, inline);

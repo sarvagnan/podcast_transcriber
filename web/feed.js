@@ -118,7 +118,8 @@ export function setupFeed({ setBusy, transcribe, recent, play }) {
             row.querySelector("small").textContent = [dateLabel(ep.pub_date), duration(ep.duration), language].filter(Boolean).join(" · ");
             row.disabled = true;
             ep.key ??= episodeId(feed.url, ep).catch(() => null);
-            Promise.all([recent.ready, ep.key]).then(([, id]) => {
+            Promise.all([recent.ready, ep.key]).then(async ([, id]) => {
+                if (recent.has(id)) await recent.playable;
                 ep.id = id;
                 if (id) row.dataset.id = id;
                 if (recent.has(id)) row.querySelector(".transcribe").firstChild.data = "Play";

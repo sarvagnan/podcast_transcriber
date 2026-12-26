@@ -1,17 +1,24 @@
 // Exercise the real module graph, including an unavailable processing core.
 const assert = require("node:assert/strict");
-const { chromium } = require(process.env.PW || "playwright");
+const { chromium, firefox, webkit } = require(process.env.PW || "playwright");
 
 (async () => {
     const base = new URL(process.argv[2] || "http://127.0.0.1:8765/");
     assert.ok(["localhost", "127.0.0.1"].includes(base.hostname) && base.pathname === "/");
-    const browser = await chromium.launch({ channel: process.env.PW_CHANNEL, args: ["--disable-gpu", "--disable-webgpu"] });
+    // WebKit needs a disposable disk-backed profile for IndexedDB audio Blobs.
+    const browser = process.argv.includes("--webkit") ? await webkit.launchPersistentContext("")
+        : process.argv.includes("--firefox") ? await firefox.launch({ firefoxUserPrefs: { "dom.webgpu.enabled": false } })
+        : await chromium.launch({ channel: process.env.PW_CHANNEL, args: ["--disable-gpu", "--disable-webgpu"] });
     try {
         const page = await browser.newPage();
         await page.addInitScript(() => { delete Navigator.prototype.gpu; });
         page.setDefaultTimeout(15000);
-        const errors = [], requests = [];
+        const errors = [], requests = [], playback = [];
         page.on("pageerror", error => errors.push(error.message));
+        page.on("request", request => {
+            const { pathname } = new URL(request.url());
+            if (["/player.js", "/details.js", "/exports.js"].includes(pathname)) playback.push(pathname);
+        });
         const wav = Buffer.alloc(8044, 128);
         wav.write("RIFF");
         wav.write("WAVEfmt ", 8);
@@ -76,8 +83,10 @@ const { chromium } = require(process.env.PW || "playwright");
         assert.match(await page.textContent("#audio-label"), /early.wav/);
         await page.selectOption("#processor", "browser");
         assert.deepEqual(requests, ["rss"]);
+        assert.deepEqual(playback, [], "an empty library needs no player or export code");
         await page.click("#episode-list button");
         await page.locator("#player .notice").filter({ hasText: /reload the page/i }).waitFor();
+        assert.deepEqual(playback, ["/player.js"]);
         assert.deepEqual(requests, ["rss", "audio", "wasm"]);
         await page.click('[data-id="tools"]');
         await page.press("#rss-url", "Enter");
@@ -103,6 +112,18 @@ const { chromium } = require(process.env.PW || "playwright");
         await page.locator('[data-id="edit"]').waitFor();
         assert.equal(requests.filter(r => r === "wasm").length, 2);
 
+        // A failed player import can be retried without reloading the page.
+        tools = "normal";
+        playback.length = 0;
+        await page.route("**/player.js", route => route.abort(), { times: 1 });
+        await page.goto(new URL("?episode=local", base).href);
+        await page.locator("#input-message").filter({ hasText: /reload the page/i }).waitFor();
+        assert.equal(await page.isEnabled("#run-btn"), true);
+        await page.evaluate(() => { document.getElementById("sample-controls").open = true; });
+        await page.click("#open-saved");
+        await page.locator('[data-id="edit"]').waitFor();
+        assert.ok(playback.includes("/exports.js"));
+
         await page.evaluate(async bytes => {
             const { saveEpisode } = await import("./library.js");
             const file = new File([new Uint8Array(bytes)], "saved.wav", { type: "audio/wav" });
@@ -114,13 +135,33 @@ const { chromium } = require(process.env.PW || "playwright");
             }
         }, Array.from(wav));
         const replay = title => page.locator(".replay").filter({ hasText: title }).click();
-        await page.goto(base.href);
+        // A direct link and recent history can request playback concurrently.
+        await page.goto(new URL("?episode=local", base).href);
+        await page.locator('[data-id="edit"]').waitFor();
+        assert.equal(await page.textContent("#player h1"), "Local");
+        assert.equal(await page.locator("#player audio").count(), 1);
+        assert.equal(await page.locator('[data-id="export"]').count(), 1);
+        playback.length = 0;
+        const player = Promise.withResolvers();
+        await page.route("**/player.js", async route => {
+            await player.promise;
+            await route.continue();
+        }, { times: 1 });
+        const preparing = page.waitForRequest("**/player.js");
+        await page.goto(base.href, { waitUntil: "commit" });
+        await preparing;
+        await page.fill("#rss-url", "https://example.com/feed");
+        await page.press("#rss-url", "Enter");
+        await page.locator("#episode-list button:enabled").waitFor();
+        assert.equal(await page.locator(".replay").count(), 0);
+        player.resolve();
         await page.locator(".replay").first().waitFor();
+        assert.deepEqual(playback, ["/player.js"]);
         blockCore = true;
         await page.context().setOffline(true);
         await replay("First");
         await page.locator(".notice").filter({ hasText: /Audio only/ }).waitFor();
-        await page.waitForFunction(() => document.querySelector("audio").readyState > 0);
+        await page.waitForFunction(() => document.querySelector("audio").currentTime > 0);
         assert.equal(await page.locator(".reader .voice").count(), 0, "do not show a stale original over saved edits");
         await page.context().setOffline(false);
         blockCore = false;
@@ -148,7 +189,7 @@ const { chromium } = require(process.env.PW || "playwright");
         assert.equal(await page.textContent("#player h1"), "Second");
         assert.match(await page.textContent(".reader"), /Second/);
 
-        // Lose a dependency of episode_tools.js. Reopening the saved recording
+        // Lose the editor module. Reopening the saved recording
         // must recover the correction, without exposing the original in between.
         tools = "normal";
         await page.route("**/editor.js", route => route.abort(), { times: 1 });
@@ -211,11 +252,13 @@ const { chromium } = require(process.env.PW || "playwright");
         await page.locator('[data-id="edit"]').waitFor();
         assert.match(await page.textContent(".reader"), /Corrected/);
 
-        // Mixed deployments can serve the new entry point before the language list.
-        await page.route("**/asr/languages.js", route => route.abort());
-        await page.reload();
-        await page.locator("#input-message").filter({ hasText: /could not start the player/i }).waitFor();
         assert.deepEqual(errors, []);
+        // Simulate a mixed deployment on a fresh page. WebKit can reuse the
+        // previously loaded language module on reload without a request.
+        const fresh = await browser.newPage();
+        await fresh.route("**/asr/languages.js", route => route.abort());
+        await fresh.goto(base.href);
+        await fresh.locator("#input-message").filter({ hasText: /could not start the player/i }).waitFor();
         console.log("Early actions, native file, offline replay, stale modules and stalled import recovery passed");
     } finally { await browser.close(); }
 })().catch(error => { console.error(error); process.exitCode = 1; });
