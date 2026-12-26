@@ -718,7 +718,7 @@ async function loadSample(slug) {
 async function loadNano(asrDir, { autoQ4 = true }, bench, signal) {
     if (!signal) setStage("asr", 0.05, "Loading transcription model…");
     const tAsrLoad0 = performance.now();
-    const { Transcriber } = await import("./asr/asr.js");
+    const { Transcriber } = await loadModule("./asr/asr.js");
     const initialQ4 = q4Choice;
     const transcriber = await Transcriber.load({
         base: "./",
