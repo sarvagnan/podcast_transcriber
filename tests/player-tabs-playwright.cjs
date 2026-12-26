@@ -63,7 +63,8 @@ const read = file => fs.readFileSync(__dirname + "/../web/" + file, "utf8");
         await browse.click();
         assert.equal(await browse.getAttribute("aria-pressed"), "true");
         assert.equal(await search.count(), 0);
-        const retained = await page.locator(".transcript").evaluate(el => getComputedStyle(el).display !== "none");
+        const retainedNow = () => page.locator(".transcript").evaluate(el => getComputedStyle(el).display !== "none");
+        const retained = await retainedNow();
         assert.equal(await reader.evaluate(el => {
             el.focus();
             el.querySelector("button").focus();
@@ -77,22 +78,27 @@ const read = file => fs.readFileSync(__dirname + "/../web/" + file, "utf8");
         assert.ok(await chapters.first().isVisible());
         await page.setViewportSize({ width: 390, height: 800 });
         assert.equal(await search.count(), 0);
-        await chapters.nth(40).press("Enter");
-        assert.equal(await readTab.getAttribute("aria-pressed"), "true");
-        assert.equal(await page.locator(".now").getAttribute("data-at"), String(count * .32));
-        assert.ok(await visible(".now"));
-        assert.equal(await page.locator("[data-id=follow]").getAttribute("aria-pressed"), "true");
-        assert.equal(await page.locator(".selected").textContent(), "needle");
-        await browse.click();
-        assert.equal(await chapters.nth(40).getAttribute("aria-current"), "true");
-        await page.evaluate(() => {
-            const audio = document.querySelector("audio");
-            audio.currentTime = 4;
-            audio.onseeked();
-        });
-        await readTab.click();
-        assert.ok(await visible(".now"));
-        assert.equal(await page.locator(".now").getAttribute("data-at"), "4");
+        async function checkJumpAndFollow(expire) {
+            if (expire) await page.clock.fastForward(16000);
+            await chapters.nth(40).press("Enter");
+            assert.equal(await readTab.getAttribute("aria-pressed"), "true");
+            assert.equal(await page.locator(".now").getAttribute("data-at"), String(count * .32));
+            assert.ok(await visible(".now"));
+            assert.equal(await page.locator("[data-id=follow]").getAttribute("aria-pressed"), "true");
+            assert.equal(await page.locator(".selected").textContent(), "needle");
+            await browse.click();
+            assert.equal(await chapters.nth(40).getAttribute("aria-current"), "true");
+            if (expire) await page.clock.fastForward(16000);
+            await page.evaluate(() => {
+                const audio = document.querySelector("audio");
+                audio.currentTime = 4;
+                audio.onseeked();
+            });
+            await readTab.click();
+            assert.ok(await visible(".now"));
+            assert.equal(await page.locator(".now").getAttribute("data-at"), "4");
+        }
+        await checkJumpAndFollow(false);
         assert.deepEqual(errors, []);
         if (process.argv[2]) {
             const costs = await page.evaluate(async () => {
@@ -121,6 +127,31 @@ const read = file => fs.readFileSync(__dirname + "/../web/" + file, "utf8");
         const supported = await page.evaluate(() =>
             CSS.supports("interactivity: inert") && CSS.supports("content-visibility: hidden"));
         assert.equal(retained, supported, "Keep the layout in narrow desktop windows");
+        // Advance only after the benchmark so performance.now() stays real there.
+        await page.clock.install();
+        await search.fill("");
+        await search.fill("needle");
+        const beforeExpiry = await scroll();
+        await browse.click();
+        await page.clock.fastForward(10000);
+        await readTab.click();
+        await browse.click();
+        await page.clock.fastForward(6000);
+        assert.equal(await retainedNow(), supported, "A previous visit must not expire this one");
+        await chapters.nth(40).focus();
+        await page.clock.fastForward(10000);
+        assert.equal(await retainedNow(), false);
+        assert.equal(await search.count(), 0);
+        assert.ok(await chapters.nth(40).evaluate(el => el === document.activeElement));
+        await readTab.click();
+        assert.equal(await search.inputValue(), "needle");
+        assert.equal(await page.locator("[data-id=follow]").getAttribute("aria-pressed"), "false");
+        assert.ok(Math.abs(await scroll() - beforeExpiry) < 2 && await visible(".selected"));
+
+        await browse.click();
+        assert.equal(await retainedNow(), supported, "Restore fast switching after a long visit");
+        await checkJumpAndFollow(true);
+        assert.deepEqual(errors, []);
         await page.context().close();
         if (supported) {
             // Use small fixtures for the memory and input-device policy, even during benchmarks.
