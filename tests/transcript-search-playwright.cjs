@@ -29,22 +29,39 @@ async function regression(page) {
     const selected = () => page.locator(".reader .selected").textContent();
     await input.fill("i\u0307猫");
     assert.deepEqual(await marked(), ["İ", "猫"]);
-    // Another query must not read the transcript back out of the DOM.
-    const reads = await input.evaluate(box => {
-        const word = document.querySelector(".reader span[data-at]");
-        const text = word.textContent;
-        let reads = 0;
-        Object.defineProperty(word, "textContent", { configurable: true, get() { reads++; return text; } });
-        box.value = "a.*";
+    // Watch one word and title to distinguish reuse from a cold search.
+    const reads = value => input.evaluate((box, value) => {
+        const counts = {};
+        function watch(el, key) {
+            const saved = el[key];
+            counts[key] = 0;
+            Object.defineProperty(el, key, { configurable: true, get() { counts[key]++; return saved; } });
+            return () => { delete el[key]; };
+        }
+        const restoreWord = watch(document.querySelector(".reader span[data-at]"), "textContent");
+        const restoreTitle = watch(document.querySelector(".reader .voice"), "title");
+        box.value = value;
         box.dispatchEvent(new Event("input"));
-        delete word.textContent;
-        return reads;
-    });
-    assert.equal(reads, 0);
+        restoreWord();
+        restoreTitle();
+        return counts;
+    }, value);
+    assert.deepEqual(await reads("a.*"), { textContent: 0, title: 0 });
     assert.equal(await count(), "1/2");
     await input.press("Enter");
     assert.equal(await count(), "2/2");
     assert.deepEqual(await marked(), ["A.*A.*"]);
+    await page.evaluate(() => player.setSpeakerNames(new Map([[0, { name: "A.* King" }]])));
+    assert.equal(await count(), "3/4"); // Still the second occurrence in the same word.
+    await page.evaluate(() => player.setSpeakerNames(new Map([[0, { name: "Ada King" }]])));
+    assert.equal(await count(), "2/2");
+    for (const close of [() => input.press("Escape"), () => input.fill("   "),
+        () => page.getByRole("button", { name: "Clear search" }).click()]) {
+        await close();
+        assert.deepEqual(await marked(), []);
+        assert.deepEqual(await reads("a.*"), { textContent: 1, title: 1 });
+        assert.deepEqual(await reads("king"), { textContent: 0, title: 0 });
+    }
     await input.fill("  KING   new york ");
     assert.deepEqual(await marked(), ["King", "New   York"]);
     await input.fill("absent");
@@ -104,6 +121,19 @@ async function regression(page) {
     assert.equal(await count(), "No matches");
     await input.fill("tart");
     assert.deepEqual(await marked(), ["tart"]);
+
+    // Form restoration can change or clear the query without an input event.
+    await input.evaluate(el => { el.value = ""; });
+    await page.evaluate(() => player.setSpeakerNames(new Map()));
+    assert.deepEqual(await marked(), []);
+    assert.equal(await page.locator(".matches").isHidden(), true);
+    await input.fill("tart");
+    await input.evaluate(el => { el.value = ""; });
+    await page.evaluate(() => player.replacePassage(document.querySelector("article p"),
+        [{ start: 0, text: "pie" }]));
+    assert.equal(await page.locator(".matches").isHidden(), true);
+    await input.fill("pie");
+    assert.deepEqual(await marked(), ["pie"]);
 }
 
 // Time the actual inline player in a local export, including synchronous layout.
