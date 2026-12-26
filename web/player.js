@@ -51,6 +51,12 @@ export function speakerLabel(seen, id, name) {
 
 export function createPlayer(root, onTools, onEdit) {
     root.classList.add('episode-player');
+    // A long hidden transcript can retain 75 MiB. Without a memory hint, be
+    // conservative on touch devices while keeping narrow desktop windows fast.
+    const memory = navigator.deviceMemory;
+    root.classList.toggle('retain-transcript', memory == null
+        ? matchMedia('(pointer: fine) and (hover: hover)').matches
+        : memory >= 8);
     root.innerHTML = `
     <audio preload="auto"></audio>
     <header class="mast">
