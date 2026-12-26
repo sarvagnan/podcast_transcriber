@@ -2,31 +2,37 @@
 
 The first five cards used to load every saved episode's metadata, artwork and playback position. A version 3 prototype used a secondary index on `processedAt`. Firefox spent most of the first open populating that index.
 
-Version 4 reads the metadata in batches of up to 1,024 rows during upgrade. It retains IDs and timestamps between batches, sorts by descending timestamp and stores those parallel arrays in one record. Stable sorting preserves ascending ID order for ties. Each subsequent refresh checks the episode count and reads that record for feed membership, then only the visible metadata and positions. The full-library API is unchanged.
+## Compatible storage and rollback
 
-Saves and deletions update the order in the same transaction as the episode, including changes from other tabs. A change to membership or timestamp rewrites the compact record in proportion to library size. Replacing an episode at the same timestamp and deleting an absent episode skip that write. Playback position and edit writes never touch the record.
+Production databases stay at version 2. New installs use the same schema. The ordering cache lives under the array key `["recent-order"]` in `results`. Episode IDs are strings, so an episode cannot collide with this entry. The previous app reads only the result for a requested episode ID. It can continue reading and writing while the new code runs and after a full rollback.
 
-## Recovery and rollback
+The first cache fill reads metadata in batches of at most 1,024 rows under a write lock. Only IDs and timestamps remain between batches. A stable sort by descending timestamp preserves ascending ID order for ties. Each healthy refresh compares the complete set of episode keys against the cache and reads only visible metadata and positions. Checking all keys detects paired additions and removals by a legacy tab even when the count stays the same. The full-library API is unchanged.
 
-An interrupted upgrade rolls back. If an old tab blocks the upgrade, close other tabs running the app and reload. The rejected request aborts if it later gets the upgrade lock. Successful upgrades are one-way. A client requesting version 2 or 3 cannot reopen version 4.
+Current saves and deletions update this record atomically with the episode. A change to membership or timestamp rewrites the record in proportion to library size. Replacing at the same timestamp and deleting an absent episode skip that write. Position and edit writes leave the cache alone. Open tabs see changes on refresh.
 
-For a UI rollback, restore only `web/recent.js` from `9a9a071` and deploy it with the current `web/library.js`. Keep the v4 opener and atomic save and delete paths. This restores the full scan and its memory cost. If the storage code itself needs a fix, ship a compatible patch that still opens v4. Never delete the database to downgrade it.
+The reader checks array shape, sort order, duplicate IDs, membership and visible timestamps. It rebuilds a missing or inconsistent cache in a fresh transaction, then retries once. A failed repair or a second inconsistent snapshot falls back to the full reader. If an old client replaces a hidden episode at exactly the same ID without any membership change, its new date may go unnoticed until the row is requested or another change triggers a rebuild. Its recording, edits and playback data remain accessible by ID.
 
-The reader checks array shape, timestamps, sorting, duplicate IDs, row count and visible rows. A detected mismatch triggers a fresh scan under a write lock, then one retry. If writing the repair fails, the page uses the full-library reader. An out-of-band change that preserves count and only affects hidden IDs or dates can escape detection until the affected rows are requested. Application writes maintain both stores atomically. Other open tabs see changes on refresh.
+For a normal rollback, redeploy the previous version. No data conversion is necessary. A period on the old client can leave the unused cache behind. The next new client validates it on read. Version 1 still needs the existing upgrade to version 2. A blocked upgrade asks the user to close other app tabs and reload. If an earlier PR preview already upgraded a profile to version 3 or 4, the new code reopens that version in place. The old v2 opener still cannot downgrade those preview profiles. For those profiles roll back only `web/recent.js` and retain the compatible `web/library.js`. Never delete the database to downgrade it.
 
 ## Reproduce
 
-Install Playwright following [Development](development.md#browser-smoke-test) and run `npx playwright install firefox`. Set `PW_CHANNEL=chrome` to use an installed Chrome. The script routes local files from the working directory, seeds a synthetic library and goes offline. It needs no server, user library or model files.
+Install Playwright following [Development](development.md#browser-smoke-test) and run `npx playwright install firefox webkit`. Set `PW_CHANNEL=chrome` to use an installed Chrome. The script routes local files from the working directory, seeds a synthetic library and goes offline. It needs no server, user library or model files.
 
 ```sh
 node tests/recent-playwright.cjs
 node tests/recent-playwright.cjs --firefox
-old_ui=$(mktemp -d)/recent.js
+node tests/recent-playwright.cjs --webkit
+legacy=$(mktemp -d)
+git show 9a9a071:web/library.js > "$legacy/library.js"
+for engine in chrome firefox webkit; do
+    node tests/recent-playwright.cjs --"$engine" --legacy "$legacy/library.js"
+done
+old_ui="$legacy/recent.js"
 git show 9a9a071:web/recent.js > "$old_ui"
 node tests/recent-playwright.cjs --rollback "$old_ui"
 node tests/recent-playwright.cjs --firefox --rollback "$old_ui"
 script="$PWD/tests/recent-playwright.cjs"
-for rev in 9a9a071 87b2ef5 34c54c0; do
+for rev in 9a9a071 87b2ef5 34c54c0 685b30b; do
     dir=$(mktemp -d)
     git archive "$rev" web/{library,recent,rss,feed,language}.js web/asr/modelstore.js web/assets/icon.svg | tar -x -C "$dir"
     (cd "$dir" && node "$script" --firefox --bench --large && node "$script" --bench --large)
@@ -35,7 +41,30 @@ node "$script" --firefox --bench --large
 node "$script" --bench --large
 ```
 
-The regression suite checks upgrades from versions 1, 2 and 3, abort and retry, page boundaries, tied dates, playback positions, off-screen membership, replacement, deletion, simultaneous saves in two tabs and rollback of an interrupted order update. It also checks a blocked upgrade, multi-batch migration, missing or stale order data, interrupted repair, a concurrent save and skipped writes. The rollback test loads the old UI over an upgraded database, saves and deletes episodes, then checks both changes in the new UI.
+The regression suite checks existing versions 1 to 4, abort and retry, page boundaries, tied dates, playback positions, off-screen membership, replacement, deletion, simultaneous saves in two tabs and rollback of an interrupted order update. It also checks a blocked v1 upgrade, multi-batch cache creation, missing or stale order data, interrupted repair, a concurrent save and skipped writes. The UI rollback test loads the old UI, saves and deletes episodes, then checks both changes in the new UI.
+
+The separate `--legacy` check loads the original storage module from the base commit and the current one in different tabs on the same origin. It runs in a fresh temporary profile, stores synthetic Blobs, checks concurrent writes and offline playback data, injects an IndexedDB transaction abort during replacement, verifies recovery, closes the browser and reopens the profile using the old module. The test cleans up its own profile. WebKit uses disk-backed profiles for Blob support. These checks cover browser engines through Playwright, not a native Safari installation.
+
+## Compatible version 2 measurements
+
+Before this change, an actual v2 module in another tab received `VersionError` on reads and writes once the v4 preview opened. A new v2 connection after closing the v4 tab failed as well. This reproduced in Chrome 159, Firefox 159 and WebKit 27.2. The compatible build passed live reads, writes and an old-client restart in each engine.
+
+For the refresh comparison, both UI modules used the same v2 database of 10,000 synthetic episodes without artwork. After initial load, seven offline pairs alternated which UI ran first. Each refresh included a forced layout and checked the last ID and five displayed rows. Medians in milliseconds on a heavily loaded Mac follow.
+
+| Engine | Original full scan | Compatible cache |
+|---|---:|---:|
+| Chrome 159, 4× renderer CPU slowdown | 2,665.3 | 83.2 |
+| Firefox 159 | 129 | 66 |
+| WebKit 27.2 | 125 | 34 |
+
+The separate `--bench --large` comparison used three fresh v2 databases per build, each with seven refreshes and seven save/delete pairs. The first open now includes cache creation with zero schema upgrade time. The pairs below show `685b30b` → compatible cache in milliseconds.
+
+| Engine | First open | Reload | Refresh | Save | Delete |
+|---|---:|---:|---:|---:|---:|
+| Chrome 159, 4× | 2,917.2 → 2,358 | 34.6 → 82.6 | 35.7 → 50.5 | 25.1 → 15.9 | 26.7 → 22.6 |
+| Firefox 159 | 214 → 161 | 33 → 44 | 28 → 35 | 28 → 16 | 28 → 17 |
+
+Compatibility adds a key-only read and membership comparison over the entire library. Each healthy refresh still reads only five metadata rows and five positions for the initial view. The host was busy throughout, with one-minute load averages exceeding 300 during part of the test. Individual compatible Chrome first opens ranged from 1.75 to 12.90 seconds. Compare within each run and treat absolute numbers cautiously.
 
 ## Original offline measurements through v4 (`34c54c0`)
 
@@ -65,7 +94,7 @@ Replace `--large` with `--art` to repeat the 2,000-entry test three times per br
 
 Firefox first open with artwork was 17 ms slower than v3 while staying close to main. The 10,000-row measurements exclude artwork. Very large libraries still require memory for the metadata scan on upgrade, and the ordering record grows with the library. CPU throttling does not simulate storage speed or a physical older device.
 
-## Hardening repeat
+## Historical hardening repeat at `685b30b`
 
 Using the same three-context protocol, the shared machine reported one-minute load averages above 300. Chrome upgrade times for unchanged code ranged from 9.4 to 31.7 seconds. These timings in milliseconds document the variability and cannot establish a speedup or a regression. Each cell shows `34c54c0` → hardened v4.
 

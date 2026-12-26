@@ -1,16 +1,24 @@
 // No server, user profile, network services or model downloads required.
 const assert = require("node:assert/strict");
 const path = require("node:path");
-const { chromium, firefox } = require(process.env.PW || "playwright");
-const engine = process.argv.includes("--firefox") ? firefox : chromium;
+const { chromium, firefox, webkit } = require(process.env.PW || "playwright");
+const engine = process.argv.includes("--firefox") ? firefox : process.argv.includes("--webkit") ? webkit : chromium;
+const options = engine === chromium ? { channel: process.env.PW_CHANNEL } : {};
 
 async function fixture(browser) {
-    const context = await browser.newContext();
+    // WebKit's ephemeral contexts cannot reliably persist the fixture Blobs.
+    // An empty profile path creates a disposable, disk-backed context.
+    if (engine === webkit) return setupContext(await webkit.launchPersistentContext(""));
+    return setupContext(await browser.newContext());
+}
+
+async function setupContext(context) {
     const page = await context.newPage();
     const root = path.resolve("web");
     await context.route("**/*", route => {
         const url = new URL(route.request().url());
         if (url.origin !== "http://localhost") return route.abort();
+        if (url.protocol === "blob:") return route.continue();
         if (url.pathname === "/") return route.fulfill({ contentType: "text/html", body: `
             <input id="save-episode" type="checkbox"><audio></audio><div id="studio"></div>
             <section id="recent" hidden><div id="recent-list"></div><button id="more-recent"></button></section>
@@ -28,6 +36,7 @@ async function seed({ version = 2, size, art }) {
         req.onupgradeneeded = () => {
             for (const name of ["recent", "positions", "results", "audio"]) req.result.createObjectStore(name);
             if (version >= 2) req.result.createObjectStore("edits");
+            if (version === 4) req.result.createObjectStore("order");
             if (version === 3) req.transaction.objectStore("recent").createIndex("processedAt", "processedAt");
         };
         req.onsuccess = () => resolve(req.result);
@@ -85,7 +94,8 @@ async function start(page) {
             for (const method of ["getAll", "get", "getAllKeys"]) {
                 const original = type.prototype[method];
                 type.prototype[method] = function (...args) {
-                    const name = method === "getAllKeys" ? "keys" : (this.objectStore || this).name;
+                    const name = method === "getAllKeys" ? "keys" :
+                        this.name === "results" && Array.isArray(args[0]) ? "order" : (this.objectStore || this).name;
                     const req = original.apply(this, args);
                     req.addEventListener("success", () => {
                         reads[name] = (reads[name] || 0) + (method === "get" ? 1 : req.result.length);
@@ -114,16 +124,16 @@ async function start(page) {
 }
 
 async function regression(browser) {
-    for (const version of [1, 2, 3]) {
+    for (const version of [1, 2, 3, 4]) {
         const page = await fixture(browser);
         const errors = [];
         page.on("pageerror", e => errors.push(e.message));
         await page.evaluate(seed, { version, art: true });
         const first = await start(page);
-        assert.deepEqual(first.reads, { order: 1, recent: 18, positions: 5 });
+        assert.deepEqual(first.reads, { keys: 26, order: 2, recent: 18, positions: 5 });
         await page.context().setOffline(false);
         const { reads } = await start(page);
-        assert.deepEqual(reads, { order: 1, recent: 5, positions: 5 });
+        assert.deepEqual(reads, { keys: 13, order: 1, recent: 5, positions: 5 });
         const titles = () => page.locator(".replay b").allTextContents();
         const order = [..."mbcdefghijkla"];
         assert.deepEqual(await titles(), order.slice(0, 5));
@@ -194,7 +204,7 @@ async function regression(browser) {
             const put = IDBObjectStore.prototype.put;
             IDBObjectStore.prototype.put = function (...args) {
                 const req = put.apply(this, args);
-                if (this.name === "order") this.transaction.abort();
+                if (this.name === "order" || Array.isArray(args[1])) this.transaction.abort();
                 return req;
             };
             let aborted = false;
@@ -207,18 +217,16 @@ async function regression(browser) {
         assert.deepEqual(errors, []);
         await page.context().close();
     }
-    // An interrupted upgrade must leave the v2 database usable on retry.
+    // An interrupted upgrade from v1 to the main app’s v2 must be retryable.
     const page = await fixture(browser);
-    await page.evaluate(seed, { size: 1 });
+    await page.evaluate(seed, { size: 1, version: 1 });
     await page.addInitScript(() => {
-        const put = IDBObjectStore.prototype.put;
-        IDBObjectStore.prototype.put = function (...args) {
-            const request = put.apply(this, args);
-            if (this.name === "order") {
-                IDBObjectStore.prototype.put = put;
-                this.transaction.abort();
-            }
-            return request;
+        const create = IDBDatabase.prototype.createObjectStore;
+        IDBDatabase.prototype.createObjectStore = function (...args) {
+            const store = create.apply(this, args);
+            IDBDatabase.prototype.createObjectStore = create;
+            store.transaction.abort();
+            return store;
         };
     });
     await assert.rejects(start(page), /Browser storage unavailable/);
@@ -234,13 +242,13 @@ async function recovery(browser) {
     const page = await fixture(browser);
     const errors = [];
     page.on("pageerror", error => errors.push(error.message));
-    await page.evaluate(seed, { size: 2049 });
-    // Hold a v2 connection open while a second tab requests v4.
+    await page.evaluate(seed, { size: 2049, version: 1 });
+    // Hold a v1 connection open while a second tab requests v2.
     const other = await page.context().newPage();
     await other.goto("http://localhost/");
     await other.evaluate(async () => {
         window.db = await new Promise((resolve, reject) => {
-            const request = indexedDB.open("podcast-transcriber", 2);
+            const request = indexedDB.open("podcast-transcriber", 1);
             request.onsuccess = () => resolve(request.result);
             request.onerror = () => reject(request.error);
         });
@@ -252,18 +260,18 @@ async function recovery(browser) {
     await other.evaluate(async () => { window.lib = await import("./library.js"); });
     await page.evaluate(async () => {
         const db = await new Promise((resolve, reject) => {
-            const request = indexedDB.open("podcast-transcriber", 4);
+            const request = indexedDB.open("podcast-transcriber", 2);
             request.onsuccess = () => resolve(request.result);
             request.onerror = () => reject(request.error);
         });
         window.corrupt = change => new Promise((resolve, reject) => {
-            const tx = db.transaction("order", "readwrite");
-            const store = tx.objectStore("order"), order = store.get("recent");
+            const tx = db.transaction("results", "readwrite");
+            const store = tx.objectStore("results"), order = store.get(["recent-order"]);
             order.onsuccess = () => {
-                if (!change) store.delete("recent");
+                if (!change) store.delete(["recent-order"]);
                 else {
                     change(order.result);
-                    store.put(order.result, "recent");
+                    store.put(order.result, ["recent-order"]);
                 }
             };
             tx.oncomplete = resolve;
@@ -287,7 +295,7 @@ async function recovery(browser) {
         const put = IDBObjectStore.prototype.put;
         IDBObjectStore.prototype.put = function (...args) {
             const req = put.apply(this, args);
-            if (this.name === "order") this.transaction.abort();
+            if (this.name === "order" || Array.isArray(args[1])) this.transaction.abort();
             return req;
         };
         try { if (!await check()) return false; }
@@ -308,7 +316,7 @@ async function recovery(browser) {
         const put = IDBObjectStore.prototype.put;
         let writes = 0;
         IDBObjectStore.prototype.put = function (...args) {
-            if (this.name === "order") writes++;
+            if (this.name === "order" || Array.isArray(args[1])) writes++;
             return put.apply(this, args);
         };
         const [row] = await lib.readEpisode("race");
@@ -323,10 +331,10 @@ async function recovery(browser) {
 }
 
 // Exercise a UI rollback against an already upgraded library. Supply the old
-// recent.js separately so the deployed version 4 storage code stays in use.
+// recent.js separately so the deployed storage code stays in use.
 async function rollback(browser, oldUI) {
     const page = await fixture(browser);
-    await page.evaluate(seed, { size: 12 });
+    await page.evaluate(seed, { size: 12, version: 4 });
     await start(page);
     await page.context().setOffline(false);
     await page.route("**/recent.js", route => route.fulfill({ path: path.resolve(oldUI) }));
@@ -345,11 +353,88 @@ async function rollback(browser, oldUI) {
     assert.equal(await page.locator(".replay b").first().textContent(), "Rollback");
     assert.ok(await page.evaluate(() => recent.has("rollback") && !recent.has("0".repeat(64))));
     await page.context().close();
-    console.log("Version 4 UI rollback, write, delete and forward deployment passed");
+    console.log("Compatible UI rollback, write, delete and forward deployment passed");
+}
+
+// Run the actual prior library in another document, then restart with the
+// same temporary browser profile. Never use a developer's browser data.
+async function legacy(oldLibrary) {
+    const fs = require("node:fs/promises");
+    const profile = await fs.mkdtemp(path.join(require("node:os").tmpdir(), "recent-test-"));
+    let context;
+    const launch = async () => {
+        context = await engine.launchPersistentContext(profile, options);
+        const page = await setupContext(context);
+        await page.route("**/legacy.js", route => route.fulfill({ path: path.resolve(oldLibrary) }));
+        await page.evaluate(async () => { window.lib = await import("./legacy.js"); });
+        return page;
+    };
+    const save = (page, id, time, content = id) => page.evaluate(async ([id, processedAt, content]) => {
+        await lib.saveEpisode({ id, title: id, processedAt, art: new Blob(["cover-" + content]) },
+            { chapters: [], text: content }, new Blob(["audio-" + content]), { names: [content] });
+    }, [id, time, content]);
+    const read = (page, id) => page.evaluate(async id => {
+        const [row, data, audio, changes] = await lib.readEpisode(id);
+        return [row.processedAt, row.position, await row.art.text(), data.text, await audio.text(), changes.names];
+    }, id);
+    try {
+        const old = await launch();
+        await save(old, "first", 1);
+        await old.evaluate(() => lib.savePosition({ id: "first", processedAt: 1, position: 42 }));
+        const current = await context.newPage();
+        await current.goto("http://localhost/");
+        await current.evaluate(async () => { window.lib = await import("./library.js"); });
+        await context.setOffline(true);
+        const ids = () => current.evaluate(async () => (await lib.recentPage(5)).rows.map(row => row.id));
+        const original = [1, 42, "cover-first", "first", "audio-first", ["first"]];
+        assert.deepEqual(await ids(), ["first"]);
+        assert.deepEqual(await read(current, "first"), original);
+        await Promise.all([save(old, "old", 2), save(current, "current", 2)]);
+        assert.deepEqual(await ids(), ["current", "old", "first"]);
+        await old.evaluate(() => lib.removeEpisode("first"));
+        await save(old, "swapped", 1);
+        assert.deepEqual(await current.evaluate(async () => [...(await lib.recentPage(1)).ids]),
+            ["current", "old", "swapped"]);
+        await save(old, "old", 3);
+        assert.deepEqual(await ids(), ["old", "current", "swapped"]);
+        await old.evaluate(() => lib.savePosition({ id: "old", processedAt: 3, position: 73 }));
+
+        // Force an abort after replacement data and cache updates have queued.
+        await current.evaluate(() => {
+            const put = IDBObjectStore.prototype.put;
+            IDBObjectStore.prototype.put = function (...args) {
+                const req = put.apply(this, args);
+                if (Array.isArray(args[1])) {
+                    IDBObjectStore.prototype.put = put;
+                    this.transaction.abort();
+                }
+                return req;
+            };
+        });
+        await assert.rejects(save(current, "old", 4, "replacement"), /storage unavailable|abort/i);
+        assert.deepEqual(await read(old, "old"), [3, 73, "cover-old", "old", "audio-old", ["old"]]);
+        await save(current, "old", 4, "replacement");
+        assert.deepEqual(await read(old, "old"),
+            [4, undefined, "cover-replacement", "replacement", "audio-replacement", ["replacement"]]);
+        await Promise.all([old.evaluate(() => lib.removeEpisode("swapped")), save(current, "last", 5)]);
+        assert.deepEqual(await ids(), ["last", "old", "current"]);
+        await context.close();
+
+        const reopened = await launch();
+        assert.deepEqual(await reopened.evaluate(async () => (await lib.recentEpisodes()).map(r => r.id)),
+            ["last", "old", "current"]);
+        assert.deepEqual(await read(reopened, "last"), [5, undefined, "cover-last", "last", "audio-last", ["last"]]);
+        await save(reopened, "reopened", 6);
+        assert.equal((await read(reopened, "reopened"))[0], 6);
+        console.log(engine.name(), "live v2 tab, abort, concurrent writes and old-client restart passed");
+    } finally {
+        await context?.close();
+        await fs.rm(profile, { recursive: true, force: true });
+    }
 }
 
 async function benchmark(browser) {
-    console.log(engine.name(), browser.version(), "offline, times in ms");
+    console.log(engine.name(), browser?.version() ?? "temporary profile", "offline, times in ms");
     const slow = engine === chromium ? 4 : 1;
     let cases = [[5, 1, 1], [50, 1, 1], [500, 1, 1], [2000, 1, 1], [10000, 0, slow]];
     if (engine === chromium) cases.push([2000, 1, 4]);
@@ -399,12 +484,13 @@ async function benchmark(browser) {
 }
 
 (async () => {
-    const browser = await engine.launch(engine === chromium ? { channel: process.env.PW_CHANNEL } : {});
+    if (process.argv.includes("--legacy")) return legacy(process.argv[process.argv.indexOf("--legacy") + 1]);
+    const browser = engine === webkit ? null : await engine.launch(options);
     try {
         if (process.argv.includes("--rollback")) await rollback(browser, process.argv[process.argv.indexOf("--rollback") + 1]);
         else if (process.argv.includes("--bench")) await benchmark(browser);
         else await regression(browser);
     } finally {
-        await browser.close();
+        await browser?.close();
     }
 })().catch(error => { console.error(error); process.exitCode = 1; });

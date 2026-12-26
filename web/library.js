@@ -2,8 +2,17 @@
 const stores = ["recent", "results", "audio", "positions", "edits"];
 let connection;
 function open() {
-    return connection ??= new Promise((resolve, reject) => {
-        const req = indexedDB.open("podcast-transcriber", 4);
+    return connection ??= connect(2).catch(error => {
+        // Previews used versions 3 and 4. Reopen those without trying to
+        // downgrade them or upgrading any existing version 2 installations.
+        if (error.name === "VersionError") return connect();
+        throw error;
+    }).catch(error => { connection = null; throw error; });
+}
+
+function connect(version) {
+    return new Promise((resolve, reject) => {
+        const req = indexedDB.open("podcast-transcriber", version);
         let blocked = false;
         req.onblocked = () => {
             blocked = true;
@@ -11,33 +20,37 @@ function open() {
         };
         req.onupgradeneeded = () => {
             // A blocked request cannot be cancelled until its upgrade begins.
-            if (blocked) return req.transaction.abort();
+            if (blocked || !version) return req.transaction.abort();
             for (const name of stores) {
                 if (!req.result.objectStoreNames.contains(name)) req.result.createObjectStore(name);
             }
-            // Version 3 indexed each row. Building that index dominates Firefox
-            // upgrades. Store the display order once, without artwork or positions.
-            const recent = req.transaction.objectStore("recent");
-            if (recent.indexNames.contains("processedAt")) recent.deleteIndex("processedAt");
-            rebuildOrder(recent, req.result.createObjectStore("order"));
         };
         req.onerror = () => reject(req.error);
         req.onsuccess = () => {
             const db = req.result;
             if (blocked) return db.close();
+            if (!version && db.version !== 3 && db.version !== 4) {
+                db.close();
+                return reject(new Error("Unsupported episode storage version"));
+            }
             db.onversionchange = db.onclose = () => { db.close(); connection = null; };
             resolve(db);
         };
-    }).catch(error => { connection = null; throw error; });
+    });
 }
+
+// Episode IDs are strings. An array key cannot collide with one, and legacy
+// readers only access results by episode ID. Keep v4's store for preview users.
+const orderKey = store => store.name === "order" ? "recent" : ["recent-order"];
 
 async function transaction(names, mode, run) {
     const db = await open();
     return new Promise((resolve, reject) => {
-        const tx = db.transaction(names, mode);
+        const physical = names.map(name => name === "order" && db.version < 4 ? "results" : name);
+        const tx = db.transaction(physical, mode);
         tx.onabort = () => reject(tx.error || new Error("Episode storage unavailable"));
         try {
-            const requests = run(...names.map(name => tx.objectStore(name)));
+            const requests = run(...physical.map(name => tx.objectStore(name)));
             tx.oncomplete = () => resolve(requests?.map(req => req.result));
             // Order updates enqueue writes from a read callback.
             if (mode === "readwrite" && !names.includes("order")) tx.commit?.();
@@ -64,7 +77,7 @@ function newestFirst(a, b) {
 }
 
 // Retain only IDs and dates between batches, not every episode's artwork.
-// The upgrade or repair transaction excludes writers until the snapshot is saved.
+// The repair transaction excludes writers until the snapshot is saved.
 function rebuildOrder(recent, order) {
     const batch = 1024, entries = [];
     function read(range) {
@@ -79,7 +92,7 @@ function rebuildOrder(recent, order) {
             }
             // Stable sort keeps primary key order for tied dates.
             entries.sort(newestFirst);
-            order.put({ ids: entries.map(r => r.id), times: entries.map(r => r.processedAt) }, "recent");
+            order.put({ ids: entries.map(r => r.id), times: entries.map(r => r.processedAt) }, orderKey(order));
         };
     }
     read();
@@ -103,14 +116,18 @@ export async function recentEpisodes() {
 
 // Read feed membership, visible rows and playback positions in one snapshot.
 async function readPage(limit) {
-    let snapshot;
+    let snapshot, ids;
     const items = await transaction(["recent", "positions", "order"], "readonly",
         (recent, saved, order) => {
-            const count = recent.count(), current = order.get("recent");
+            // Older tabs can add and remove episodes without maintaining the
+            // cache. A count alone misses a deletion paired with an insertion.
+            const keys = recent.getAllKeys(), current = order.get(orderKey(order));
             const requests = [];
             current.onsuccess = () => {
                 const value = current.result;
-                if (!validOrder(value) || value.ids.length !== count.result) return;
+                if (!validOrder(value) || value.ids.length !== keys.result.length) return;
+                ids = new Set(value.ids);
+                if (ids.size !== keys.result.length || keys.result.some(id => !ids.has(id))) return;
                 snapshot = value;
                 for (const id of value.ids.slice(0, limit)) {
                     requests.push(recent.get(id), saved.get(id));
@@ -119,8 +136,7 @@ async function readPage(limit) {
             return requests;
         });
     if (!snapshot) return null;
-    const ids = new Set(snapshot.ids), rows = [];
-    if (ids.size !== snapshot.ids.length) return null;
+    const rows = [];
     for (let i = 0; i < items.length; i += 2) {
         const row = items[i];
         if (!row || row.id !== snapshot.ids[i / 2] || row.processedAt !== snapshot.times[i / 2]) return null;
@@ -137,20 +153,20 @@ export async function recentPage(limit) {
     // saved or deleted an episode since the inconsistent snapshot was read.
     try {
         await transaction(["recent", "order"], "readwrite", rebuildOrder);
+        const repaired = await readPage(limit);
+        if (repaired) return repaired;
     } catch {
         // Even if storage is full, a missing cache should not hide recordings.
-        const all = await recentEpisodes();
-        return { rows: all.slice(0, limit), ids: new Set(all.map(row => row.id)) };
     }
-    const repaired = await readPage(limit);
-    if (!repaired) throw new Error("Could not restore saved episode order");
-    return repaired;
+    // A legacy writer may also have changed the library again since repair.
+    const all = await recentEpisodes();
+    return { rows: all.slice(0, limit), ids: new Set(all.map(row => row.id)) };
 }
 
 // Only saves and deletions affect ordering. Keep the parallel ID and time
 // arrays in the same transaction as the episode, including across tabs.
 function updateOrder(recent, order, id, processedAt) {
-    const current = order.get("recent");
+    const current = order.get(orderKey(order));
     current.onsuccess = () => {
         // All episode mutations are already queued ahead of a repair scan.
         if (!validOrder(current.result)) return rebuildOrder(recent, order);
@@ -168,7 +184,7 @@ function updateOrder(recent, order, id, processedAt) {
             ids.splice(index, 0, id);
             times.splice(index, 0, processedAt);
         }
-        order.put({ ids, times }, "recent");
+        order.put({ ids, times }, orderKey(order));
     };
 }
 
