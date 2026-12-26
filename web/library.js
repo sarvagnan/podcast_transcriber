@@ -24,7 +24,7 @@ async function transaction(names, mode, run, commitNow = false) {
         const tx = db.transaction(names, mode);
         // A failed request can still be followed by "complete" after an explicit commit.
         tx.onerror = event => reject(event.target.error);
-        tx.onabort = () => reject(tx.error || new Error("Episode storage unavailable"));
+        tx.onabort = () => reject(tx.error || new DOMException("Episode transaction aborted", "AbortError"));
         try {
             const requests = run(...names.map(name => tx.objectStore(name)));
             tx.oncomplete = () => resolve(requests?.map(req => req.result));
@@ -114,11 +114,34 @@ function writeEpisode(id, write) {
     return result;
 }
 
-export function saveEpisode(row, data, file, changes) {
-    return writeEpisode(row.id, () => storeEpisode(row, data, file, changes));
+// Without Web Locks another tab can replace or delete this ID while we
+// prepare bytes. Reserve it first. Array keys never collide with episode IDs
+// (strings). Check and consume the reservation in the final transaction.
+function consumeReservation(audio, id, token) {
+    const current = audio.get([id]);
+    current.onsuccess = () => {
+        if (current.result !== token) audio.transaction.abort();
+        else audio.delete([id]);
+    };
 }
 
-async function storeEpisode(row, data, file, changes) {
+export function saveEpisode(row, data, file, changes) {
+    return writeEpisode(row.id, async () => {
+        if (navigator.locks) return storeEpisode(row, data, file, changes);
+        const token = crypto.randomUUID();
+        await transaction(["audio"], "readwrite", audio => { audio.put(token, [row.id]); });
+        try {
+            await storeEpisode(row, data, file, changes, token);
+        } catch (error) {
+            // A failed save may still own its reservation. Never clear a newer one.
+            await transaction(["audio"], "readwrite", audio =>
+                consumeReservation(audio, row.id, token)).catch(() => {});
+            throw error;
+        }
+    });
+}
+
+async function storeEpisode(row, data, file, changes, token) {
     blobSupport ??= probeBlobs().catch(error => { blobSupport = null; throw error; });
     const native = await blobSupport;
     if (!native) {
@@ -126,6 +149,7 @@ async function storeEpisode(row, data, file, changes) {
         file = await storeBytes(file);
     }
     return transaction(stores, "readwrite", (recent, results, audio, positions, edits) => {
+        if (token) consumeReservation(audio, row.id, token);
         recent.put(row, row.id);
         results.put(data, row.id);
         audio.put(file, row.id);
@@ -159,8 +183,12 @@ export async function readEpisode(id) {
 }
 
 export function removeEpisode(id) {
-    return writeEpisode(id, () => transaction(stores, "readwrite",
-        (...tables) => tables.forEach(table => table.delete(id))));
+    return writeEpisode(id, () => transaction(stores, "readwrite", (...tables) => {
+        for (const table of tables) {
+            if (table.name === "audio" && !navigator.locks) table.delete([id]);
+            table.delete(id);
+        }
+    }));
 }
 
 // Queue the write and commit together. A read-modify-write callback can
