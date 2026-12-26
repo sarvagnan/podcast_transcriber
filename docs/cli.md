@@ -172,6 +172,8 @@ uv run python pipeline/batch.py --manifest jobs.json --out-root runs/batch
 
 ## Standalone single-episode player
 
+For a separate MP3 hosted over HTTP or HTTPS, the player asks the browser to preload only metadata when the listener enables data saving. This can leave less audio buffered if the connection drops before playback. For offline listening, download the folder and open `index.html` locally.
+
 To package a completed episode with its generated chapters and aligned transcript, run the following from the project root with FFmpeg installed.
 
 ```bash
