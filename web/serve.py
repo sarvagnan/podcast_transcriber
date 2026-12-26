@@ -13,7 +13,6 @@ alongside Hugging Face model downloads.
 """
 
 import argparse
-import gzip
 import http.client
 import ipaddress
 import json
@@ -26,7 +25,7 @@ import tempfile
 import urllib.parse
 import ssl
 import zlib
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager, suppress
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
@@ -135,6 +134,7 @@ mimetypes.add_type("application/octet-stream", ".data")
 mimetypes.add_type("application/octet-stream", ".bin")
 
 
+MAX_GZIP_MEMBERS = 1024
 MAX_FEED = 64 * 1024 * 1024
 MAX_AUDIO = 512 * 1024 * 1024
 
@@ -202,23 +202,55 @@ def _fetch(url, *, audio):
     raise PodcastError(502, "Too many redirects from the podcast host.")
 
 
-class _GzipSource:
-    """Bound the wire bytes even for chunked gzip headers, padding and empty members."""
+def _wire_chunks(response, limit, too_large):
+    """Bound even unknown-length responses and detect premature sized reads."""
+    while data := response.read(min(65536, limit + 1)):
+        limit -= len(data)
+        if limit < 0:
+            raise PodcastError(413, too_large)
+        yield data
+    # HTTPResponse.read(size) can silently return EOF before Content-Length.
+    if response.length:
+        raise EOFError("Incomplete podcast response")
 
-    def __init__(self, response):
-        self.response = response
-        self.remaining = MAX_FEED
 
-    def read(self, size):
-        data = self.response.read(min(size, self.remaining + 1))
-        self.remaining -= len(data)
-        if self.remaining < 0:
-            raise PodcastError(413, "Feed exceeds 64 MiB.")
-        # HTTPResponse.read(size) can silently return EOF before Content-Length,
-        # even at a valid gzip member boundary.
-        if size and not data and self.response.length:
-            raise EOFError("Incomplete feed response")
-        return data
+def _gzip_chunks(chunks):
+    """Validate each gzip header and trailer in zlib, limiting output per call."""
+    decoder = None
+    members = 0
+    remaining = MAX_FEED
+    pending = bytearray()
+    for data in chunks:
+        while data:
+            if decoder is None:
+                if members:
+                    # Skip gzip padding in blocks rather than reading a byte at a time.
+                    data = data.lstrip(b"\0")
+                    if not data:
+                        break
+                members += 1
+                if members > MAX_GZIP_MEMBERS:
+                    raise PodcastError(502, "Too many gzip members in feed.")
+                decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
+            # Probe at most one decoded byte past the limit, even for a very
+            # compressible member or one starting exactly at the limit.
+            pending.extend(decoder.decompress(data, min(65536, remaining + 1) - len(pending)))
+            if len(pending) > remaining:
+                raise PodcastError(413, "Feed exceeds 64 MiB.")
+            if decoder.eof:
+                data = decoder.unused_data
+                decoder = None
+            else:
+                data = decoder.unconsumed_tail
+            # Coalesce small members so RSS sniffing sees the full prefix.
+            if len(pending) == 65536:
+                remaining -= len(pending)
+                yield bytes(pending)
+                pending.clear()
+    if decoder is not None or not members:
+        raise EOFError("Incomplete gzip feed")
+    if pending:
+        yield bytes(pending)
 
 
 class Handler(SimpleHTTPRequestHandler):
@@ -262,24 +294,32 @@ class Handler(SimpleHTTPRequestHandler):
     def _podcast(self, url, *, audio=False):
         started = False
         try:
-            with _fetch(url, audio=audio) as (response, final_url), ExitStack() as stack:
+            with _fetch(url, audio=audio) as (response, final_url):
                 kind = response.headers.get_content_type()
                 limit = MAX_AUDIO if audio else MAX_FEED
                 too_large = "Audio exceeds 512 MiB." if audio else "Feed exceeds 64 MiB."
                 length = response.length
                 if length is not None and length > limit:
                     raise PodcastError(413, too_large)
-                body = response
-                if not audio:
-                    encoding = response.getheader("Content-Encoding", "identity").strip().lower()
+                encoding = response.getheader("Content-Encoding", "identity").strip().lower()
+                chunks = _wire_chunks(response, limit, too_large)
+                if audio:
+                    if encoding != "identity":
+                        raise PodcastError(502, "Unsupported audio encoding.")
+                else:
+                    transfer = response.getheader("Transfer-Encoding")
+                    declared = response.getheader("Content-Length")
+                    if ((transfer is not None and transfer.lower() != "chunked")
+                            or (declared is not None and (not re.fullmatch(r"[0-9]+", declared) or length is None))):
+                        raise PodcastError(502, "Invalid feed response framing.")
                     if encoding in ("gzip", "x-gzip"):
-                        body = stack.enter_context(gzip.GzipFile(fileobj=_GzipSource(response), mode="rb"))
-                        length = None  # The origin's length describes compressed bytes.
+                        chunks = _gzip_chunks(chunks)
                     elif encoding != "identity":
                         raise PodcastError(502, "Unsupported feed encoding.")
-                chunk = body.read(min(65536, limit + 1))
-                if len(chunk) > limit:
-                    raise PodcastError(413, too_large)
+                    # Some browsers accept a short Content-Length body. Require the
+                    # final chunk for identity feeds as well as decoded gzip feeds.
+                    length = None
+                chunk = next(chunks, b"")
                 if audio:
                     if (response.getheader("Content-Type") and kind.startswith("text/")) or kind in ("application/json", "application/xml", "application/rss+xml"):
                         raise PodcastError(422, "The episode link did not return audio.")
@@ -305,28 +345,25 @@ class Handler(SimpleHTTPRequestHandler):
                 else:
                     self.send_header("Content-Length", str(length))
                 self.send_header("Cache-Control", "no-store")
-                self.end_headers()
                 started = True
-                sent = 0
+                self.end_headers()
                 while chunk:
-                    sent += len(chunk)
-                    if sent > limit:
-                        self.close_connection = True
-                        return
                     if length is None:
                         self.wfile.write(f"{len(chunk):X}\r\n".encode() + chunk + b"\r\n")
                     else:
                         self.wfile.write(chunk)
-                    chunk = body.read(min(65536, limit - sent + 1))
+                    chunk = next(chunks, b"")
                 if length is None:
                     self.wfile.write(b"0\r\n\r\n")
         except (PodcastError, OSError, EOFError, zlib.error, ValueError, http.client.HTTPException) as exc:
+            self.close_connection = True
             if started:
-                self.close_connection = True
-            elif isinstance(exc, PodcastError):
-                self._send_json(exc.status, {"error": str(exc)})
-            else:
-                self._send_json(502, {"error": "Could not fetch the podcast. Check the link and try again."})
+                return
+            with suppress(OSError):  # The client can also disconnect before headers.
+                if isinstance(exc, PodcastError):
+                    self._send_json(exc.status, {"error": str(exc)})
+                else:
+                    self._send_json(502, {"error": "Could not fetch the podcast. Check the link and try again."})
 
     def _native_post(self, path, jobs):
         client = path == "/api/v1/jobs" and "Origin" not in self.headers and "Sec-Fetch-Site" not in self.headers
