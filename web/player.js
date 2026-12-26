@@ -49,6 +49,35 @@ export function speakerLabel(seen, id, name) {
     return name;
 }
 
+// Carry the matched prefix across turns (Knuth–Morris–Pratt). Grow the
+// fallback table only as far as the transcript actually matches a paste.
+function wordMatcher(q) {
+    const first = q[0], fallback = [0], owners = [];
+    let matched = 0, next = 0;
+    function advance(length, c) {
+        while (length && q[length] !== c) length = fallback[length - 1];
+        return q[length] === c ? length + 1 : 0;
+    }
+    return (text, word, found) => {
+        if (!matched && !text.includes(first)) return;
+        // Use UTF-16 offsets just like String.indexOf, including case expansions.
+        for (let i = 0; i < text.length; i++) {
+            matched = advance(matched, text[i]);
+            if (!matched) { next = 0; continue; }
+            // A ring of word indices maps the last q.length units to the DOM,
+            // even after falling back to a shorter overlapping prefix.
+            owners[next++] = word;
+            if (next === q.length) next = 0;
+            if (matched === q.length) {
+                found(owners[next], word);
+                matched = next = 0; // Non-overlapping results.
+            } else if (matched > fallback.length) {
+                fallback.push(advance(fallback[matched - 2], text[i]));
+            }
+        }
+    };
+}
+
 export function createPlayer(root, onTools, onEdit) {
     root.classList.add('episode-player');
     root.innerHTML = `
@@ -355,36 +384,22 @@ export function createPlayer(root, onTools, onEdit) {
     }
 
     const precedes = (a, b) => a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING;
-    const query = () => search.value.trim().toLowerCase().replace(/\s+/g, ' ');
     let searchState = null;
     function scan(first, labels) {
-        const { q, starts } = searchState;
-        let text = searchState.tail;
-        // Retained offsets refer to the last few entries before this batch.
-        const base = first - starts.length;
+        const { q, consume } = searchState;
+        const added = [];
+        function found(start, end) {
+            added.push(entries[start].el);
+            // Repeated hits in one word share a highlight, even across appends.
+            for (let i = Math.max(start, searchState.markedUntil); i <= end; i++)
+                entries[i].el.classList.add('match');
+            searchState.markedUntil = end + 1;
+        }
         for (let i = first; i < entries.length; i++) {
             const { before, el } = entries[i];
-            if (text && before) text += ' ';
-            starts.push(text.length);
-            text += el.textContent.toLowerCase().replace(/\s+/g, ' ');
+            if (i && before) consume(' ', i, found);
+            consume(el.textContent.toLowerCase().replace(/\s+/g, ' '), i, found);
         }
-        const added = [];
-        let i = 0, end = 0;
-        for (let pos = text.indexOf(q); pos >= 0; pos = text.indexOf(q, pos+q.length)) {
-            while (i + 1 < starts.length && starts[i + 1] <= pos) i++;
-            added.push(entries[base + i].el);
-            end = pos + q.length;
-            for (let j = i; j < starts.length && starts[j] < end; j++)
-                entries[base + j].el.classList.add('match');
-        }
-        // Only an unmatched suffix shorter than q can start a future hit.
-        // Keep its word offsets, even if the suffix begins mid-word.
-        const cut = Math.max(end, text.length - q.length + 1);
-        // Work back from the end so a miss doesn't walk the full transcript again.
-        let suffix = starts.length - 1;
-        while (suffix > 0 && starts[suffix] > cut) suffix--;
-        searchState.tail = text.slice(cut);
-        searchState.starts = searchState.tail ? starts.slice(suffix).map(start => start - cut) : [];
 
         const wordHits = added.length;
         for (const label of labels) {
@@ -413,13 +428,14 @@ export function createPlayer(root, onTools, onEdit) {
     }
     function find(preserveSelection = false) {
         for (const el of reader.querySelectorAll('.match')) el.classList.remove('match','selected');
-        const q = query();
+        const value = search.value;
+        const q = value.trim().toLowerCase().replace(/\s+/g, ' ');
         // A rename can insert speaker hits before a word with several matches.
         const keep = preserveSelection && q === searchState?.q ? hits[hit] : null;
         const occurrence = keep ? hit - hits.indexOf(keep) : 0;
         hits = [];
         hit = -1;
-        searchState = q ? { q, tail: '', starts: [] } : null;
+        searchState = q ? { value, q, consume: wordMatcher(q), markedUntil: 0 } : null;
         if (q && matches.hidden) resumeFollow = follow;
         if (!q && !matches.hidden && resumeFollow) following(true);
         matches.hidden = !q;
@@ -515,11 +531,11 @@ export function createPlayer(root, onTools, onEdit) {
             }
         }
         // A restored input value may have changed without an input event.
-        const q = query();
-        const labels = first && q === searchState?.q ? frag.querySelectorAll('.voice') : null;
+        const value = search.value;
+        const labels = first && value === searchState?.value ? frag.querySelectorAll('.voice') : null;
         reader.append(frag);
         if (labels) extendSearch(first, labels);
-        else if (searchState || q) find();
+        else if (searchState || value.trim()) find();
         sync();
     }
     reader.onclick = e => {

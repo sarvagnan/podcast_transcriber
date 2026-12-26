@@ -153,6 +153,63 @@ const { chromium } = require(process.env.PW || "playwright");
         await input.press("Shift+Enter");
         assert.equal(await count(), "168/168");
         assert.equal(await page.locator(".reader .match").count(), 168);
+
+        // Sliding a long, repetitive prefix by one word must move the start
+        // of the eventual hit. Escape discards an unfinished match entirely.
+        await page.evaluate(() => player.transcript([]));
+        await append(Array(2048).fill("ab"));
+        const paste = "ab ".repeat(2048) + "end";
+        await input.fill(paste);
+        await append(["ab"]);
+        await input.press("Escape");
+        await append(["end"]);
+        assert.deepEqual(await marked(), []);
+        await input.fill(paste);
+        assert.equal(await page.locator(".selected").getAttribute("data-at"), "1");
+        await page.evaluate(() => player.transcript([]));
+        await append(Array(2048).fill("ab"));
+        for (let i = 0; i < 3; i++) await append(["ab"]);
+        await append(["end"]);
+        assert.equal(await count(), "1/1");
+        assert.equal(await page.locator(".selected").getAttribute("data-at"), "3");
+        assert.equal(await page.locator(".reader .match").count(), 2049);
+
+        // Case expansion, a surrogate pair, and a decomposed accent. The
+        // speaker between the first and last words remains selected.
+        await page.evaluate(() => player.transcript([]));
+        await input.fill("İ😀   E\u0301");
+        await append(["skipİ"]);
+        await append([{ text: "😀", before: "" }], "İ😀 E\u0301", 1);
+        await append(["e\u0301"]);
+        assert.equal(await count(), "2/2");
+        assert.equal(await selected(), "İ😀 E\u0301");
+        const editLast = text => page.evaluate(text => player.replacePassage(
+            document.querySelector(".reader article:last-child p"), [{ text, start: 1 }]), text);
+        await editLast("é"); // Existing search does not conflate NFC and NFD.
+        assert.deepEqual(await marked(), ["İ😀 E\u0301"]);
+        await editLast("e\u0301");
+        assert.equal(await count(), "1/2");
+        assert.equal(await selected(), "skipİ");
+
+        // Many non-overlapping hits in one token need just one highlight.
+        await page.evaluate(() => player.transcript([]));
+        await input.fill("aa");
+        const writes = await page.evaluate(() => {
+            const changes = new MutationObserver(() => {});
+            changes.observe(document.querySelector(".reader"), { subtree: true, attributeFilter: ["class"] });
+            player.append({ words: [{ text: "a".repeat(129), start: 1 }] });
+            const records = changes.takeRecords().filter(r => r.target.matches(".match"));
+            changes.disconnect();
+            return records.length;
+        });
+        assert.ok(writes <= 2); // One match class and one selection.
+        await input.press("Shift+Enter");
+        for (let i = 0; i < 7; i++) await append([{ text: "a", before: "" }]);
+        assert.equal(await count(), "64/68");
+        assert.equal((await marked()).length, 8);
+        await input.press("Enter");
+        assert.equal(await count(), "65/68");
+        assert.equal(await selected(), "a".repeat(129));
         assert.deepEqual(errors, []);
         console.log("Streaming search, navigation, highlight stability and edits passed");
     } finally {
