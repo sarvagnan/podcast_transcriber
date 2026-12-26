@@ -8,6 +8,15 @@ function element(tag, className, text = "") {
     return node;
 }
 
+// replacePassage only changes the paragraph. The player's row button must
+// still seek to its first word, and appendTurns must not split the new text
+// (after sentence endings from word 46, or unconditionally after word 85).
+function fitsPassage(row, words) {
+    return words.length > 0 && words.length <= 85 &&
+        row.firstChild.dataset.at === String(words[0].start) &&
+        !words.slice(45, -1).some(w => /[.!?。！？؟]["'”’)]?$/.test(w.text));
+}
+
 export function editEpisode(root, player, state, { base, history, storage, save, close }) {
     const $ = selector => root.querySelector(selector);
     const reader = $(".reader"), list = $(".chapter-list");
@@ -105,6 +114,7 @@ export function editEpisode(root, player, state, { base, history, storage, save,
         field.select();
     }
 
+    let needsTranscriptRender = false;
     function editText(p, caret) {
         const row = p.closest("article"), index = Number(row.dataset.turn);
         const field = element("textarea", "copy");
@@ -124,7 +134,11 @@ export function editEpisode(root, player, state, { base, history, storage, save,
                 preservePosition(renderTranscript);
                 return;
             }
-            const words = retime(base.combined.turns[index], full);
+            const turn = base.combined.turns[index];
+            const words = retime(turn, full);
+            // Live edits keep existing paragraph breaks until the next text
+            // history action, which may be on a different turn.
+            if (parts.length !== 1 || full === turn.text || !fitsPassage(row, words)) needsTranscriptRender = true;
             let offset = 0;
             for (const part of parts) {
                 const length = parts.length === 1 ? words.length : (part === p ? text : part.textContent).split(/\s+/).length;
@@ -241,6 +255,9 @@ export function editEpisode(root, player, state, { base, history, storage, save,
             d.chapters.sort((a,b) => a.startTime - b.startTime);
         });
         renderChapters();
+        // Inserting a boundary can shorten a manually marked ad. Its labels
+        // are reconciled on the next transcript render.
+        needsTranscriptRender = true;
         const i = log.draft.chapters.findIndex(c => c.startTime === startTime);
         list.children[i].scrollIntoView({ block: "nearest" });
         return true;
@@ -266,6 +283,17 @@ export function editEpisode(root, player, state, { base, history, storage, save,
             ...t, speaker_name: updated.speakerMap.get(t.speaker)?.name,
         })));
         prepareReader();
+        needsTranscriptRender = false;
+    }
+    function replaceTurn(index) {
+        const rows = reader.querySelectorAll(`article[data-turn="${index}"]`);
+        if (rows.length !== 1) return false;
+        const turn = base.combined.turns[index], text = log.draft.texts[index];
+        // Match applyEdits, including original spacing and token timestamps.
+        const words = text === turn.text ? turn.words : retime(turn, text);
+        if (!fitsPassage(rows[0], words)) return false;
+        player.replacePassage(rows[0].querySelector("p"), words);
+        return true;
     }
     function move(action) {
         document.activeElement.blur();
@@ -278,6 +306,7 @@ export function editEpisode(root, player, state, { base, history, storage, save,
         preservePosition(() => {
             if (fields.has("chapter")) renderChapters();
             if (fields.has("text")) {
+                if (changes.length === 1 && !needsTranscriptRender && replaceTurn(changes[0][1])) return;
                 renderTranscript();
             } else {
                 if (fields.has("name")) renderNames();
