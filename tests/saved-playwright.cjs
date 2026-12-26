@@ -17,6 +17,7 @@ const { chromium } = require(process.env.PW || "playwright");
     try {
         const page = await browser.newPage();
         const errors = [];
+        let reconnect = false;
         page.on("pageerror", e => errors.push(e.message));
         await page.route("**/*", route => {
             const { origin, pathname } = new URL(route.request().url());
@@ -24,9 +25,16 @@ const { chromium } = require(process.env.PW || "playwright");
                 errors.push("Unexpected request " + pathname);
                 return route.abort();
             }
-            if (pathname === "/api/native") return route.fulfill({ json: { enabled: false } });
+            if (pathname === "/api/native") {
+                const running = reconnect;
+                reconnect = false;
+                return route.fulfill({ json: {
+                    enabled: running, job: { id: "first", title: "First", state: running ? "running" : "complete", stage: "speech" },
+                    catalog: { speech: [{ id: "test", backend: "test" }], precision: [], diarization: [], adapters: [] },
+                } });
+            }
             if (pathname === "/api/samples") return route.fulfill({
-                json: ["first", "second", "edited"].map(slug => ({ slug, label: slug, ready: true })),
+                json: ["first", "second", "edited", "headers"].map(slug => ({ slug, label: slug, ready: true })),
             });
             if (pathname.startsWith("/api/episodes/")) {
                 assert.equal(route.request().method(), "GET");
@@ -57,7 +65,11 @@ const { chromium } = require(process.env.PW || "playwright");
                         controller.close();
                     } });
                 } });
-                return Promise.resolve(new Response(body, { headers: { "Content-Type": "audio/mpeg" } }));
+                const response = new Response(body, { headers: { "Content-Type": "audio/mpeg" } });
+                if (url.includes("/headers/")) {
+                    return new Promise(resolve => { transfers.at(-1).sendHeaders = () => resolve(response); });
+                }
+                return Promise.resolve(response);
             };
         }, Array.from(new Uint8Array(await file.arrayBuffer())));
         await page.goto(new URL("?episode=first", base).href);
@@ -66,13 +78,52 @@ const { chromium } = require(process.env.PW || "playwright");
             await page.selectOption("#sample-select", slug);
             await page.click("#open-saved");
         };
+        // Hold the second ID3 read after the ten-byte header. The replacement's
+        // parser runs normally, then we deliver the old tag (including artwork).
+        const holdTag = async () => {
+            await page.locator(".reader .voice").first().waitFor();
+            await page.evaluate(() => {
+                const read = Blob.prototype.arrayBuffer;
+                let header = false;
+                Blob.prototype.arrayBuffer = async function () {
+                    if (!header) {
+                        header = this.size === 10;
+                        return read.call(this);
+                    }
+                    Blob.prototype.arrayBuffer = read;
+                    const tag = await read.call(this);
+                    await new Promise(resolve => { window.releaseTag = resolve; });
+                    return tag;
+                };
+                transfers[0].finish();
+            });
+            await page.waitForFunction(() => !!window.releaseTag);
+        };
+        const releaseTag = () => page.evaluate(async () => {
+            window.releaseTag();
+            // Drain the old parser's promise chain before checking the replacement.
+            await new Promise(resolve => requestAnimationFrame(resolve));
+        });
         await page.getByText("first0", { exact: true }).first().waitFor();
         assert.equal(await page.textContent(".chapter-list b"), "Fallback");
         assert.ok(await page.isDisabled(".reader button[data-at]"));
         for (const name of ["play", "edit", "export"]) assert.ok(await page.isHidden('[data-id="' + name + '"]'));
         await page.click(".reader p [data-at]");
+        await page.focus(".reader");
+        await page.keyboard.press("Space");
+        await page.keyboard.press("End");
+        await page.fill(".find input", "first");
+        await page.keyboard.press("Enter");
+        assert.equal(await page.textContent(".reader .selected"), "first1");
+        await page.keyboard.press("Shift+Enter");
+        assert.equal(await page.textContent(".reader .selected"), "first0");
+        await page.keyboard.press("Escape");
+        assert.equal(await page.inputValue(".find input"), "");
+        assert.ok(await page.isDisabled('[data-id="play"]'));
+        assert.match(await page.textContent(".notice"), /Downloading audio/);
         assert.equal(await page.getAttribute("audio", "src"), null);
-        await leave();
+        await page.press('[data-id="tools"]', "Enter");
+        assert.equal(await page.evaluate(() => document.activeElement.id), "open-saved");
         await open("second");
         await page.getByText("second0", { exact: true }).first().waitFor();
         assert.ok(await page.evaluate(() => transfers[0].signal.aborted));
@@ -84,6 +135,7 @@ const { chromium } = require(process.env.PW || "playwright");
         assert.equal(await page.textContent("#player h1"), "second");
         assert.equal(await page.getAttribute("audio", "src"), null);
         await leave();
+        assert.equal(await page.inputValue("#sample-select"), "second");
         await open("second");
         await page.fill(".find input", "second30");
         const selected = await page.waitForSelector(".reader .selected");
@@ -112,6 +164,60 @@ const { chromium } = require(process.env.PW || "playwright");
         assert.deepEqual((await embeddedMetadata(exported)).chapters.map(c => c.title), chapters.map(c => c.title));
         assert.deepEqual(await exported.slice(-40000).arrayBuffer(), await file.slice(-40000).arrayBuffer());
         await page.context().setOffline(false);
+
+        // A resumed native job must finish its cleanup before the next open owns the controls.
+        reconnect = true;
+        await page.goto(base.href);
+        await holdTag();
+        await leave();
+        await page.locator("#native-progress").waitFor({ state: "hidden" });
+        await open("edited");
+        await page.waitForFunction(() => transfers.length === 2);
+        await releaseTag();
+        assert.ok(await page.locator("#sample-controls").evaluate(el => el.inert));
+        assert.equal(await page.inputValue("#sample-select"), "edited");
+        await page.evaluate(() => transfers[1].finish());
+        await page.locator('[data-id="edit"]').waitFor();
+        assert.equal(await page.textContent("#player h1"), "edited");
+
+        // Another interrupted parse returns only after the replacement is playable.
+        await page.goto(new URL("?episode=first", base).href);
+        await holdTag();
+        await leave();
+        await open("second");
+        await page.fill(".find input", "second30");
+        await page.evaluate(() => transfers[1].finish());
+        await page.waitForFunction(() => document.querySelector(".identity img").naturalWidth === 16 &&
+            document.querySelector("audio").readyState >= 2);
+        const session = () => page.evaluate(() => ({
+            title: document.querySelector("#player h1").textContent,
+            art: document.querySelector(".identity img").src,
+            audio: document.querySelector("audio").src,
+            hit: document.querySelector(".reader .selected")?.textContent,
+            slug: document.querySelector("#sample-select").value,
+            url: location.href,
+        }));
+        const current = await session();
+        await releaseTag();
+        assert.deepEqual(await session(), current);
+        assert.equal(current.hit, "second30");
+        assert.ok(await page.isEnabled('[data-id="play"]'));
+
+        // A slow server can stall before sending even the MP3 headers.
+        await page.goto(new URL("?episode=headers", base).href);
+        await page.locator(".reader .voice").first().waitFor();
+        await leave();
+        await open("second");
+        await page.fill(".find input", "second30");
+        await page.evaluate(() => {
+            transfers[0].sendHeaders();
+            transfers[0].finish();
+            transfers[1].finish();
+        });
+        await page.locator('[data-id="edit"]').waitFor();
+        assert.equal(await page.textContent("#player h1"), "second");
+        assert.equal(await page.textContent(".reader .selected"), "second30");
+
         await page.goto(new URL("?episode=edited", base).href);
         await page.waitForFunction(() => transfers.length === 1);
         assert.ok(await page.isHidden("#player"));
@@ -120,6 +226,8 @@ const { chromium } = require(process.env.PW || "playwright");
         assert.equal(await page.locator(".reader .voice").first().textContent(), "Renamed");
         assert.equal(await page.locator(".reader p").first().textContent(), "Corrected");
         assert.deepEqual(await page.locator(".chapter-list b").allTextContents(), ["Saved"]);
+        await page.waitForFunction(() => document.querySelector(".identity img").naturalWidth === 16);
+        const original = await session();
         await leave();
         await page.locator("#sample-controls summary").click();
         await open("first");
@@ -127,6 +235,7 @@ const { chromium } = require(process.env.PW || "playwright");
         await page.evaluate(() => transfers[1].controller.error(new Error("Disconnected")));
         await page.click("#return-player");
         assert.equal(await page.locator(".reader p").first().textContent(), "Corrected");
+        assert.deepEqual(await session(), { ...original, slug: "first" });
         assert.deepEqual(errors, []);
         console.log("Saved episode reading, switching, retry, offline playback, exports and edits passed.");
     } finally {
