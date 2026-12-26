@@ -145,21 +145,31 @@ function prepareSaved(data) {
 }
 
 let readingWhileLoading;
-async function openSaved(slug) {
+function openSaved(slug) {
     const controller = new AbortController();
+    // A resumed native job releases the studio controls when this returns.
+    // Let it finish on leave, even if a Blob read is still parsing ID3 tags.
+    const cancelled = new Promise(resolve =>
+        controller.signal.addEventListener("abort", () => resolve(), { once: true }));
+    return Promise.race([loadSaved(slug, controller), cancelled]);
+}
+
+async function loadSaved(slug, controller) {
     const { signal } = controller;
     setBusy(true);
     inputMessage("Opening episode…");
     try {
         const id = encodeURIComponent(slug);
-        const [meta, audio] = await Promise.all([
-            fetch(`/api/episodes/${id}`, { signal }), fetch(`/samples/${id}/episode.mp3`, { signal }),
-        ]);
-        if (!meta.ok || !audio.ok) throw new Error("Saved episode unavailable. Try generating a transcript.");
+        async function request(path) {
+            const response = await fetch(path, { signal });
+            if (!response.ok) throw new Error("Saved episode unavailable. Try generating a transcript.");
+            return response;
+        }
         // Preserve an existing session on download failure. Saved corrections
         // also need the final chapter base before we show any transcript.
         const canPreview = player.attachMedia && !recording && !state.audioFile && !state.context;
-        const transcript = meta.json().then(data => {
+        const transcript = request(`/api/episodes/${id}`).then(async response => {
+            const data = await response.json();
             if (canPreview && !signal.aborted && !data.edits) {
                 const info = prepareSaved(data);
                 player.load({ ...info, chapters: data.native ? data.chapters : [] });
@@ -171,7 +181,8 @@ async function openSaved(slug) {
             }
             return data;
         });
-        const [data, file] = await Promise.all([transcript, audio.blob()]);
+        const audio = request(`/samples/${id}/episode.mp3`).then(response => response.blob());
+        const [data, file] = await Promise.all([transcript, audio]);
         signal.throwIfAborted();
         const preview = readingWhileLoading === controller;
         const info = preview ? null : prepareSaved(data);
