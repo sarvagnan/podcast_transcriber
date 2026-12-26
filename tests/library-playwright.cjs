@@ -17,16 +17,18 @@ const engine = require(process.env.PW || "playwright")[process.argv[2] || "webki
         async function step(label, fn) {
             let timer;
             try {
-                return await Promise.race([page.evaluate(fn), new Promise((_, reject) => {
+                return await Promise.race([page.evaluate(fn, persistent), new Promise((_, reject) => {
                     timer = setTimeout(() => reject(new Error(label + " stalled")), 5000);
                 })]);
             } finally { clearTimeout(timer); }
         }
-        await step("saveEpisode", async () => {
+        await step("saveEpisode", async persistent => {
             const { saveEpisode } = await import("./library.js");
             const art = new Blob(["cover"], { type: "image/png" });
             const file = new File([Uint8Array.of(0, 42, 255)], "talk.mp3", { type: "audio/mpeg", lastModified: 1234 });
-            await saveEpisode({ id: "a", processedAt: 1, art }, { title: "Talk" }, file, { names: ["A"] });
+            if (persistent) file.arrayBuffer = () => { throw new Error("Unnecessary audio copy"); };
+            const data = { title: "Talk", chapters: [{ startTime: 0, title: "Original" }] };
+            await saveEpisode({ id: "a", processedAt: 1, art }, data, file, { names: ["A"] });
         });
         async function read() {
             const { recentEpisodes, readEpisode } = await import("./library.js");
@@ -47,6 +49,33 @@ const engine = require(process.env.PW || "playwright")[process.argv[2] || "webki
         });
         await page.reload();
         assert.deepEqual(await step("read after reload", read), [...expected, ["B"], 7, 7]);
+        if (persistent) {
+            // Verify the native storage format directly and seed legacy speaker and chapter edits.
+            assert.deepEqual(await step("native records and legacy edits", async () => {
+                const { readEpisode } = await import("./library.js");
+                const native = await new Promise((resolve, reject) => {
+                    const req = indexedDB.open("podcast-transcriber");
+                    req.onerror = () => reject(req.error);
+                    req.onsuccess = () => {
+                        const db = req.result;
+                        const tx = db.transaction(["recent", "audio", "edits"], "readwrite");
+                        const row = tx.objectStore("recent").get("a");
+                        const audio = tx.objectStore("audio").get("a");
+                        tx.objectStore("edits").put({ processedAt: 1,
+                            speakerMap: new Map([[0, { name: "Legacy" }]]), titles: ["Intro"] }, "a");
+                        tx.oncomplete = () => resolve([row.result.art instanceof Blob, audio.result instanceof File]);
+                        tx.onabort = () => reject(tx.error);
+                        db.close();
+                    };
+                });
+                const [, , , legacy] = await readEpisode("a");
+                return [...native, legacy.names, legacy.chapters[0].title];
+            }), [true, true, [[0, "Legacy"]], "Intro"]);
+            await step("restore edits", async () => {
+                const { saveEdits } = await import("./library.js");
+                await saveEdits({ id: "a", processedAt: 1 }, { names: ["B"] });
+            });
+        }
 
         // A quota error (even on the first write after reload) must not be
         // mistaken for lack of Blob support. A failed request must roll back
@@ -87,19 +116,47 @@ const engine = require(process.env.PW || "playwright")[process.argv[2] || "webki
             };
             const art = new Blob(["new"], { type: "image/jpeg" });
             const audio = new Blob(["audio"], { type: "audio/ogg" });
+            let buffer;
+            audio.arrayBuffer = async () => buffer = await Blob.prototype.arrayBuffer.call(audio);
             try {
                 await saveEpisode({ id: "a", processedAt: 3, art }, {}, audio);
+                if (buffer.transfer && buffer.byteLength) throw new Error("Temporary audio buffer retained");
             } finally {
                 IDBObjectStore.prototype.put = put;
             }
             const [row, , file, edits] = await readEpisode("a");
             return [file instanceof File, file.type, await file.text(), await row.art.text(), row.position, edits];
         }), [false, "audio/ogg", "audio", "new", undefined, undefined]);
-        assert.deepEqual(await step("removeEpisode", async () => {
-            const { removeEpisode, readEpisode, recentEpisodes } = await import("./library.js");
-            await removeEpisode("a");
-            return [await readEpisode("a"), await recentEpisodes()];
-        }), [[undefined, undefined, undefined], []]);
+
+        // Pause conversion, issue a later write, then let any already queued
+        // IndexedDB transactions run before the delayed save can commit.
+        assert.deepEqual(await step("overlapping saves", async () => {
+            const api = await import("./library.js");
+            const row = { id: "a", processedAt: 4 };
+            async function overlap(write) {
+                const started = Promise.withResolvers(), release = Promise.withResolvers();
+                const file = new Blob(["slow"]);
+                file.arrayBuffer = async () => {
+                    started.resolve();
+                    await release.promise;
+                    return Blob.prototype.arrayBuffer.call(file);
+                };
+                const save = api.saveEpisode(row, {}, file);
+                await started.promise;
+                const later = write();
+                await api.recentEpisodes();
+                release.resolve();
+                await Promise.all([save, later]);
+                return api.readEpisode(row.id);
+            }
+            const [saved, , , edits] = await overlap(() => Promise.all([
+                api.savePosition({ ...row, position: 9 }), api.saveEdits(row, { names: ["C"] }),
+            ]));
+            const [, , newest] = await overlap(() =>
+                api.saveEpisode({ ...row, processedAt: 5 }, {}, new Blob(["latest"])));
+            const removed = await overlap(() => api.removeEpisode("a"));
+            return [saved.position, edits?.names, await newest.text(), removed, await api.recentEpisodes()];
+        }), [9, ["C"], "latest", [undefined, undefined, undefined], []]);
         console.log(engine.name(), persistent ? "persistent" : "ephemeral", "episode storage passed");
     } finally {
         await browser.close();

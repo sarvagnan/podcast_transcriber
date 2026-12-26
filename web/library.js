@@ -70,7 +70,10 @@ async function storeBytes(blob) {
 
 function restoreBlob(value) {
     if (!(value?.bytes instanceof ArrayBuffer)) return value;
-    return value.name === undefined ? new Blob([value.bytes], value) : new File([value.bytes], value.name, value);
+    const blob = value.name === undefined ? new Blob([value.bytes], value) : new File([value.bytes], value.name, value);
+    // The constructor copied the bytes. Release our temporary copy promptly.
+    value.bytes.transfer?.(0);
+    return blob;
 }
 
 export async function episodeId(feed, episode) {
@@ -92,9 +95,33 @@ export async function recentEpisodes() {
     return rows.sort((a, b) => b.processedAt - a.processedAt);
 }
 
-export async function saveEpisode(row, data, file, changes) {
+// Preparation happens before the IndexedDB transaction. Keep full writes in
+// order across tabs and allow only one fallback recording buffer at a time.
+// Position and edit writes only wait for this tab's save of the same episode.
+const pending = new Map();
+function afterSave(id, write) {
+    const save = pending.get(id);
+    return save ? save.then(write, write) : write();
+}
+
+function writeEpisode(id, write) {
+    const result = navigator.locks
+        ? navigator.locks.request("podcast-transcriber:episodes", write)
+        : afterSave(id, write);
+    pending.set(id, result);
+    const clear = () => { if (pending.get(id) === result) pending.delete(id); };
+    result.then(clear, clear);
+    return result;
+}
+
+export function saveEpisode(row, data, file, changes) {
+    return writeEpisode(row.id, () => storeEpisode(row, data, file, changes));
+}
+
+async function storeEpisode(row, data, file, changes) {
     blobSupport ??= probeBlobs().catch(error => { blobSupport = null; throw error; });
-    if (!await blobSupport) {
+    const native = await blobSupport;
+    if (!native) {
         if (row.art) row = { ...row, art: await storeBytes(row.art) };
         file = await storeBytes(file);
     }
@@ -102,6 +129,9 @@ export async function saveEpisode(row, data, file, changes) {
         recent.put(row, row.id);
         results.put(data, row.id);
         audio.put(file, row.id);
+        // put() already cloned the bytes. Don't retain the extra recording
+        // buffer while IndexedDB flushes the transaction.
+        if (!native) file.bytes.transfer?.(0);
         positions.delete(row.id);
         if (changes) edits.put({ processedAt: row.processedAt, changes }, row.id);
         else edits.delete(row.id);
@@ -129,19 +159,20 @@ export async function readEpisode(id) {
 }
 
 export function removeEpisode(id) {
-    return transaction(stores, "readwrite", (...tables) => tables.forEach(table => table.delete(id)));
+    return writeEpisode(id, () => transaction(stores, "readwrite",
+        (...tables) => tables.forEach(table => table.delete(id))));
 }
 
 // Queue the write and commit together. A read-modify-write callback can
 // disappear on reload. Neither update can recreate a deleted episode.
 export function savePosition({ id, processedAt, position }) {
-    return transaction(["positions"], "readwrite", store => {
+    return afterSave(id, () => transaction(["positions"], "readwrite", store => {
         store.put({ id, processedAt, position }, id);
-    }, true);
+    }, true));
 }
 
 export function saveEdits({ id, processedAt }, changes) {
-    return transaction(["edits"], "readwrite", store => {
+    return afterSave(id, () => transaction(["edits"], "readwrite", store => {
         store.put({ processedAt, changes }, id);
-    }, true);
+    }, true));
 }
