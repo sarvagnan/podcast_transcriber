@@ -28,6 +28,16 @@ uv run python pipeline/run.py episode.mp3 --transcribe --diarize --combine
 
 Open `runs/episode/combined.md` for the transcript with numbered speakers. This selection downloads model files as needed and makes no language model calls. Use a separate output directory for each recording. Two audio files with the same stem otherwise share the same cache.
 
+### Preview a single episode
+
+```bash
+uv run python pipeline/run.py episode.mp3 --limit-seconds 30 --transcribe --diarize --combine
+```
+
+This writes the WAV and all stage outputs to `runs/episode/previews/30s/`. With an explicit `--out-dir`, look under its `previews/30s/` subdirectory. Repeat the same limit to resume a preview, including when running later stages alone. Omit the limit for a full run. Each duration has its own cache, so delete unused preview directories to reclaim space.
+
+The runner uses the first whole 16 kHz samples covered by the limit (at least one sample). It reads an existing full WAV when available or stops decoding the source once it has enough samples. Use `--force` with the source file to refresh a preview. Older runs may have saved limited transcripts directly in the full output directory. Use a fresh directory or rerun all required stages with `--force` in that case.
+
 ### Full pipeline
 
 The default stages invoke the configured language model. By default the runner calls the Codex CLI with `gpt-6.1-terra`. Make sure your account can use that model or select a different adapter and model below. Depending on the adapter, transcript excerpts and show notes can leave your device. Use public feeds for URL examples. Command history and logs can contain command-line arguments.
@@ -179,3 +189,32 @@ uv run python pipeline/build_player.py runs/podcasts/example runs/podcast-transc
 ```
 
 The source directory must contain `episode.mp3`, `base/corrected.json` and `base/chapters.json`. Open the resulting `index.html` with its companion files alongside it. The player needs no model downloads or server. Use a dedicated output folder and review the episode notes before sharing. For short episodes, `--inline-audio` embeds a 40 kbps mono MP3 so seeking works on hosts without byte ranges. Omit it to keep the original audio as a separate file.
+
+## Measuring preview preparation
+
+To measure preparation alone with a synthetic ten-minute recording, run the following from the repository root. The first decode reproduces the old full conversion. The second uses the 30-second cap and verifies the PCM against the full decode.
+
+```bash
+uv run python - <<'PY'
+import subprocess, sys, tempfile, time, wave
+from pathlib import Path
+sys.path.insert(0, "pipeline")
+from run import _prepare_audio
+
+with tempfile.TemporaryDirectory() as folder:
+    source = Path(folder) / "tone.mp3"
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                    "sine=frequency=440:duration=600", str(source)], check=True)
+    samples = []
+    for name, frames in [("full", None), ("preview", 30 * 16000)]:
+        wav = source.with_name(name + ".wav")
+        start = time.perf_counter()
+        _prepare_audio(source, wav, frames, to_stderr=True)
+        print(name, time.perf_counter() - start, "seconds,", wav.stat().st_size, "bytes")
+        with wave.open(str(wav)) as stream:
+            if frames:
+                assert stream.getnframes() == frames
+            samples.append(stream.readframes(30 * 16000))
+    assert samples[0] == samples[1]
+PY
+```
