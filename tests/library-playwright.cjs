@@ -8,17 +8,19 @@ const engine = require(process.env.PW || "playwright")[process.argv[2] || "webki
     const options = { channel: process.env.PW_CHANNEL };
     const browser = persistent ? await engine.launchPersistentContext("", options) : await engine.launch(options);
     try {
-        const page = await browser.newPage();
-        await page.route("http://localhost/**", route => route.request().url().endsWith("/library.js")
+        const context = persistent ? browser : await browser.newContext();
+        const page = await context.newPage();
+        await context.route("http://localhost/**", route => route.request().url().endsWith("/library.js")
             ? route.fulfill({ path: path.join(__dirname, "../web/library.js"), contentType: "text/javascript" })
             : route.fulfill({ contentType: "text/html", body: "<!doctype html>" }));
         await page.goto("http://localhost/");
         // page.evaluate has no timeout. A failed Blob write can leave the promise pending forever.
-        async function step(label, fn) {
+        async function step(label, fn, tab = page, arg = persistent) {
             let timer;
             try {
-                return await Promise.race([page.evaluate(fn, persistent), new Promise((_, reject) => {
-                    timer = setTimeout(() => reject(new Error(label + " stalled")), 5000);
+                return await Promise.race([tab.evaluate(fn, arg), new Promise((_, reject) => {
+                    // Disk-backed profiles can wait behind slow writes on a busy host.
+                    timer = setTimeout(() => reject(new Error(label + " stalled")), persistent ? 60000 : 5000);
                 })]);
             } finally { clearTimeout(timer); }
         }
@@ -84,13 +86,19 @@ const engine = require(process.env.PW || "playwright")[process.argv[2] || "webki
             const { saveEpisode } = await import("./library.js");
             const put = IDBObjectStore.prototype.put;
             const errors = [];
-            for (const failure of ["quota", "duplicate"]) {
+            for (const failure of ["quota", "duplicate", "write quota", "abort"]) {
                 IDBObjectStore.prototype.put = function(value, key) {
                     if (failure === "quota") {
                         IDBObjectStore.prototype.put = put;
                         throw new DOMException("Full", "QuotaExceededError");
                     }
-                    if (this.name === "audio" && key === "a") return this.add(value, key);
+                    if (this.name === "audio" && key === "a") {
+                        if (failure === "duplicate") return this.add(value, key);
+                        if (failure === "write quota") throw new DOMException("Full", "QuotaExceededError");
+                        const req = put.call(this, value, key);
+                        req.onsuccess = () => this.transaction.abort();
+                        return req;
+                    }
                     return put.call(this, value, key);
                 };
                 try {
@@ -102,7 +110,7 @@ const engine = require(process.env.PW || "playwright")[process.argv[2] || "webki
                 }
             }
             return errors;
-        }), ["QuotaExceededError", "ConstraintError"]);
+        }), ["QuotaExceededError", "ConstraintError", "QuotaExceededError", "AbortError"]);
         assert.deepEqual(await step("read after rollback", read), [...expected, ["B"], 7, 7]);
 
         // Exercise the fallback on browsers that normally store native Blobs too.
@@ -157,6 +165,62 @@ const engine = require(process.env.PW || "playwright")[process.argv[2] || "webki
             const removed = await overlap(() => api.removeEpisode("a"));
             return [saved.position, edits?.names, await newest.text(), removed, await api.recentEpisodes()];
         }), [9, ["C"], "latest", [undefined, undefined, undefined], []]);
+
+        // No Web Locks in either tab. The first tab is still using byte storage.
+        const other = await context.newPage();
+        await other.goto("http://localhost/");
+        for (const tab of [page, other]) {
+            await tab.evaluate(() => { Object.defineProperty(navigator, "locks", { value: undefined }); });
+        }
+        const outcomes = [];
+        for (const action of ["replace", "delete"]) {
+            await step("pause first tab", async () => {
+                const api = await import("./library.js");
+                const ready = Promise.withResolvers();
+                window.resume = Promise.withResolvers();
+                const file = new Blob(["slow"]);
+                file.arrayBuffer = async () => {
+                    ready.resolve();
+                    await resume.promise;
+                    return Blob.prototype.arrayBuffer.call(file);
+                };
+                window.first = api.saveEpisode({ id: "a", processedAt: 6 }, {}, file)
+                    .then(() => "saved", error => error.name);
+                await ready.promise;
+            });
+            await step("second tab " + action, async action => {
+                const api = await import("./library.js");
+                if (action === "delete") await api.removeEpisode("a");
+                else await api.saveEpisode({ id: "a", processedAt: 7 }, {}, new Blob(["other"]));
+            }, other, action);
+            outcomes.push(await step("finish first tab", async () => {
+                resume.resolve();
+                const outcome = await first;
+                const [, , file] = await (await import("./library.js")).readEpisode("a");
+                return [outcome, await file?.text()];
+            }));
+        }
+        assert.deepEqual(outcomes, [["AbortError", "other"], ["AbortError", undefined]]);
+        assert.deepEqual(await step("clean up a failed conversion", async () => {
+            const api = await import("./library.js");
+            const file = new Blob(["unreadable"]);
+            file.arrayBuffer = async () => { throw new DOMException("Read failed", "NotReadableError"); };
+            const error = await api.saveEpisode({ id: "a", processedAt: 8 }, {}, file)
+                .then(() => "saved", error => error.name);
+            const keys = await new Promise((resolve, reject) => {
+                const req = indexedDB.open("podcast-transcriber");
+                req.onerror = () => reject(req.error);
+                req.onsuccess = () => {
+                    const db = req.result;
+                    const all = db.transaction("audio").objectStore("audio").getAllKeys();
+                    all.onsuccess = () => resolve(all.result);
+                    all.onerror = () => reject(all.error);
+                    db.close();
+                };
+            });
+            return [error, keys, await api.recentEpisodes()];
+        }), ["NotReadableError", [], []]);
+        await other.close();
         console.log(engine.name(), persistent ? "persistent" : "ephemeral", "episode storage passed");
     } finally {
         await browser.close();
