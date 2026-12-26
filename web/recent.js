@@ -1,6 +1,6 @@
 import { fmtTime } from "./rss.js";
 import { dateLabel } from "./feed.js";
-import { recentEpisodes, removeEpisode, saveEdits, savePosition } from "./library.js";
+import { recentPage, removeEpisode, saveEdits, savePosition } from "./library.js";
 
 const $ = id => document.getElementById(id);
 
@@ -12,14 +12,15 @@ export function setupRecent({ audio, play, message }) {
         try { localStorage.setItem(preference, String(save.checked)); } catch {}
     };
     const list = $("recent-list");
+    const more = $("more-recent");
     const urls = [];
-    let rows = [], current, limit = 5;
+    let rows = [], ids = new Set(), current, limit = 5;
     function render() {
         for (const url of urls.splice(0)) URL.revokeObjectURL(url);
         list.replaceChildren();
         $("recent").hidden = !rows.length;
-        $("more-recent").hidden = rows.length <= limit;
-        for (const row of rows.slice(0, limit)) {
+        more.hidden = rows.length >= ids.size;
+        for (const row of rows) {
             const item = document.createElement("div");
             item.innerHTML = `<button class="replay"><img alt=""><span><b></b><small></small></span>
                 <strong></strong></button><button class="remove">Remove</button>`;
@@ -43,16 +44,23 @@ export function setupRecent({ audio, play, message }) {
             };
             list.append(item);
         }
-        const saved = new Set(rows.map(r => r.id));
         for (const button of document.querySelectorAll("#episode-list [data-id]")) {
-            button.querySelector(".transcribe").firstChild.data = saved.has(button.dataset.id) ? "Play" : "Transcribe";
+            button.querySelector(".transcribe").firstChild.data = ids.has(button.dataset.id) ? "Play" : "Transcribe";
         }
     }
     async function refresh() {
-        rows = await recentEpisodes();
+        ({ rows, ids } = await recentPage(limit));
         render();
     }
-    $("more-recent").onclick = () => { limit += 5; render(); };
+    more.onclick = async () => {
+        more.disabled = true;
+        limit += 5;
+        try { await refresh(); }
+        catch {
+            limit -= 5;
+            message("Could not load more saved episodes.");
+        } finally { more.disabled = false; }
+    };
     const ready = refresh().catch(() => message("Browser storage unavailable. Export your results before leaving."));
     function failed() {
         message("Could not update this saved episode. Export changes before leaving.");
@@ -75,7 +83,7 @@ export function setupRecent({ audio, play, message }) {
         ready, refresh,
         get saved() { return !!current; },
         save(changes) { if (current) return saveEdits(current, changes); },
-        has: id => rows.some(r => r.id === id),
+        has: id => ids.has(id),
         track(row) { current = row; },
         leavePlayer() { remember(true); render(); },
         reset() { remember(true); current = null; },

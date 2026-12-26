@@ -1,0 +1,224 @@
+// No server, user profile, network services or model downloads required.
+const assert = require("node:assert/strict");
+const path = require("node:path");
+const { chromium } = require(process.env.PW || "playwright");
+
+async function fixture(browser) {
+    const page = await browser.newPage();
+    const root = path.resolve("web");
+    await page.route("**/*", route => {
+        const url = new URL(route.request().url());
+        if (url.origin !== "http://localhost") return route.abort();
+        if (url.pathname === "/") return route.fulfill({ contentType: "text/html", body: `
+            <input id="save-episode" type="checkbox"><audio></audio><div id="studio"></div>
+            <section id="recent" hidden><div id="recent-list"></div><button id="more-recent"></button></section>
+            <div id="episode-list"><button data-id="a"><span class="transcribe">Transcribe</span></button></div>` });
+        const file = path.join(root, url.pathname);
+        return file.startsWith(root + path.sep) ? route.fulfill({ path: file }) : route.abort();
+    });
+    await page.goto("http://localhost/");
+    return page;
+}
+
+async function seed({ version = 2, size, art }) {
+    const db = await new Promise((resolve, reject) => {
+        const req = indexedDB.open("podcast-transcriber", version);
+        req.onupgradeneeded = () => {
+            for (const name of ["recent", "positions", "results", "audio"]) req.result.createObjectStore(name);
+            if (version === 2) req.result.createObjectStore("edits");
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+    });
+    let cover;
+    if (art) {
+        const canvas = document.createElement("canvas");
+        canvas.width = canvas.height = 256;
+        const ctx = canvas.getContext("2d"), pixels = ctx.createImageData(256, 256);
+        for (let i = 0; i < pixels.data.length; i++) {
+            pixels.data[i] = i % 4 === 3 ? 255 : (i * 7 + i % 103) % 256;
+        }
+        ctx.putImageData(pixels, 0, 0);
+        cover = await new Promise(resolve => canvas.toBlob(resolve, "image/jpeg", .75));
+    }
+    // Regression cases use a tie spanning both page boundaries, with old 'a' and new 'm'.
+    const count = size ?? 13;
+    for (let n = 0; n < count; n += 100) {
+        const tx = db.transaction(db.objectStoreNames, "readwrite");
+        for (let i = n; i < Math.min(n + 100, count); i++) {
+            const id = size ? String(i).padStart(64, "0") : String.fromCharCode(97 + i);
+            const processedAt = size ? 1750000000000 - i * 10000000 : i === 0 ? 1 : i === 12 ? 3 : 2;
+            const title = size ? "Saved episode " + i + " with a recognizable title" : id;
+            tx.objectStore("recent").put({ id, processedAt, title, show: "The perfect podcast",
+                art: cover, duration: 1950, size: 20_000_000, position: 0, warning: "" }, id);
+            if (size || id !== "c") tx.objectStore("positions").put({
+                id, processedAt: id === "b" ? 1 : processedAt, position: 45,
+            }, id);
+        }
+        if (!size) {
+            tx.objectStore("results").put({ chapters: [] }, "a");
+            tx.objectStore("audio").put(new Blob(["test"]), "a");
+            if (version === 2) tx.objectStore("edits").put({ processedAt: 1, changes: ["test"] }, "a");
+        }
+        await new Promise((resolve, reject) => {
+            tx.oncomplete = resolve;
+            tx.onabort = () => reject(tx.error);
+        });
+    }
+    db.close();
+    return cover?.size || 0;
+}
+
+async function start(page) {
+    await page.reload();
+    await page.evaluate(async () => {
+        window.setup = (await import("./recent.js")).setupRecent;
+        window.lib = await import("./library.js");
+    });
+    await page.context().setOffline(true);
+    return page.evaluate(async () => {
+        const reads = {};
+        for (const type of [IDBObjectStore, IDBIndex]) {
+            for (const method of ["getAll", "get", "getAllKeys"]) {
+                const original = type.prototype[method];
+                type.prototype[method] = function (...args) {
+                    const name = method === "getAllKeys" ? "keys" : (this.objectStore || this).name;
+                    const req = original.apply(this, args);
+                    req.addEventListener("success", () => {
+                        reads[name] = (reads[name] || 0) + (method === "get" ? 1 : req.result.length);
+                    });
+                    return req;
+                };
+            }
+        }
+        let upgrade = 0;
+        const open = indexedDB.open.bind(indexedDB);
+        indexedDB.open = (...args) => {
+            const req = open(...args);
+            req.addEventListener("upgradeneeded", () => {
+                const t = performance.now();
+                req.addEventListener("success", () => { upgrade = performance.now() - t; });
+            });
+            return req;
+        };
+        window.messages = [];
+        const t = performance.now();
+        window.recent = setup({ audio: document.querySelector("audio"), play() {}, message: m => messages.push(m) });
+        await recent.ready;
+        if (messages.length) throw Error(messages[0]);
+        return { elapsed: performance.now() - t, upgrade, reads };
+    });
+}
+
+async function regression(browser) {
+    for (const version of [1, 2]) {
+        const page = await fixture(browser);
+        const errors = [];
+        page.on("pageerror", e => errors.push(e.message));
+        await page.evaluate(seed, { version, art: true });
+        const { reads } = await start(page);
+        assert.deepEqual(reads, { keys: 13, recent: 5, positions: 5 });
+        const titles = () => page.locator(".replay b").allTextContents();
+        const order = [..."mbcdefghijkla"];
+        assert.deepEqual(await titles(), order.slice(0, 5));
+        assert.deepEqual(await page.locator(".replay strong").allTextContents(),
+            ["Resume 0:00:45", "Play", "Play", "Resume 0:00:45", "Resume 0:00:45"]);
+        assert.equal(await page.locator(".transcribe").textContent(), "Play");
+        assert.deepEqual(await page.evaluate(async () => {
+            const [row, data, file, changes] = await lib.readEpisode("a");
+            const all = await lib.recentEpisodes();
+            return [row.position, data.chapters, await file.text(), changes, all.map(r => r.id),
+                all.every(r => recent.has(r.id)), recent.has("unknown")];
+        }), [45, [], "test", version === 2 ? ["test"] : undefined, order, true, false]);
+
+        // Interrupt a read after it has started. Keep the old list and allow a retry.
+        const more = () => page.locator("#more-recent").evaluate(button => button.onclick());
+        await page.evaluate(() => {
+            const get = IDBObjectStore.prototype.get;
+            IDBObjectStore.prototype.get = function (...args) {
+                const req = get.apply(this, args);
+                IDBObjectStore.prototype.get = get;
+                req.addEventListener("success", () => this.transaction.abort());
+                return req;
+            };
+        });
+        await more();
+        assert.deepEqual(await titles(), order.slice(0, 5));
+        assert.deepEqual(await page.evaluate(() => messages), ["Could not load more saved episodes."]);
+        assert.ok(await page.isEnabled("#more-recent"));
+        await more();
+        assert.deepEqual(await titles(), order.slice(0, 10));
+        await more();
+        assert.deepEqual(await titles(), order);
+        assert.ok(await page.isHidden("#more-recent"));
+        await page.evaluate(async () => {
+            await lib.removeEpisode("a");
+            await lib.savePosition({ id: "a", processedAt: 1, position: 90 });
+            await lib.saveEpisode({ id: "l", title: "Updated", processedAt: 4, duration: 99, size: 10 },
+                {}, new Blob(["new"]));
+            await recent.refresh();
+        });
+        assert.deepEqual(await titles(), ["Updated", ...order.slice(0, -2)]);
+        assert.equal(await page.locator(".replay strong").first().textContent(), "Play");
+        assert.equal(await page.locator(".transcribe").textContent(), "Transcribe");
+        assert.equal(await page.evaluate(() => recent.has("a")), false);
+        assert.deepEqual(errors, []);
+        await page.context().close();
+    }
+    // An interrupted upgrade must leave the v2 database usable on retry.
+    const page = await fixture(browser);
+    await page.evaluate(seed, { size: 1 });
+    await page.addInitScript(() => {
+        const createIndex = IDBObjectStore.prototype.createIndex;
+        IDBObjectStore.prototype.createIndex = function (...args) {
+            const index = createIndex.apply(this, args);
+            IDBObjectStore.prototype.createIndex = createIndex;
+            this.transaction.abort();
+            return index;
+        };
+    });
+    await assert.rejects(start(page), /Browser storage unavailable/);
+    await page.evaluate(() => recent.refresh());
+    assert.equal(await page.locator(".replay").count(), 1);
+    assert.ok(await page.isHidden("#more-recent"));
+    await page.context().close();
+    console.log("Recent episode upgrades, bounded reads, ties, playback positions, feed and retry passed");
+}
+
+async function benchmark(browser) {
+    console.log("Chromium", browser.version(), "offline, times in ms");
+    for (const [size, art, rate] of [[5,1,1], [50,1,1], [500,1,1], [2000,1,1], [2000,1,4], [10000,0,4]]) {
+        const page = await fixture(browser);
+        const bytes = await page.evaluate(seed, { size, art });
+        const session = await page.context().newCDPSession(page);
+        await session.send("Emulation.setCPUThrottlingRate", { rate });
+        const first = await start(page);
+        await page.context().setOffline(false);
+        const cold = await start(page);
+        const warm = await page.evaluate(async () => {
+            const times = [];
+            for (let i = 0; i < 7; i++) {
+                const t = performance.now();
+                await recent.refresh();
+                times.push(performance.now() - t);
+            }
+            return times.sort((a, b) => a - b)[3];
+        });
+        assert.equal(await page.locator(".replay").count(), 5);
+        assert.equal(await page.locator(".replay strong").first().textContent(), "Resume 0:00:45");
+        assert.ok(await page.evaluate(i => recent.has(String(i).padStart(64, "0")), size - 1));
+        console.log(JSON.stringify({ size, bytes, rate, first: first.elapsed, upgrade: first.upgrade,
+            cold: cold.elapsed, warm, reads: cold.reads }, (_, v) => typeof v === "number" ? +v.toFixed(1) : v));
+        await page.context().close();
+    }
+}
+
+(async () => {
+    const browser = await chromium.launch({ channel: process.env.PW_CHANNEL });
+    try {
+        if (process.argv.includes("--bench")) await benchmark(browser);
+        else await regression(browser);
+    } finally {
+        await browser.close();
+    }
+})().catch(error => { console.error(error); process.exitCode = 1; });
