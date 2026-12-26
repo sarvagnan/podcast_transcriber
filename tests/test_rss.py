@@ -26,14 +26,14 @@ def origin(body, *, encoding=None, length=True, kind="application/rss+xml"):
     return headers.encode() + b"\r\n" + body
 
 
-def proxy(*responses, audio=False, get=False, disconnect=None):
+def proxy(*responses, audio=False, get=False, disconnect=None, version="HTTP/1.1"):
     """Run the handler, capturing outbound requests and parsing its HTTP response."""
     payload = json.dumps({"url": URL}).encode()
     path = "audio" if audio else "rss"
-    request = (f"POST /api/{path} HTTP/1.1\r\nHost: localhost:8765\r\n"
+    request = (f"POST /api/{path} {version}\r\nHost: localhost:8765\r\n"
                f"Content-Type: application/json\r\nContent-Length: {len(payload)}\r\n\r\n")
     if get:
-        request = f"GET /api/rss?url={URL} HTTP/1.1\r\nHost: localhost:8765\r\n\r\n"
+        request = f"GET /api/rss?url={URL} {version}\r\nHost: localhost:8765\r\n\r\n"
         payload = b""
     client = Mock()
     client.makefile.return_value = io.BytesIO(request.encode() + payload)
@@ -64,6 +64,74 @@ def proxy(*responses, audio=False, get=False, disconnect=None):
 
 
 class PodcastProxy(unittest.TestCase):
+    def test_close_delimited_feeds_require_complete_xml_and_gzip(self):
+        for encoding, data in [(None, RSS), ("gzip", gzip.compress(RSS))]:
+            with self.subTest(encoding=encoding):
+                result, _ = proxy(origin(data, encoding=encoding, length=False))
+                self.assertEqual(result.read(), RSS)
+        for encoding, data in [
+            (None, RSS[:-6]),
+            ("gzip", gzip.compress(RSS[:-6])),  # complete member, incomplete XML
+            ("gzip", gzip.compress(RSS)[:-1]),
+            (None, RSS[:-6] + b"<!-- </rss> -->"),
+            (None, RSS + b"<rss/>"),
+        ]:
+            with self.subTest(encoding=encoding, size=len(data)):
+                result, _ = proxy(origin(data, encoding=encoding, length=False))
+                with self.assertRaises(http.client.IncompleteRead):
+                    result.read()
+
+    def test_xml_validation(self):
+        for data in [
+            b"<rss><channel></rss>",
+            b"<html><!-- <rss/> --></html>",
+            b"<rss>\xff</rss>",
+            b'<!DOCTYPE rss [<!ENTITY example "text">]><rss>&example;</rss>',
+            b"<rss>" + b"<x>" * 256 + b"</x>" * 256 + b"</rss>",
+        ]:
+            with self.subTest(prefix=data[:20]):
+                result, _ = proxy(origin(gzip.compress(data), encoding="gzip"))
+                self.assertEqual(result.status, 422)
+        valid = (b'<?xml version="1.0"?><rss xmlns:i="urn:test"><channel><i:title>'
+                 b'<![CDATA[</rss>]]> &amp; ' + "é".encode() + b'</i:title></channel></rss><!-- end -->')
+        self.assertEqual(b"".join(serve._rss_chunks(bytes([b]) for b in valid)), valid)
+        result, _ = proxy(origin(b"<rss><!--" + b"x" * 1_100_000 + b"--></rss>"))
+        with self.assertRaises(http.client.IncompleteRead):
+            result.read()
+
+    def test_http_10_get_requires_validated_decoded_length(self):
+        for encoding, data in [(None, RSS), ("gzip", gzip.compress(RSS))]:
+            with self.subTest(encoding=encoding):
+                result, _ = proxy(origin(data, encoding=encoding, length=False), get=True, version="HTTP/1.0")
+                self.assertFalse(result.chunked)
+                self.assertEqual(result.length, len(RSS))
+                self.assertEqual(result.read(), RSS)
+                result, _ = proxy(origin(data, encoding=encoding)[:-1], get=True, version="HTTP/1.0")
+                self.assertEqual(result.status, 502)
+        result, _ = proxy(origin(RSS[:-6], length=False), get=True, version="HTTP/1.0")
+        self.assertEqual(result.status, 422)
+
+    def test_upstream_timeout_before_or_during_response(self):
+        class Timeout(io.BytesIO):
+            def read(self, size):
+                if not self.remaining:
+                    raise TimeoutError()
+                self.remaining -= 1
+                return super().read(size)
+
+        for encoding, data in [(None, RSS), ("gzip", gzip.compress(RSS, compresslevel=0))]:
+            for reads in (0, 2):
+                with self.subTest(encoding=encoding, reads=reads):
+                    upstream = Timeout(origin(data, encoding=encoding))
+                    upstream.remaining = reads
+                    result, _ = proxy(upstream)
+                    self.assertTrue(upstream.closed)
+                    if reads:
+                        with self.assertRaises(http.client.IncompleteRead):
+                            result.read()
+                    else:
+                        self.assertEqual(result.status, 502)
+
     def test_gzip_after_redirect(self):
         redirect = b"HTTP/1.1 302 Found\r\nLocation: /latest\r\n\r\n"
         result, requests = proxy(redirect, origin(gzip.compress(RSS), encoding="GZip"))

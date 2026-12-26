@@ -25,10 +25,11 @@ import tempfile
 import urllib.parse
 import ssl
 import zlib
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
+from xml.parsers import expat
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
@@ -253,6 +254,46 @@ def _gzip_chunks(chunks):
         yield bytes(pending)
 
 
+def _rss_chunks(chunks):
+    """Check XML completeness without building a tree or resolving entities."""
+    parser = expat.ParserCreate("UTF-8", intern=None)
+    depth = 0
+
+    def start(name, attrs):
+        nonlocal depth
+        if not depth and name.lower() != "rss":
+            raise PodcastError(422, "This link did not return RSS. Paste the podcast’s feed URL.")
+        depth += 1
+        if depth > 256:
+            raise PodcastError(422, "Feed XML is too deeply nested.")
+
+    def end(name):
+        nonlocal depth
+        depth -= 1
+
+    def doctype(name, system, public, internal):
+        if internal:
+            raise PodcastError(422, "Feed XML contains an unsupported internal DTD.")
+
+    parser.StartElementHandler = start
+    parser.EndElementHandler = end
+    parser.StartDoctypeDeclHandler = doctype
+    size = 0
+    try:
+        for chunk in chunks:
+            parser.Parse(chunk, False)
+            size += len(chunk)
+            # Bound the unfinished token Expat can retain across reads.
+            if size - parser.CurrentByteIndex > 1024 * 1024:
+                raise PodcastError(422, "Feed XML token is too large.")
+            yield chunk
+        # A close-delimited response may end cleanly in the middle of the XML,
+        # including exactly at the boundary of a valid gzip member.
+        parser.Parse(b"", True)
+    except expat.ExpatError as exc:
+        raise PodcastError(422, "The podcast feed contains incomplete or invalid XML.") from exc
+
+
 class Handler(SimpleHTTPRequestHandler):
     def parse_request(self):
         if not super().parse_request():
@@ -294,7 +335,7 @@ class Handler(SimpleHTTPRequestHandler):
     def _podcast(self, url, *, audio=False):
         started = False
         try:
-            with _fetch(url, audio=audio) as (response, final_url):
+            with _fetch(url, audio=audio) as (response, final_url), ExitStack() as stack:
                 kind = response.headers.get_content_type()
                 limit = MAX_AUDIO if audio else MAX_FEED
                 too_large = "Audio exceeds 512 MiB." if audio else "Feed exceeds 64 MiB."
@@ -316,9 +357,20 @@ class Handler(SimpleHTTPRequestHandler):
                         chunks = _gzip_chunks(chunks)
                     elif encoding != "identity":
                         raise PodcastError(502, "Unsupported feed encoding.")
-                    # Some browsers accept a short Content-Length body. Require the
-                    # final chunk for identity feeds as well as decoded gzip feeds.
-                    length = None
+                    chunks = _rss_chunks(chunks)
+                    if self.request_version == "HTTP/1.0":
+                        # Legacy clients cannot decode chunks. Validate first so a
+                        # failed upstream read never looks like a complete feed.
+                        spool = stack.enter_context(tempfile.SpooledTemporaryFile(max_size=65536))
+                        for part in chunks:
+                            spool.write(part)
+                        length = spool.tell()
+                        spool.seek(0)
+                        chunks = iter(lambda: spool.read(65536), b"")
+                    else:
+                        # Firefox can accept a short Content-Length body. Require
+                        # the final chunk for both identity and gzip responses.
+                        length = None
                 chunk = next(chunks, b"")
                 if audio:
                     if (response.getheader("Content-Type") and kind.startswith("text/")) or kind in ("application/json", "application/xml", "application/rss+xml"):
@@ -328,8 +380,6 @@ class Handler(SimpleHTTPRequestHandler):
                     if not kind.startswith("audio/"):
                         kind = "application/octet-stream"
                 else:
-                    if not re.search(rb"<rss\b", chunk[:4096], re.I):
-                        raise PodcastError(422, "This link did not return RSS. Paste the podcast’s feed URL.")
                     kind = "application/xml; charset=utf-8"
                 # Only terminate the chunked response after a clean EOF, including
                 # gzip trailer validation. A partial download must fail in the browser.
