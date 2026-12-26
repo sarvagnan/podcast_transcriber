@@ -1,0 +1,166 @@
+"""Local podcast proxy tests with real HTTP framing and in-memory sockets."""
+
+import gzip
+import http.client
+import io
+import json
+import random
+import time
+import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+from web import serve
+
+
+URL = "http://example.org/feed"
+RSS = b"<rss><channel>" + b"<item>episode</item>" * 12000 + b"</channel></rss>"
+
+
+def origin(body, *, encoding=None, length=True, kind="application/rss+xml"):
+    headers = f"HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\n"
+    if length:
+        headers += f"Content-Length: {len(body)}\r\n"
+    if encoding:
+        headers += f"Content-Encoding: {encoding}\r\n"
+    return headers.encode() + b"\r\n" + body
+
+
+def proxy(*responses, audio=False):
+    """Run the POST handler, capturing outbound requests and parsing its HTTP response."""
+    payload = json.dumps({"url": URL}).encode()
+    path = "audio" if audio else "rss"
+    request = (f"POST /api/{path} HTTP/1.1\r\nHost: localhost:8765\r\n"
+               f"Content-Type: application/json\r\nContent-Length: {len(payload)}\r\n\r\n")
+    client = Mock()
+    client.makefile.return_value = io.BytesIO(request.encode() + payload)
+    output = io.BytesIO()
+    client.sendall.side_effect = output.write
+    sockets = []
+    for response in responses:
+        sock = Mock()
+        sock.makefile.return_value = io.BytesIO(response) if isinstance(response, bytes) else response
+        sockets.append(sock)
+
+    def resolve(host, port, **kwargs):
+        addr = "127.0.0.1" if host == "localhost" else "8.8.8.8"
+        return [(2, 1, 6, "", (addr, port))]
+
+    with patch.object(serve.socket, "getaddrinfo", resolve), \
+            patch.object(serve.socket, "create_connection", side_effect=sockets):
+        serve.Handler(client, ("127.0.0.1", 1234), SimpleNamespace(server_port=8765))
+    output.seek(0)
+    client.makefile.return_value = output
+    result = http.client.HTTPResponse(client)
+    result.begin()
+    return result, [sock.sendall.call_args.args[0] for sock in sockets]
+
+
+class PodcastProxy(unittest.TestCase):
+    def test_gzip_after_redirect(self):
+        redirect = b"HTTP/1.1 302 Found\r\nLocation: /latest\r\n\r\n"
+        result, requests = proxy(redirect, origin(gzip.compress(RSS), encoding="GZip"))
+        self.assertEqual(len(requests), 2)
+        for request in requests:
+            self.assertIn(b"Accept-Encoding: gzip\r\n", request)
+        self.assertEqual(result.status, 200)
+        self.assertEqual(result.getheader("X-Feed-URL"), "http%3A%2F%2Fexample.org%2Flatest")
+        self.assertEqual(result.getheader("Content-Type"), "application/xml; charset=utf-8")
+        self.assertIsNone(result.getheader("Content-Encoding"))
+        self.assertIsNone(result.getheader("Content-Length"))
+        self.assertTrue(result.chunked)
+        self.assertEqual(result.read(), RSS)
+
+    def test_redirect_to_private_address_still_blocked(self):
+        result, _ = proxy(b"HTTP/1.1 301 Moved\r\nLocation: http://localhost/rss\r\n\r\n")
+        self.assertEqual(result.status, 403)
+
+    def test_chunked_origin_must_finish_even_after_a_valid_gzip_trailer(self):
+        data = gzip.compress(RSS)
+        headers = b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n"
+        response = headers + f"{len(data):X}\r\n".encode() + data + b"\r\n"
+        result, _ = proxy(response + b"0\r\n\r\n")
+        self.assertEqual(result.read(), RSS)
+        result, _ = proxy(response)
+        self.assertEqual(result.status, 502)
+
+    def test_identity_feed_and_audio_keep_length(self):
+        for audio, data in [(False, RSS), (True, b"ID3" + gzip.compress(RSS))]:
+            with self.subTest(audio=audio):
+                result, (request,) = proxy(origin(data, kind="audio/mpeg" if audio else "text/xml"), audio=audio)
+                self.assertIn(b"Accept-Encoding: " + (b"identity" if audio else b"gzip") + b"\r\n", request)
+                self.assertEqual(result.length, len(data))
+                self.assertEqual(result.read(), data)
+
+    def test_invalid_before_headers(self):
+        for data, encoding, status in [
+            (b"invalid", "gzip", 502),
+            (gzip.compress(b"<rss/>")[:-1], "gzip", 502),
+            (b"\x1f\x8b\x08" + bytes(7) + b"\xff", "gzip", 502),
+            (gzip.compress(b"<html/>"), "gzip", 422),
+            (RSS, "br", 502),
+        ]:
+            with self.subTest(data=data[:12], encoding=encoding):
+                result, _ = proxy(origin(data, encoding=encoding))
+                self.assertEqual(result.status, status)
+                self.assertIn("error", json.loads(result.read()))
+
+    def test_incomplete_stream_never_signals_success(self):
+        data = gzip.compress(RSS)
+        bad_crc = data[:-8] + bytes(4) + data[-4:]
+        for name, response in {
+            "dropped identity": origin(RSS)[:-1000],
+            "dropped gzip": origin(data, encoding="gzip")[:-(len(data) // 2)],
+            "dropped at member boundary": origin(data + b"extra", encoding="gzip")[:-5],
+            "missing trailer": origin(data[:-8], encoding="gzip", length=False),
+            "corrupt trailer": origin(bad_crc, encoding="gzip"),
+            "trailing junk": origin(data + b"junk", encoding="gzip"),
+        }.items():
+            with self.subTest(name=name):
+                result, _ = proxy(response)
+                with self.assertRaises(http.client.IncompleteRead):
+                    result.read()
+
+    def test_decoded_limit_across_members_and_unknown_wire_length(self):
+        first = gzip.compress(RSS[:100000])
+        second = gzip.compress(RSS[100000:])
+        with patch.object(serve, "MAX_FEED", len(RSS)):
+            result, _ = proxy(origin(first + second, encoding="gzip", length=False))
+            self.assertEqual(result.read(), RSS)
+            result, _ = proxy(origin(first + second + gzip.compress(b"x"), encoding="gzip"))
+            with self.assertRaises(http.client.IncompleteRead):
+                result.read()
+        with patch.object(serve, "MAX_FEED", 1024):
+            for data in [gzip.compress(RSS), gzip.compress(b"<rss/>") + bytes(1024)]:
+                result, _ = proxy(origin(data, encoding="gzip", length=False))
+                self.assertEqual(result.status, 413)
+
+
+def benchmark():
+    """Run with python -c 'from tests.test_rss import benchmark; benchmark()'."""
+    class SlowOrigin(io.BytesIO):
+        def read(self, size):
+            data = super().read(size)
+            time.sleep(len(data) / 1_000_000)
+            return data
+
+    rng = random.Random(42)
+    items = (b"<item><guid>" + rng.randbytes(12).hex().encode() + b"</guid><description>"
+             + b"episode " * 30 + b"</description></item>" for _ in range(19000))
+    feed = b"<rss><channel>" + b"".join(items) + b"</channel></rss>"
+    for encoding, data in [("identity", feed), ("gzip", gzip.compress(feed, compresslevel=6))]:
+        response = origin(data, encoding=encoding)
+        for dropped in (False, True):
+            source = SlowOrigin(response[:-(len(data) // 2)] if dropped else response)
+            start = time.perf_counter()
+            result, _ = proxy(source)
+            if dropped:
+                with unittest.TestCase().assertRaises(http.client.IncompleteRead):
+                    result.read()
+            else:
+                assert result.read() == feed
+            print(encoding, "dropped" if dropped else "complete", len(data), f"{time.perf_counter()-start:.3f}s")
+
+
+if __name__ == "__main__":
+    unittest.main()

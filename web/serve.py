@@ -13,6 +13,7 @@ alongside Hugging Face model downloads.
 """
 
 import argparse
+import gzip
 import http.client
 import ipaddress
 import json
@@ -24,7 +25,8 @@ import sys
 import tempfile
 import urllib.parse
 import ssl
-from contextlib import contextmanager
+import zlib
+from contextlib import ExitStack, contextmanager
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
@@ -144,7 +146,7 @@ class PodcastError(Exception):
 
 
 @contextmanager
-def _connect(url):
+def _connect(url, *, audio):
     """Resolve once per hop and connect only to a checked public address."""
     parsed = urlsplit(url)
     host = parsed.hostname
@@ -178,7 +180,7 @@ def _connect(url):
             path += "?" + parsed.query
         conn.request("GET", urllib.parse.quote(path, safe="/?%&=+;:@!$'()*,~-[]"), headers={
             "User-Agent": "PodcastTranscriber/1.0",
-            "Accept-Encoding": "identity",
+            "Accept-Encoding": "identity" if audio else "gzip",
         })
         with conn.getresponse() as response:
             yield response
@@ -187,9 +189,9 @@ def _connect(url):
 
 
 @contextmanager
-def _fetch(url):
+def _fetch(url, *, audio):
     for _ in range(9):
-        with _connect(url) as response:
+        with _connect(url, audio=audio) as response:
             if response.status == 200:
                 yield response, url
                 return
@@ -198,6 +200,25 @@ def _fetch(url):
             else:
                 raise PodcastError(502, f"Podcast host returned HTTP {response.status}.")
     raise PodcastError(502, "Too many redirects from the podcast host.")
+
+
+class _GzipSource:
+    """Bound the wire bytes even for chunked gzip headers, padding and empty members."""
+
+    def __init__(self, response):
+        self.response = response
+        self.remaining = MAX_FEED
+
+    def read(self, size):
+        data = self.response.read(min(size, self.remaining + 1))
+        self.remaining -= len(data)
+        if self.remaining < 0:
+            raise PodcastError(413, "Feed exceeds 64 MiB.")
+        # HTTPResponse.read(size) can silently return EOF before Content-Length,
+        # even at a valid gzip member boundary.
+        if size and not data and self.response.length:
+            raise EOFError("Incomplete feed response")
+        return data
 
 
 class Handler(SimpleHTTPRequestHandler):
@@ -241,13 +262,24 @@ class Handler(SimpleHTTPRequestHandler):
     def _podcast(self, url, *, audio=False):
         started = False
         try:
-            with _fetch(url) as (response, final_url):
+            with _fetch(url, audio=audio) as (response, final_url), ExitStack() as stack:
                 kind = response.headers.get_content_type()
                 limit = MAX_AUDIO if audio else MAX_FEED
+                too_large = "Audio exceeds 512 MiB." if audio else "Feed exceeds 64 MiB."
                 length = response.length
                 if length is not None and length > limit:
-                    raise PodcastError(413, "Audio exceeds 512 MiB." if audio else "Feed exceeds 64 MiB.")
-                chunk = response.read(65536)
+                    raise PodcastError(413, too_large)
+                body = response
+                if not audio:
+                    encoding = response.getheader("Content-Encoding", "identity").strip().lower()
+                    if encoding in ("gzip", "x-gzip"):
+                        body = stack.enter_context(gzip.GzipFile(fileobj=_GzipSource(response), mode="rb"))
+                        length = None  # The origin's length describes compressed bytes.
+                    elif encoding != "identity":
+                        raise PodcastError(502, "Unsupported feed encoding.")
+                chunk = body.read(min(65536, limit + 1))
+                if len(chunk) > limit:
+                    raise PodcastError(413, too_large)
                 if audio:
                     if (response.getheader("Content-Type") and kind.startswith("text/")) or kind in ("application/json", "application/xml", "application/rss+xml"):
                         raise PodcastError(422, "The episode link did not return audio.")
@@ -259,8 +291,8 @@ class Handler(SimpleHTTPRequestHandler):
                     if not re.search(rb"<rss\b", chunk[:4096], re.I):
                         raise PodcastError(422, "This link did not return RSS. Paste the podcast’s feed URL.")
                     kind = "application/xml; charset=utf-8"
-                # Frame streams without a size so an interrupted download isn't mistaken
-                # for a complete episode by the browser.
+                # Only terminate the chunked response after a clean EOF, including
+                # gzip trailer validation. A partial download must fail in the browser.
                 if length is None:
                     self.protocol_version = "HTTP/1.1"
                 self.send_response(200)
@@ -285,14 +317,14 @@ class Handler(SimpleHTTPRequestHandler):
                         self.wfile.write(f"{len(chunk):X}\r\n".encode() + chunk + b"\r\n")
                     else:
                         self.wfile.write(chunk)
-                    chunk = response.read(65536)
+                    chunk = body.read(min(65536, limit - sent + 1))
                 if length is None:
                     self.wfile.write(b"0\r\n\r\n")
-        except PodcastError as exc:
-            self._send_json(exc.status, {"error": str(exc)})
-        except (OSError, ValueError, http.client.HTTPException):
+        except (PodcastError, OSError, EOFError, zlib.error, ValueError, http.client.HTTPException) as exc:
             if started:
                 self.close_connection = True
+            elif isinstance(exc, PodcastError):
+                self._send_json(exc.status, {"error": str(exc)})
             else:
                 self._send_json(502, {"error": "Could not fetch the podcast. Check the link and try again."})
 
