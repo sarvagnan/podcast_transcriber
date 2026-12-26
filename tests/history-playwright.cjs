@@ -97,6 +97,8 @@ function wav() {
         assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
         await page.click(".replay");
         await page.waitForFunction(() => document.querySelector("audio").currentTime >= 8);
+        // Audio resumes independently of the editing module and saved corrections.
+        await page.locator('[data-id="edit"]').waitFor();
         assert.equal(await page.locator(".reader .voice").first().textContent(), "Alex");
         assert.deepEqual(await page.locator(".chapter-list b").allTextContents(), ["Edited", "Story"]);
         await page.click('[data-id="tools"]');

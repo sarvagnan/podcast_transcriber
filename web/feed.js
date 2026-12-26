@@ -189,7 +189,7 @@ export function setupFeed({ setBusy, transcribe, recent, play }) {
 
     const shows = $("show-results"), term = $("show-search"), country = $("country");
     const region = new Intl.Locale(navigator.language).region;
-    if (/^[A-Z]{2}$/.test(region)) country.value = region;
+    if (!country.dataset.edited && /^[A-Z]{2}$/.test(region)) country.value = region;
     $("directory").onsubmit = async event => {
         event.preventDefault();
         const query = term.value.trim();

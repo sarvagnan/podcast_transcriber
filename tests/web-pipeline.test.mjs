@@ -228,7 +228,10 @@ test("feed startup and dedicated workers do not transitively import top-level-aw
     }
     const startup = [...collectImports(new URL("../web/app.js", import.meta.url))];
     assert.ok(!startup.some(url => url.endsWith("/core_wasm.js")), "feed setup must work without the processing core");
-    const bytes = startup.reduce((sum, url) => sum + readFileSync(new URL(url)).length, 0);
+    const html = readFileSync(new URL("../web/index.html", import.meta.url), "utf8");
+    const inline = [...html.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/g)]
+        .reduce((sum, match) => sum + Buffer.byteLength(match[1]), 0);
+    const bytes = startup.reduce((sum, url) => sum + readFileSync(new URL(url)).length, inline);
     assert.ok(bytes < 149_240, `startup JS (${bytes} bytes) must stay below 10% of the original 1,492,398 bytes`);
 
     for (const workerFile of ["../web/llm_worker.js", "../web/diar_worker.js", "../web/embed_worker.js"]) {

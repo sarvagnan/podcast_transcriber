@@ -73,7 +73,35 @@
   }
 </style>
 <link rel="stylesheet" href="./feed.css">
+<script>
+  // Remember the last submit or paste while the module graph is still loading.
+  // A newer edit cancels it so we never submit a replacement URL by mistake.
+  (() => {
+    const startup = new AbortController();
+    let form;
+    document.addEventListener("submit", event => {
+      event.preventDefault();
+      form = event.target;
+    }, { signal: startup.signal });
+    document.addEventListener("input", event => {
+      form = event.target.id === "rss-url" && event.inputType === "insertFromPaste"
+        ? event.target.form : null;
+      if (event.target.id === "country") event.target.dataset.edited = "true";
+    }, { signal: startup.signal });
+    document.addEventListener("DOMContentLoaded", () => {
+      const message = document.getElementById("input-message");
+      message.hidden = false;
+      message.textContent = "Could not start the player. Check your connection and reload the page.";
+    }, { signal: startup.signal });
+    window.finishStartup = () => {
+      startup.abort();
+      delete window.finishStartup;
+      form?.requestSubmit();
+    };
+  })();
+</script>
 <script type="module" src="./app.js"></script>
+<link rel="modulepreload" fetchpriority="low" href="./core_instance.js">
 <link rel="modulepreload" fetchpriority="low" href="./feed.js">
 <link rel="modulepreload" fetchpriority="low" href="./language.js">
 <link rel="modulepreload" fetchpriority="low" href="./library.js">
@@ -201,7 +229,7 @@
       <div class="muted" id="rss-label">none</div>
     </details>
     <div class="row">
-      <button type="button" class="primary" id="run-btn">Open player &amp; transcribe</button>
+      <button type="button" class="primary" id="run-btn" disabled>Open player &amp; transcribe</button>
       <span class="muted">Audio stays on this device. Models download on first use.</span>
     </div>
   </details>

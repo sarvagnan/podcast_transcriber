@@ -1,4 +1,5 @@
 // Loaded together on first use. Keep the synchronous Rust/WASM core off the feed path.
+export const apiVersion = 1;
 export { wordsText } from "./transcript.js";
 export { runSpeechTasks } from "./speech.js";
 export { applyEdits, draftEpisode, editHistory } from "./edits.js";

@@ -1,3 +1,4 @@
+import { loadCore } from "./core_instance.js";
 import { showHint, languageHint } from "./language.js";
 import { setupExports, exportMarkdown, exportChaptersJson } from "./exports.js";
 import { readEpisode, saveEpisode } from "./library.js";
@@ -86,20 +87,44 @@ function episodePath(slug) {
     history.replaceState(null, "", url);
 }
 
-// Fetch the core alongside its JS dependents so its download can overlap audio I/O.
-let tools;
-async function loadEpisodeTools() {
+// ES module loads cannot be cancelled. Stop waiting and ignore a late result.
+// Retry a failed entry URL once under a fresh key. Nested module failures may
+// still need a reload because the browser caches the whole dependency graph.
+const failedImports = new Set();
+async function loadModule(path) {
+    let timer;
     try {
-        const [module] = await Promise.all([import("./episode_tools.js"), import("./core_wasm.js")]);
-        tools = module;
-        return tools;
+        return await Promise.race([
+            import(failedImports.has(path) ? path + "?retry" : path),
+            new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("Module timeout")), 30000); }),
+        ]);
     } catch (cause) {
-        throw new Error("Could not load episode processing. Check your connection and reload the page.", { cause });
+        failedImports.add(path);
+        throw new Error("Could not load episode tools. Try again or reload the page for the latest version.", { cause });
+    } finally {
+        clearTimeout(timer);
     }
 }
 
+let tools;
+async function loadEpisodeTools() {
+    if (tools) return tools;
+    try {
+        await loadCore();
+    } catch (cause) {
+        throw new Error("Could not load episode processing. Check your connection and try again or reload the page.", { cause });
+    }
+    const module = await loadModule("./episode_tools.js");
+    if (module.apiVersion !== 1) {
+        failedImports.add("./episode_tools.js");
+        throw new Error("Episode tools have changed. Try again or reload the page for the latest version.");
+    }
+    tools = module;
+    return tools;
+}
+
 async function episodeMedia(file) {
-    const { cover, chapters } = await import("./artwork.js")
+    const { cover, chapters } = await loadModule("./artwork.js")
         .then(({ embeddedMetadata }) => embeddedMetadata(file)).catch(() => ({ chapters: [] }));
     artworkUrl = cover ? URL.createObjectURL(cover) : null;
     recording = file;
@@ -117,8 +142,8 @@ async function openSaved(slug) {
     inputMessage("Opening episode…");
     try {
         const id = encodeURIComponent(slug);
-        const [meta, audio, { chaptersFromNotes, wordsText }] = await Promise.all([
-            fetch(`/api/episodes/${id}`), fetch(`/samples/${id}/episode.mp3`), loadEpisodeTools(),
+        const [meta, audio] = await Promise.all([
+            fetch(`/api/episodes/${id}`), fetch(`/samples/${id}/episode.mp3`),
         ]);
         if (!meta.ok || !audio.ok) throw new Error("Saved episode unavailable. Try generating a transcript.");
         const [data, file] = await Promise.all([meta.json(), audio.blob()]);
@@ -137,13 +162,12 @@ async function openSaved(slug) {
         state.speakerMap = new Map(Object.entries(data.speakers || {}).map(([id, info]) => [Number(id), info]));
         state.ads = data.adReport?.ads || [];
         state.llmResult = { nativeAdReport: data.adReport };
-        const published = data.native ? [] : media.chapters ?? chaptersFromNotes(data.notes, data.duration);
+        const published = data.native ? [] : media.chapters ?? [];
         state.chapters = published.length ? published : data.chapters;
-        state.chapterSource = published.length ? (media.chapters ? "embedded" : "show-notes")
+        state.chapterSource = published.length ? "embedded"
             : data.method === "local-dp" ? "native" : data.method || "local";
         const talkTime = {};
         for (const turn of data.turns) {
-            turn.text ??= wordsText(turn.words);
             if (turn.speaker_name && !state.speakerMap.has(turn.speaker)) {
                 state.speakerMap.set(turn.speaker, { name: turn.speaker_name });
             }
@@ -152,11 +176,10 @@ async function openSaved(slug) {
         state.diarResult = { talkTime };
         player.load({ ...media, title: data.title, show: data.show, notes: data.notes,
             date: data.date, number: data.number, duration: data.duration });
-        enableEditing(data.edits, id);
-        renderEpisode();
-        player.status((data.warnings || []).join(" "));
         episodePath(slug);
         openPlayer();
+        finishSaved({ edits: data.edits, localId: id, warning: (data.warnings || []).join(" "),
+            parseNotes: !data.native && !media.chapters });
     } catch (error) {
         inputMessage(error.message);
     } finally {
@@ -248,11 +271,44 @@ $("studio").addEventListener("change", event => {
         inputMessage("Could not update this saved episode. Export changes before leaving."));
 });
 
+// Audio can open without the editor. A late import must never change a newer
+// episode or resume playback after the listener has returned to the studio.
+async function finishSaved({ edits, localId, warning, parseNotes }) {
+    const src = episodeUrl;
+    player.status("Loading transcript tools…");
+    try {
+        const loaded = await loadEpisodeTools();
+        if (src !== episodeUrl) return;
+        if (parseNotes) {
+            const published = loaded.chaptersFromNotes(state.context.episode.show_notes, state.audioSeconds);
+            if (published.length) {
+                state.chapters = published;
+                state.chapterSource = "show-notes";
+            }
+        }
+        for (const turn of state.combined.turns) turn.text ??= loaded.wordsText(turn.words);
+        enableEditing(edits, localId);
+        renderEpisode();
+        player.status(warning);
+    } catch (error) {
+        if (src !== episodeUrl) return;
+        // Never present the unedited transcript as the saved version.
+        if (!edits) {
+            showTranscript();
+            player.setChapters(state.chapters, "No chapters available.");
+        } else {
+            player.transcript([], "Saved transcript edits unavailable.");
+            player.setChapters([], "Saved chapter edits unavailable.");
+        }
+        player.status((edits ? "Audio only. " : "Editing unavailable. ") + error.message);
+    }
+}
+
 async function playRecent(id) {
     setBusy(true);
     inputMessage("Opening saved episode…");
     try {
-        const [[row, data, file, edits]] = await Promise.all([readEpisode(id), loadEpisodeTools()]);
+        const [row, data, file, edits] = await readEpisode(id);
         if (!row || !data || !file) {
             await recent.refresh();
             throw new Error("This recording is no longer saved. Choose the episode again to transcribe it.");
@@ -267,13 +323,15 @@ async function playRecent(id) {
         const ep = data.context?.episode;
         player.load({ src: episodeUrl, art: artworkUrl, title: row.title, show: row.show,
             duration: row.duration, date: dateLabel(ep?.pub_date), notes: ep?.show_notes });
-        enableEditing(edits);
-        renderEpisode();
-        player.status(row.warning);
         if (row.position) audio.currentTime = row.position;
         recent.track(row);
         openPlayer();
-        audio.play().catch(() => player.status("Press Play to start the saved audio."));
+        finishSaved({ edits, warning: row.warning });
+        const src = episodeUrl;
+        audio.play().catch(error => {
+            if (error.name !== "AbortError" && src === episodeUrl && !$("player").hidden)
+                player.status("Press Play to start the saved audio.");
+        });
     } catch (error) {
         inputMessage(error.message);
     } finally {
@@ -698,7 +756,7 @@ async function transcribeAudio(dec, asrDir, bench, tTotal0, onPartial) {
 }
 
 async function decodeAudio(file) {
-    const { decodeTo16kMono } = await import("./audio.js");
+    const { decodeTo16kMono } = await loadModule("./audio.js");
     return decodeTo16kMono(await file.arrayBuffer());
 }
 
@@ -1182,6 +1240,7 @@ $("rss-file").addEventListener("change", async (e) => {
     const f = e.target.files?.[0];
     if (!f) return;
     const xml = await f.text();
+    if (f !== $("rss-file").files[0] || $("run-btn").disabled) return;
     const epQuery = $("rss-episode")?.value || "";
     let context;
     try { context = parseRssXml(xml, epQuery); }
@@ -1250,6 +1309,12 @@ if (localServer) window.__runSample = async (slug, { enableLlm = true, enableCha
     return window.__podcastBench;
 };
 
+// A slow local catalog must not replace a recording or feed the listener
+// has selected since navigation. Native completion still opens its own job.
+let choseSource = false;
+$("studio").addEventListener("input", () => { choseSource = true; }, { once: true });
+$("studio").addEventListener("submit", () => { choseSource = true; }, { once: true });
+
 async function loadAvailableSamples(openId) {
     try {
         const resp = await fetch("/api/samples");
@@ -1271,7 +1336,7 @@ async function loadAvailableSamples(openId) {
         sel.onchange = () => {
             $("open-saved").hidden = sel.selectedOptions[0]?.dataset.ready !== "true";
         };
-        const selected = openId || new URLSearchParams(location.search).get("episode");
+        const selected = openId || (!choseSource && new URLSearchParams(location.search).get("episode"));
         if ((openId || !$("run-btn").disabled) && selected && samples.some(s => s.slug === selected && s.ready)) {
             sel.value = selected;
             await openSaved(selected);
@@ -1282,15 +1347,30 @@ async function loadAvailableSamples(openId) {
     }
 }
 
+// A selection can precede the module script, especially on a cold connection.
+$("run-btn").disabled = false;
+for (const id of ["audio-file", "rss-file"]) {
+    if ($(id).files.length) {
+        choseSource = true;
+        $(id).dispatchEvent(new Event("change"));
+    }
+}
+window.finishStartup?.();
+
 detectEnv();
 if (localServer) {
     try {
-        const response = await fetch("/api/native", { cache: "no-store" });
+        const response = await fetch("/api/native", { cache: "no-store", signal: AbortSignal.timeout(15000) });
         const config = response.ok && await response.json();
         if (config.enabled) {
-            const { setupNative } = await import("./native.js");
+            const { setupNative } = await loadModule("./native.js");
+            const alreadyProcessing = $("run-btn").disabled || episodeUrl;
             native = setupNative({ setBusy, message: inputMessage, open: loadAvailableSamples,
                 current: config.job, catalog: config.catalog });
+            if (alreadyProcessing && config.job?.state !== "running") {
+                $("processor").value = "browser";
+                $("processor").dispatchEvent(new Event("change"));
+            }
         }
     } catch (error) {
         console.warn("Native processing unavailable", error);
