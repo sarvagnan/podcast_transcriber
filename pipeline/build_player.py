@@ -123,7 +123,14 @@ def build(source, output, inline_audio=False):
 <body><main id="player" tabindex="-1"></main>
 <script type="module">
 {(WEB / 'player.js').read_text()}
-createPlayer(document.getElementById('player')).load({encoded});
+const episode = {encoded};
+const root = document.getElementById('player');
+const player = createPlayer(root);
+// Keep the initial playback buffer unless the listener opts into saving data.
+if (episode.src === 'episode.mp3' && /^https?:$/.test(location.protocol) && navigator.connection?.saveData) {{
+    root.querySelector('audio').preload = 'metadata';
+}}
+player.load(episode);
 </script></body></html>"""
     (output / "index.html").write_text(html)
 
