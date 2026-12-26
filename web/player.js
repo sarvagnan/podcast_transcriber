@@ -350,8 +350,30 @@ export function createPlayer(root, onTools, onEdit) {
         $('.matches span').textContent = hits.length ? (hit+1) + '/' + hits.length : 'No matches';
         btn('up').disabled = btn('down').disabled = !hits.length;
     }
+    // Build on the first search, so listening alone has no indexing cost.
+    // Offsets are in the normalized string (lowercasing can change length).
+    let searchIndex = null, voices = null;
+    function indexWords() {
+        let text = '';
+        const starts = new Uint32Array(entries.length);
+        for (let i = 0; i < entries.length; i++) {
+            const { before, el } = entries[i];
+            if (text && before) text += ' ';
+            starts[i] = text.length;
+            text += el.textContent.toLowerCase().replace(/\s+/g, ' ');
+        }
+        return { text, starts };
+    }
+    const marked = [];
+    function mark(el) {
+        // Multiple occurrences in one word count separately but share a highlight.
+        if (el === marked[marked.length - 1]) return;
+        el.classList.add('match');
+        marked.push(el);
+    }
     function find(keep = null) {
-        for (const el of reader.querySelectorAll('.match')) el.classList.remove('match','selected');
+        for (const el of marked) el.classList.remove('match','selected');
+        marked.length = 0;
         const q = search.value.trim().toLowerCase().replace(/\s+/g, ' ');
         hits = [];
         hit = -1;
@@ -360,27 +382,29 @@ export function createPlayer(root, onTools, onEdit) {
         matches.hidden = !q;
         if (!q) return;
         following(false);
-        let text = '';
-        const starts = entries.map(({ before, el }) => {
-            if (text && before) text += ' ';
-            const start = text.length;
-            text += el.textContent.toLowerCase().replace(/\s+/g, ' ');
-            return start;
-        });
+        const { text, starts } = searchIndex ??= indexWords();
         let i = 0;
         for (let pos = text.indexOf(q); pos >= 0; pos = text.indexOf(q, pos+q.length)) {
-            while (i + 1 < entries.length && starts[i + 1] <= pos) i++;
+            // Jump directly to sparse hits even near the end of a long episode.
+            let end = starts.length;
+            while (i + 1 < end) {
+                const mid = (i + end) >>> 1;
+                if (starts[mid] <= pos) i = mid;
+                else end = mid;
+            }
             hits.push(entries[i].el);
             for (let j = i; j < entries.length && starts[j] < pos + q.length; j++)
-                entries[j].el.classList.add('match');
+                mark(entries[j].el);
         }
-        for (const label of reader.querySelectorAll(".voice")) {
-            if (label.title.toLowerCase().includes(q)) {
-                label.classList.add("match");
+        voices ??= Array.from(reader.querySelectorAll('.voice'), label => [label, label.title.toLowerCase()]);
+        const wordHits = hits.length;
+        for (const [label, title] of voices) {
+            if (title.includes(q)) {
+                mark(label);
                 hits.push(label);
             }
         }
-        if (hits.some(el => el.classList.contains("voice"))) {
+        if (wordHits && hits.length > wordHits) {
             hits.sort((a, b) => a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1);
         }
         const previous = hits.indexOf(keep);
@@ -429,6 +453,7 @@ export function createPlayer(root, onTools, onEdit) {
         entries[active]?.el.classList.remove('now');
         entries[active]?.sentence.classList.remove('current');
         entries = entries.slice(0, first).concat(updated, entries.slice(first + count));
+        searchIndex = null;
         active = -1;
         sync();
         if (search.value) find();
@@ -471,6 +496,7 @@ export function createPlayer(root, onTools, onEdit) {
             }
         }
         reader.append(frag);
+        searchIndex = voices = null;
         if (search.value) find();
         sync();
     }
@@ -484,6 +510,7 @@ export function createPlayer(root, onTools, onEdit) {
     function transcript(turns = [], empty = 'Waiting for transcript…') {
         seen.clear();
         entries = [];
+        marked.length = 0;
         active = -1;
         reader.replaceChildren();
         if (!turns.length) {
@@ -588,6 +615,7 @@ export function createPlayer(root, onTools, onEdit) {
                 const id = Number(label.dataset.speaker);
                 labelVoice(label, id, speakers.get(id)?.name ?? label.title);
             }
+            voices = null;
             if (search.value) find(hits[hit]);
         },
         append(turn) { reader.querySelector('.empty')?.remove(); appendTurns([turn]); },
