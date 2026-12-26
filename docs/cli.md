@@ -36,9 +36,15 @@ uv run python pipeline/run.py episode.mp3 --limit-seconds 30 --transcribe --diar
 
 You can still read `runs/episode/combined.md` after a preview in a fresh output directory. The runner links completed stage results there from `runs/episode/previews/30s/`. With an explicit `--out-dir`, the same paths are relative to that directory. The root `audio_16k.wav` is reserved for full audio. Read the short WAV from `previews/30s/audio_16k.wav`.
 
-If existing results occupy the root or the filesystem cannot create symbolic links, the runner prints the preview directory and leaves the existing results alone. For scripts that need a specific duration, read directly from `previews/30s/`. Each duration has its own cache. Repeat the limit to resume it, including for later stages alone. Omit the limit for a full run. Both full and batch runs detach preview links before checking for completed stages. Run only one job per output directory at a time.
+If existing results occupy the root or the filesystem cannot create symbolic links, the runner prints the preview directory and leaves the existing results alone. For scripts that need a specific duration, read directly from `previews/30s/`. Each duration has its own cache. Repeat the limit to resume it, including for later stages alone. Omit the limit for a full run.
 
-The runner rounds the limit down to whole 16 kHz samples (at least one sample). It reads an existing full WAV when available or stops decoding the source once it has enough samples. Use `--force` with the source file to refresh a preview. Older runs may have saved limited transcripts directly in the full output directory. The single-episode runner checks for speech results shorter than the full WAV before resuming speech or combining. If duration metadata is unavailable or you suspect old partial results, use a fresh directory or rerun all required stages with `--force`.
+The runner rounds the limit down to whole 16 kHz samples (at least one sample). It reads an existing full WAV when available or stops decoding the source once it has enough samples. Use `--force` with the source file to refresh a preview.
+
+### Resuming safely
+
+The single-episode and batch runners lock each output directory, including its previews. If another job holds the lock, retry after it finishes or use a separate directory. Full and batch runs detach preview links before checking for completed stages. Keep stage outputs and preview directories free of custom symlinks. For a batch-created WAV link, pass the original WAV as input. Choose a separate file for `--transcript-out`.
+
+Older runs may have saved limited transcripts beside full audio. When a readable WAV is available, the runners check `audio_seconds` before reusing speech results for transcription, diarization or combining. A missing or invalid duration or a mismatch over 1 ms stops the run. Use a fresh directory or rerun all required stages with the original audio and `--force`. A matching duration cannot identify a recording. Keep one output directory per recording.
 
 ### Full pipeline
 

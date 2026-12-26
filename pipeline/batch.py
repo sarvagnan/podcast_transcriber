@@ -37,12 +37,13 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from adapters import ADAPTERS, resolve_models
 from model_choices import list_models
-from run import ALL_STAGES, detach_preview_results, resolve_stages
+from run import ALL_STAGES, check_cached_speech, check_output_links, detach_preview_results, lock_output, resolve_stages
 from transcribe import (
     DEFAULT_MODELS as DEFAULT_TRANSCRIBE_MODELS,
     TRANSCRIBE_BACKEND_CHOICES,
@@ -579,6 +580,11 @@ def _load_jobs(args) -> list[EpisodeJob]:
 
 
 def main() -> None:
+    with ExitStack() as locks:
+        _main(locks)
+
+
+def _main(locks: ExitStack) -> None:
     is_apple_silicon = platform.system() == "Darwin" and platform.machine() == "arm64"
     default_tr_backend = default_transcribe_backend()
 
@@ -713,7 +719,11 @@ def main() -> None:
         return
 
     for job in jobs:
+        lock_output(job.out_dir, locks)
+    for job in jobs:
         detach_preview_results(job.out_dir)
+        check_output_links(job.out_dir, job.audio, selected)
+        check_cached_speech(job.wav_path, selected, args.force)
 
     # Only spawn persistent Metal workers if at least one episode actually needs transcription.
     need_any_asr = "transcribe" in selected and any(_need(j.tr_path, args.force) for j in jobs)
