@@ -33,7 +33,7 @@ node tests/player-playwright.cjs http://127.0.0.1:8787/apps/podcast_transcriber/
 
 Run these additional browser checks with the same server URL. Set `PW_CHANNEL=chrome` to use installed Chrome for the player tests.
 
-- `node tests/startup-playwright.cjs http://127.0.0.1:8765/` checks that feed selection precedes the WASM download and that a failed download leaves feed browsing and local file submission usable. It mocks the native endpoint.
+- `node tests/startup-playwright.cjs http://127.0.0.1:8765/` holds the entry script during a feed submission, drops the WASM download, retries with a stale module, and opens saved recordings offline and across a stalled import. It mocks the native endpoint and verifies local file submission.
 - `node tests/history-playwright.cjs` checks replay, edits, removal, a failed save and speaker labels while chapter generation is paused.
 - `node tests/editor-playwright.cjs http://127.0.0.1:8765/` uses a synthetic saved episode to check streaming speaker labels, inline editing, persistent undo and redo, restore, failed saves, seeking, search, exports and reopening.
 - `node tests/embeddings-playwright.cjs` checks incremental batches, invalidation, cancellation and recovery from extractor failure in the real embedding worker.

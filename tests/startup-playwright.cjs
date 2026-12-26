@@ -8,7 +8,7 @@ const { chromium } = require(process.env.PW || "playwright");
     const browser = await chromium.launch({ channel: process.env.PW_CHANNEL });
     try {
         const page = await browser.newPage();
-        page.setDefaultTimeout(6000);
+        page.setDefaultTimeout(15000);
         const errors = [], requests = [];
         page.on("pageerror", error => errors.push(error.message));
         const wav = Buffer.alloc(8044, 128);
@@ -18,11 +18,24 @@ const { chromium } = require(process.env.PW || "playwright");
         for (const [i, n] of [[4, 8036], [16, 16], [24, 8000], [28, 8000], [40, 8000]]) wav.writeUInt32LE(n, i);
         for (const [i, n] of [[20, 1], [22, 1], [32, 1], [34, 8]]) wav.writeUInt16LE(n, i);
 
-        await page.route("**/*", route => {
+        const entry = Promise.withResolvers();
+        const stalled = Promise.withResolvers();
+        let blockCore = true, tools = "normal", startup = true;
+        await page.route("**/*", async route => {
             const request = route.request(), url = new URL(request.url());
             if (url.origin !== base.origin) return route.abort();
             const path = url.pathname;
-            if (path === "/api/samples") return route.fulfill({ json: [] });
+            if (path === "/app.js" && startup) await entry.promise;
+            if (path === "/api/samples") return route.fulfill({ json: [{ slug: "local", label: "Local", ready: true }] });
+            if (path === "/api/episodes/local") return route.fulfill({ json: {
+                native: true, show: "Sample", title: "Local", duration: 1, chapters: [],
+                turns: [{ speaker: 0, start: 0, end: 1, text: "Local", words: [{ text: "Local", start: 0, end: 1 }] }],
+            } });
+            if (path === "/samples/local/episode.mp3") return route.fulfill({ body: wav, contentType: "audio/wav" });
+            if (path === "/episode_tools.js" && !url.search) {
+                if (tools === "old") return route.fulfill({ contentType: "text/javascript", body: "export const apiVersion = 0;" });
+                if (tools === "stall") await stalled.promise;
+            }
             if (path === "/api/native") {
                 if (request.method() === "POST") {
                     requests.push("native");
@@ -45,15 +58,22 @@ const { chromium } = require(process.env.PW || "playwright");
             }
             if (path === "/podcast_core.wasm") {
                 requests.push("wasm");
-                return route.abort();
+                if (blockCore) return route.abort();
             }
             return route.continue();
         });
-        await page.goto(base.href);
-        await page.selectOption("#processor", "browser");
+        // Act before the entry script is available. Only the last explicit intent should run.
+        await page.goto(base.href, { waitUntil: "commit" });
+        await page.setInputFiles("#audio-file", { name: "early.wav", mimeType: "audio/wav", buffer: wav });
+        await page.fill("#show-search", "Old query");
+        await page.press("#show-search", "Enter");
         await page.fill("#rss-url", "https://example.com/feed");
         await page.press("#rss-url", "Enter");
+        startup = false;
+        entry.resolve();
         await page.locator("#episode-list button:enabled").waitFor();
+        assert.match(await page.textContent("#audio-label"), /early.wav/);
+        await page.selectOption("#processor", "browser");
         assert.deepEqual(requests, ["rss"]);
         await page.click("#episode-list button");
         await page.locator("#player .notice").filter({ hasText: /reload the page/i }).waitFor();
@@ -69,7 +89,64 @@ const { chromium } = require(process.env.PW || "playwright");
         await page.click("#run-btn");
         await page.getByText("Native processing cancelled.").waitFor();
         assert.deepEqual(requests, ["rss", "audio", "wasm", "rss", "native"]);
+        // Retry in the same tab after WASM initially failed. Simulate an old deployment.
+        blockCore = false;
+        tools = "old";
+        await page.locator("#sample-controls summary").click();
+        await page.click("#open-saved");
+        await page.locator(".notice").filter({ hasText: /tools have changed/ }).waitFor();
+        assert.ok(await page.isHidden('[data-id="edit"]'));
+        assert.equal(await page.locator(".reader .voice").count(), 1);
+        await page.click('[data-id="tools"]');
+        await page.click("#open-saved");
+        await page.locator('[data-id="edit"]').waitFor();
+        assert.equal(requests.filter(r => r === "wasm").length, 2);
+
+        await page.evaluate(async bytes => {
+            const { saveEpisode } = await import("./library.js");
+            const file = new File([new Uint8Array(bytes)], "saved.wav", { type: "audio/wav" });
+            for (const id of ["First", "Second"]) {
+                const turns = [{ speaker: 0, start: 0, end: 1, text: id, words: [{ text: id, start: 0, end: 1 }] }];
+                await saveEpisode({ id, title: id, duration: 1, processedAt: 1, size: file.size },
+                    { combined: { turns }, speakerMap: new Map(), diarResult: { talkTime: { 0: 1 } }, chapters: [], ads: [] },
+                    file, id === "First" ? { names: [], texts: [[0, "Corrected"]], chapters: [] } : undefined);
+            }
+        }, Array.from(wav));
+        const replay = title => page.locator(".replay").filter({ hasText: title }).click();
+        await page.goto(base.href);
+        await page.locator(".replay").first().waitFor();
+        blockCore = true;
+        await page.context().setOffline(true);
+        await replay("First");
+        await page.locator(".notice").filter({ hasText: /Audio only/ }).waitFor();
+        await page.waitForFunction(() => document.querySelector("audio").readyState > 0);
+        assert.equal(await page.locator(".reader .voice").count(), 0, "do not show a stale original over saved edits");
+        await page.context().setOffline(false);
+        blockCore = false;
+
+        // Expire a stalled import quickly, then let it resolve after switching recordings.
+        await page.click('[data-id="tools"]');
+        tools = "stall";
+        await page.evaluate(() => {
+            const delay = window.setTimeout;
+            window.setTimeout = (fn, ms, ...args) => {
+                if (ms === 30000) {
+                    window.setTimeout = delay;
+                    return delay(fn, 500, ...args);
+                }
+                return delay(fn, ms, ...args);
+            };
+        });
+        await replay("First");
+        await page.locator(".notice").filter({ hasText: /reload the page/ }).waitFor();
+        await page.click('[data-id="tools"]');
+        await replay("Second");
+        await page.locator('[data-id="edit"]').waitFor();
+        stalled.resolve();
+        await page.evaluate(() => import("./episode_tools.js").then(() => {}));
+        assert.equal(await page.textContent("#player h1"), "Second");
+        assert.match(await page.textContent(".reader"), /Second/);
         assert.deepEqual(errors, []);
-        console.log("Feed selection, failed core download and native local file startup passed");
+        console.log("Early actions, native file, offline replay, stale modules and stalled import recovery passed");
     } finally { await browser.close(); }
 })().catch(error => { console.error(error); process.exitCode = 1; });
