@@ -1,0 +1,147 @@
+"""Local edit saves use current episode limits without retaining the transcript."""
+
+import http.client
+import json
+import os
+from pathlib import Path
+import socket
+import tempfile
+import threading
+import unittest
+from unittest.mock import patch
+
+from web import serve
+
+
+class EpisodeEdits(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        library = Path(tmp.name) / "library"
+        self.enterContext(patch.object(serve, "SAMPLES_DIR", library))
+        self.addCleanup(serve._native_edit_limits.cache_clear)
+        self.source = library / ("native-" + "a" * 32)
+        self.base = self.source / "base"
+        self.base.mkdir(parents=True)
+        self.saved = self.source / "player-edits.json"
+        self.combined = self.base / "combined.json"
+        self.corrected = self.base / "corrected.json"
+        self.chapters = self.base / "chapters.json"
+        (self.source / "episode_meta.json").write_text("{}")
+        (self.base / "context.json").write_text(json.dumps({
+            "episode": {"title": "Test", "show_notes": ""}, "show": {"title": "Demo"},
+        }))
+        self.chapters.write_text('{"chapters": [], "method": "local-dp", "duration": 10}')
+        self.combined.write_text('{"turns": [{"speaker": 1}]}')
+        self.edits = {"names": [[1, "Ada"]], "texts": [[0, "Hello"]], "chapters": [
+            {"startTime": 3, "title": "Intro", "is_ad": False},
+        ]}
+        self.server = serve.ThreadingHTTPServer(("127.0.0.1", 0), serve.Handler)
+        self.addCleanup(self.server.server_close)
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
+        self.addCleanup(self.server.shutdown)
+
+    def post(self, *, dropped=False, slug=None, **changes):
+        body = json.dumps({**self.edits, **changes}).encode()
+        port = self.server.server_port
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        try:
+            conn.request("POST", f"/api/episodes/{slug or self.source.name}/edits", body, {
+                "Origin": f"http://127.0.0.1:{port}", "Content-Type": "application/json",
+                "Content-Length": str(len(body) + int(dropped)),
+            })
+            if dropped:
+                conn.sock.shutdown(socket.SHUT_WR)
+            response = conn.getresponse()
+            response.read()
+            return response.status
+        finally:
+            conn.close()
+
+    def test_large_corrected_episode_loads_once_and_validates_every_save(self):
+        word = {"text": "Hello", "start": 0, "end": 1}
+        turn = {"speaker": 1, "text": " ".join(["Hello"] * 20), "words": [word] * 20}
+        self.corrected.write_text(json.dumps({"turns": [turn] * 2500}))
+        with patch.object(serve, "native_episode", wraps=serve.native_episode) as load:
+            self.assertEqual(self.post(), 200)
+            self.assertEqual(self.post(texts=[[2499, "End"]]), 200)
+            self.assertEqual(self.post(texts=[[2500, "Outside"]]), 400)
+            self.assertEqual(self.post(names=[[2, "Unknown"]]), 400)
+            self.assertEqual(self.post(history={"actions": [[["text", 2500, "a", "b"]]], "cursor": 1}), 400)
+            self.assertEqual(load.call_count, 1)
+        self.assertEqual(json.loads(self.saved.read_text())["texts"], [[2499, "End"]])
+
+    def test_replacement_with_same_size_and_mtime_and_corrected_fallback(self):
+        self.assertEqual(self.post(), 200)
+        old = self.combined.stat()
+        replacement = self.base / "replacement"
+        replacement.write_text('{"turns": [{"speaker": 2}]}')
+        os.utime(replacement, ns=(old.st_atime_ns, old.st_mtime_ns))
+        replacement.replace(self.combined)
+        self.assertEqual(self.post(), 400)
+        self.assertEqual(self.post(names=[[2, "Grace"]]), 200)
+        self.corrected.write_text('{"turns": [{"speaker": 1, "text": "", "words": []}]}')
+        self.assertEqual(self.post(), 200)
+        self.corrected.unlink()
+        self.assertEqual(self.post(), 400)
+        self.chapters.write_text('{"chapters": [], "method": "local-dp", "duration": 3}')
+        self.assertEqual(self.post(names=[[2, "Grace"]]), 400)
+
+    def test_failed_hydration_is_never_cached(self):
+        self.assertEqual(self.post(), 200)
+        for path in (self.base / "ads.json", self.base / "context.json", self.source / "episode_meta.json"):
+            with self.subTest(path=path.name):
+                original = path.read_text() if path.exists() else "{}"
+                path.write_text("{")
+                with patch.object(serve, "native_episode", wraps=serve.native_episode) as load:
+                    self.assertEqual(self.post(), 400)
+                    self.assertEqual(self.post(), 400)
+                    self.assertEqual(load.call_count, 2)
+                path.write_text(original)
+                self.assertEqual(self.post(), 200)
+
+    def test_changes_during_load_or_validation_do_not_overwrite_edits(self):
+        load = serve.native_episode
+
+        def replace_during_load(source):
+            data = load(source)
+            self.combined.write_text('{"turns": [{"speaker": 2}]}')
+            return data
+
+        with patch.object(serve, "native_episode", replace_during_load):
+            self.assertEqual(self.post(), 400)
+        self.assertFalse(self.saved.exists())
+        self.assertEqual(self.post(names=[[2, "Grace"]]), 200)
+        validate = serve._valid_edits
+
+        def replace_during_validation(*args):
+            self.combined.write_text('{"turns": []}')
+            return validate(*args)
+
+        with patch.object(serve, "_valid_edits", replace_during_validation):
+            self.assertEqual(self.post(names=[[2, "Other"]]), 400)
+        self.assertEqual(json.loads(self.saved.read_text())["names"], [[2, "Grace"]])
+
+    def test_transient_correction_cannot_poison_combined_limits(self):
+        load = serve.native_episode
+        os.utime(self.base, (1, 1))
+
+        def temporary_correction(source):
+            self.corrected.write_text('{"turns": [{"speaker": 2, "text": "", "words": []}]}')
+            data = load(source)
+            self.corrected.unlink()
+            return data
+
+        with patch.object(serve, "native_episode", temporary_correction):
+            self.assertEqual(self.post(names=[[2, "Grace"]]), 400)
+        self.assertEqual(self.post(names=[[2, "Grace"]]), 400)
+        self.assertEqual(self.post(), 200)
+
+    def test_dropped_body_and_redirected_slug_preserve_previous_save(self):
+        self.assertEqual(self.post(), 200)
+        self.assertEqual(self.post(dropped=True, texts=[]), 400)
+        self.assertEqual(self.post(slug="..%2F" + self.source.name, texts=[]), 400)
+        moved = self.source.rename(self.source.parent.parent / self.source.name)
+        self.source.symlink_to(moved)
+        self.assertEqual(self.post(texts=[]), 400)
+        self.assertEqual(json.loads(self.saved.read_text()), self.edits)
