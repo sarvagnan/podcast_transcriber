@@ -96,6 +96,10 @@ struct SpeakerRegexes {
     desc_cohosts: Option<Regex>,
     desc_from_mind: Option<Regex>,
     desc_join_roster: Option<Regex>,
+}
+
+// Compile these only when speaker proposals arrive, after prompt preparation.
+struct ResolutionRegexes {
     valid_proposed_name: Option<Regex>,
     reply_intro: Option<Regex>,
     handoff_panel: Option<Regex>,
@@ -284,6 +288,14 @@ fn speaker_regexes() -> &'static SpeakerRegexes {
                 r"\bJoin ([A-Z][\p{L}’-]+(?:, [A-Z][\p{L}’-]+)+,? and [A-Z][\p{L}’-]+)\b",
             )
             .ok(),
+        }
+    })
+}
+
+fn resolution_regexes() -> &'static ResolutionRegexes {
+    static RE: OnceLock<ResolutionRegexes> = OnceLock::new();
+    RE.get_or_init(|| {
+        ResolutionRegexes {
             valid_proposed_name: Regex::new(r"^\p{L}[\p{L}\p{M}.'’\-]*(?: \p{L}[\p{L}\p{M}.'’\-]*){0,4}$")
                 .ok(),
             reply_intro: Regex::new(
@@ -1303,7 +1315,7 @@ fn sound(s: &str) -> String {
 
 fn compact_surname(s: &str) -> String {
     let mut cur = s.to_string();
-    if let Some(rx) = &speaker_regexes().middle_initial_re {
+    if let Some(rx) = &resolution_regexes().middle_initial_re {
         // Replace single-letter middle initial followed by another letter (non-overlapping)
         let mut out = String::with_capacity(cur.len());
         let mut last = 0usize;
@@ -1515,7 +1527,7 @@ fn direct_names(
     roles: &mut BTreeMap<String, String>,
     clues: &mut BTreeMap<i32, BTreeMap<String, Clue>>,
 ) {
-    let re = speaker_regexes();
+    let re = resolution_regexes();
     let matches: Vec<Vec<(usize, usize, String)>> = turns
         .iter()
         .map(|t| {
@@ -1754,7 +1766,7 @@ pub fn resolve_speakers(
     turns: &[SpeakerTurnInput],
     context: &SpeakerContext,
 ) -> Vec<ResolvedSpeaker> {
-    let re = speaker_regexes();
+    let re = resolution_regexes();
     let rows: Vec<&RawSpeakerRow> = raw_rows.iter().filter(|r| r.id >= 0).collect();
     let pub_show_title = public_title(&context.show.title);
     let labels = title_labels(&pub_show_title);
@@ -1802,7 +1814,7 @@ pub fn resolve_speakers(
         context.episode.show_notes.as_str(),
     ]
     .join(" ");
-    let meta_no_urls = match &re.url_strip {
+    let meta_no_urls = match &speaker_regexes().url_strip {
         Some(rx) => rx.replace_all(&meta_joined, "").into_owned(),
         None => meta_joined,
     };
@@ -1883,7 +1895,7 @@ pub fn resolve_speakers(
         options.insert(base, names);
     }
 
-    let notes_no_urls = match &re.url_strip {
+    let notes_no_urls = match &speaker_regexes().url_strip {
         Some(rx) => rx.replace_all(&context.episode.show_notes, "").into_owned(),
         None => context.episode.show_notes.clone(),
     };
