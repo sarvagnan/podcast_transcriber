@@ -15,6 +15,24 @@ A speed of 20× real time means processing one hour of audio in three minutes. S
 
 The browser run reached a peak JavaScript heap size of 554 MB and fell to 370 MB after worker termination. Those figures exclude memory outside the JavaScript heap. Naming, chapter titles and ad checks shared one model load. Chapter segmentation used Xenova BGE-small Q8 in a WebAssembly worker.
 
+### Mobile player tabs
+
+Run `PW_CHANNEL=chrome node tests/player-tabs-playwright.cjs 40000` with [Playwright installed](development.md#browser-smoke-test). The test loads the shared player offline with 50 chapters and synthetic timed words. It checks keyboard activation, hidden focus targets, search, scrolling, playback and resizing across the 703 px breakpoint. Omit the word count for a smaller functional test.
+
+Chrome 159 at 390 × 800 px gave the following medians over seven clicks each. Each click starts in a separate animation frame and includes synchronous layout. Paint, audio decoding and device input latency are outside the measurement. The baseline used the same test with the player from `9a9a071`, which fails the final layout retention assertion.
+
+| Action with 40,000 words | Baseline | Retained layout |
+| --- | ---: | ---: |
+| Open Chapters | 30.7 ms | 3.1 ms |
+| Return to Transcript | 191.1 ms | 1.6 ms |
+| Jump from a chapter to its word | 196.8 ms | 3.6 ms |
+
+An offline export from `pipeline/build_player.py` with 12,592 words and seven chapters also played and sought local audio in all three engines. In two Chrome runs per version, the median return took 73.9–79.8 ms before and 0.7–0.8 ms after.
+
+The tradeoff is memory while browsing chapters. In three fresh Chrome sessions per version, median renderer RSS after garbage collection went from 254 to 258 MiB on initial display, 184 to 259 MiB with Chapters open and 243 to 260 MiB on return. The browser retained roughly 133,000 layout objects in Chapters, up from 468. Initial player load through layout varied with machine load and showed no consistent penalty. These are desktop browser measurements at a mobile viewport.
+
+WebKit 27.2 and Firefox 159 spent more time opening Chapters with skipped content. Both use the original `display: none` path. Recheck switching costs when those engines implement CSS `interactivity`, which currently distinguishes the optimized path.
+
 ## Native pipeline
 
 | Stage | Measured performance |

@@ -222,6 +222,13 @@ body { margin: 0; background: var(--paper) }
   .episode-player nav button[aria-pressed=true] { border-bottom-color: var(--primary); color: var(--primary) }
   .episode-player :is(.chapters,.transcript) { grid-area: content; border: none }
   .episode-player:not(.browsing) .chapters,.episode-player.browsing .transcript,.episode-player .section-head h2,.episode-player .chapters .section-head { display: none }
+  /* WebKit and Firefox currently rebuild skipped content at a cost to opening Chapters.
+     Use interactivity support as a proxy for engines that retain the word layout.
+     Clip the empty box for hit testing. Inherited inertness would restyle every word. */
+  @supports (interactivity: inert) and (content-visibility: hidden) {
+    .episode-player .transcript { contain: strict }
+    .episode-player.browsing .transcript { display: flex; content-visibility: hidden; clip-path: inset(100%) }
+  }
   .episode-player .chapter-list { padding-top: 10px }
   .episode-player .transcript .section-head { border: none; padding-bottom: 6px }
   .episode-player .find { padding: 0 7px; gap: 5px }
