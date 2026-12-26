@@ -249,9 +249,8 @@ mod ffi {
         }
     }
 
-    // Optional exports keep the original no-import module and raw PCM ABI
-    // usable by older loaders. Each synchronous call owns one pass per instance.
-    #[cfg(target_arch = "wasm32")]
+    // Each synchronous call owns one pass per native thread or WASM instance.
+    // The original two-slice ABI remains available to older loaders.
     mod stream {
         use super::*;
         use crate::ad_classifier::{AcousticPass, WINDOW, classify_ads_with_features};
@@ -261,7 +260,8 @@ mod ffi {
             req: ClassifyRequest,
             pass: AcousticPass,
             scratch: Vec<f32>,
-            window: [u32; 3],
+            // Pointer-sized words preserve the three-u32 descriptor on wasm32.
+            window: [usize; 3],
             done: bool,
         }
 
@@ -297,21 +297,17 @@ mod ffi {
         /// Consume the last window and return [sample offset, count, destination]
         /// until all beats are complete. The descriptor is borrowed until the next call.
         #[unsafe(no_mangle)]
-        pub extern "C" fn pc_ad_stream_next() -> *const u32 {
+        pub extern "C" fn pc_ad_stream_next() -> *const usize {
             STREAM.with_borrow_mut(|slot| {
                 let Some(s) = slot else {
                     return std::ptr::null();
                 };
-                let previous = &s.scratch[..s.window[1] as usize];
+                let previous = &s.scratch[..s.window[1]];
                 let Some(range) = s.pass.advance(&s.req.beats, previous) else {
                     s.done = true;
                     return std::ptr::null();
                 };
-                s.window = [
-                    range.start as u32,
-                    range.len() as u32,
-                    s.scratch.as_mut_ptr() as u32,
-                ];
+                s.window = [range.start, range.len(), s.scratch.as_mut_ptr() as usize];
                 s.window.as_ptr()
             })
         }

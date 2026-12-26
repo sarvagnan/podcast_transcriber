@@ -43,8 +43,27 @@ def load_lib() -> ctypes.CDLL:
     lib.pc_dealloc_u8.restype = None
     lib.pc_set_ad_weights_json.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
     lib.pc_set_ad_weights_json.restype = ctypes.c_int32
+    if _has_ad_stream(lib):
+        lib.pc_ad_stream_begin.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_size_t]
+        lib.pc_ad_stream_begin.restype = ctypes.c_bool
+        lib.pc_ad_stream_next.argtypes = []
+        lib.pc_ad_stream_next.restype = ctypes.POINTER(ctypes.c_size_t)
+        lib.pc_ad_stream_finish.argtypes = [
+            ctypes.POINTER(ctypes.c_float), ctypes.c_size_t, ctypes.POINTER(ctypes.c_uint32)
+        ]
+        lib.pc_ad_stream_finish.restype = ctypes.c_void_p
+        lib.pc_ad_stream_abort.argtypes = []
+        lib.pc_ad_stream_abort.restype = None
     _LIB = lib
     return lib
+
+
+def _has_ad_stream(lib: ctypes.CDLL) -> bool:
+    return all(hasattr(lib, f"pc_ad_stream_{op}") for op in ("begin", "next", "finish", "abort"))
+
+
+def supports_ad_stream() -> bool:
+    return _has_ad_stream(load_lib())
 
 
 def _bind_json(lib: ctypes.CDLL, name: str, n_f32: int):
@@ -110,4 +129,29 @@ def call_json_f32x2(fn_name: str, payload: dict, arr1, arr2):
     _k2, p2, l2 = _as_f32_ptr(arr2)
     out_len = ctypes.c_uint32(0)
     out_ptr = fn(raw, len(raw), p1, l1, p2, l2, ctypes.byref(out_len))
+    return _read_and_free(lib, out_ptr, int(out_len.value))
+
+
+def call_ad_stream(payload: dict, embeddings, frames: int, read_pcm16):
+    """Fill the Rust classifier's borrowed f32 window from signed 16-bit PCM."""
+    lib = load_lib()
+    raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    _keep, ptr, length = _as_f32_ptr(embeddings)
+    out_len = ctypes.c_uint32(0)
+    if not lib.pc_ad_stream_begin(raw, len(raw), frames):
+        return None
+    try:
+        while window := lib.pc_ad_stream_next():
+            start, count, address = window[:3]
+            if not address or not 0 < count <= 64000 or start + count > frames:
+                raise ValueError("Invalid classifier PCM window")
+            samples = np.frombuffer(read_pcm16(start, count), dtype=np.int16)
+            if len(samples) != count:
+                raise EOFError("WAV length changed during ad classification")
+            # The destination is valid only until the next stream call.
+            dst = np.frombuffer((ctypes.c_float * count).from_address(address), dtype=np.float32)
+            np.multiply(samples, np.float32(1 / 32768), out=dst)
+        out_ptr = lib.pc_ad_stream_finish(ptr, length, ctypes.byref(out_len))
+    finally:
+        lib.pc_ad_stream_abort()
     return _read_and_free(lib, out_ptr, int(out_len.value))
