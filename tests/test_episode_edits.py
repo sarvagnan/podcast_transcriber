@@ -10,6 +10,7 @@ import tempfile
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from web import serve
@@ -43,7 +44,19 @@ class EpisodeEdits(unittest.TestCase):
         threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
         self.addCleanup(self.server.shutdown)
 
-    def post(self, *, dropped=False, slug=None, **changes):
+    def read(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=10)
+        try:
+            conn.request("GET", f"/api/episodes/{self.source.name}")
+            response = conn.getresponse()
+            self.assertEqual(response.status, 200)
+            version = response.getheader("X-Edit-Version")
+            self.assertTrue(version)
+            return version, json.loads(response.read())
+        finally:
+            conn.close()
+
+    def post(self, *, dropped=False, slug=None, version=None, include_version=False, **changes):
         body = json.dumps({**self.edits, **changes}).encode()
         port = self.server.server_port
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
@@ -51,14 +64,95 @@ class EpisodeEdits(unittest.TestCase):
             conn.request("POST", f"/api/episodes/{slug or self.source.name}/edits", body, {
                 "Origin": f"http://127.0.0.1:{port}", "Content-Type": "application/json",
                 "Content-Length": str(len(body) + int(dropped)),
+                **({"X-Edit-Version": version} if version is not None else {}),
             })
             if dropped:
                 conn.sock.shutdown(socket.SHUT_WR)
             response = conn.getresponse()
             response.read()
+            if include_version:
+                return response.status, response.getheader("X-Edit-Version")
             return response.status
         finally:
             conn.close()
+
+    def test_two_clients_and_external_changes_between_requests(self):
+        first, _ = self.read()
+        stale, _ = self.read()
+        status, fresh = self.post(version=first, include_version=True)
+        self.assertEqual(status, 200)
+        self.assertTrue(fresh)
+        self.assertNotEqual(first, fresh)
+        self.assertEqual(self.post(version=stale, texts=[]), 409)
+        self.assertEqual(self.read()[0], fresh)
+        self.assertEqual(self.post(version=fresh, texts=[]), 200)
+        current, data = self.read()
+        self.assertEqual(data["edits"]["texts"], [])
+        external = dict(data["edits"], names=[[1, "Eve"]])
+        self.saved.write_text(json.dumps(external))
+        self.assertEqual(self.post(version=current), 409)
+        self.assertEqual(json.loads(self.saved.read_text()), external)
+        current, _ = self.read()
+        self.saved.unlink()
+        self.assertEqual(self.post(version=current), 409)
+        self.assertFalse(self.saved.exists())
+
+    def test_coarse_clock_does_not_hide_same_size_source_or_edit_rewrites(self):
+        original = Path.stat
+
+        def coarse(path, *args, **kwargs):
+            info = original(path, *args, **kwargs)
+            if path.name not in (self.combined.name, self.saved.name):
+                return info
+            return SimpleNamespace(st_mode=info.st_mode, st_dev=info.st_dev, st_ino=info.st_ino,
+                                   st_size=info.st_size, st_ctime_ns=10**9, st_mtime_ns=10**9)
+
+        with patch.object(Path, "stat", coarse):
+            self.assertEqual(self.post(), 200)
+            version, _ = self.read()
+            self.saved.write_text(json.dumps(dict(self.edits, names=[[1, "Eve"]])))
+            self.assertEqual(self.post(version=version), 409)
+            version, _ = self.read()
+            self.combined.write_text('{"turns": [{"speaker": 2}]}')
+            self.assertEqual(self.post(version=version, names=[[2, "New"]]), 409)
+            self.assertEqual(self.post(), 400)
+            self.assertEqual(self.post(names=[[2, "New"]]), 200)
+
+    def test_failed_rename_leaves_no_draft_and_same_version_can_retry(self):
+        self.assertEqual(self.post(), 200)
+        version, _ = self.read()
+        with patch.object(os, "replace", side_effect=PermissionError):
+            self.assertEqual(self.post(version=version, texts=[]), 500)
+        self.assertEqual(list(self.source.glob(".player-edits-*")), [])
+        self.assertEqual(json.loads(self.saved.read_text()), self.edits)
+        self.assertEqual(self.post(version=version, texts=[]), 200)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX directory permissions")
+    def test_read_only_library_still_allows_saving_in_writable_episode(self):
+        library = self.source.parent
+        self.addCleanup(library.chmod, library.stat().st_mode)
+        library.chmod(0o555)
+        version, _ = self.read()
+        self.assertEqual(self.post(version=version), 200)
+        self.assertEqual(json.loads(self.saved.read_text()), self.edits)
+
+    @unittest.skipUnless(os.name == "posix", "directory-relative rename")
+    def test_directory_swap_after_staging_cleans_up_original_and_preserves_replacement(self):
+        version, _ = self.read()
+        original = self.source.with_name("original")
+        signature = serve._native_signature
+
+        def swap_when_staged(source):
+            if list(source.glob(".player-edits-*")):
+                source.rename(original)
+                source.mkdir()
+                self.saved.write_text("external")
+            return signature(source)
+
+        with patch.object(serve, "_native_signature", swap_when_staged):
+            self.assertEqual(self.post(version=version), 409)
+        self.assertEqual(self.saved.read_text(), "external")
+        self.assertEqual(list(original.glob(".player-edits-*")), [])
 
     def test_large_corrected_episode_loads_once_and_validates_every_save(self):
         word = {"text": "Hello", "start": 0, "end": 1}

@@ -13,12 +13,15 @@ alongside Hugging Face model downloads.
 """
 
 import argparse
+import hashlib
 import http.client
 import ipaddress
 import json
 import mimetypes
+import os
 import posixpath
 import re
+import secrets
 import socket
 import sys
 import tempfile
@@ -28,6 +31,7 @@ from contextlib import contextmanager
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from functools import lru_cache
+from stat import S_ISREG
 from threading import Lock
 from urllib.parse import parse_qs, unquote, urlsplit
 
@@ -44,6 +48,10 @@ _EDIT_COMMIT_LOCK = Lock()
 
 
 class EditConflict(Exception):
+    pass
+
+
+class EpisodeChanged(ValueError):
     pass
 
 
@@ -76,7 +84,19 @@ def _file_signature(path, *, follow_symlinks=True):
         stat = path.stat(follow_symlinks=follow_symlinks)
     except FileNotFoundError:
         return None
-    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+    # Windows ctime can mean creation time. Coarse change clocks can miss
+    # same-size rewrites. Always fingerprint edits for the client's version.
+    digest = None
+    if S_ISREG(stat.st_mode) and (not follow_symlinks or os.name == "nt" or stat.st_ctime_ns % 1000 == 0):
+        with path.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").digest()
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, digest
+
+
+def _edit_version(slug, signature, digest):
+    # Derive the response from the exact bytes read or written, never a later
+    # reread that could silently adopt a concurrent writer's changes.
+    return hashlib.sha256(repr((slug, signature, digest)).encode()).hexdigest()
 
 
 def _native_signature(source):
@@ -91,8 +111,40 @@ def _native_signature(source):
 def _native_edit_limits(source, signature):
     limits = _edit_limits(native_episode(source))
     if signature != _native_signature(source):
-        raise ValueError("Episode changed while loading")
+        raise EpisodeChanged()
     return limits
+
+
+def _commit_native_edits(source, signature, previous, raw):
+    # Pin the episode directory on POSIX. Both names stay on the same volume
+    # and cleanup still works if another process renames the directory.
+    directory = None
+    root = source
+    if os.name == "posix":
+        directory = os.open(source, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        root = Path(".")
+    try:
+        if directory is not None:
+            info = os.fstat(directory)
+            if (info.st_dev, info.st_ino) != signature[:2]:
+                raise EpisodeChanged()
+        pending = root / (".player-edits-" + secrets.token_hex(16))
+        fd = os.open(pending, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(raw)
+            with _EDIT_COMMIT_LOCK:
+                if episode_source(source.name) != source or _native_signature(source) != signature:
+                    raise EpisodeChanged()
+                if _file_signature(source / "player-edits.json", follow_symlinks=False) != previous:
+                    raise EditConflict()
+                os.replace(pending, root / "player-edits.json", src_dir_fd=directory, dst_dir_fd=directory)
+        except BaseException:
+            os.unlink(pending, dir_fd=directory)
+            raise
+    finally:
+        if directory is not None:
+            os.close(directory)
 
 
 def valid_edits(edits, data):
@@ -273,9 +325,11 @@ class Handler(SimpleHTTPRequestHandler):
         self.send_header("Cache-Control", "no-cache")
         super().end_headers()
 
-    def _send_json(self, status: int, obj: dict) -> None:
+    def _send_json(self, status: int, obj: dict, *, edit_version=None) -> None:
         body = json.dumps(obj).encode("utf-8")
         self.send_response(status)
+        if edit_version is not None:
+            self.send_header("X-Edit-Version", edit_version)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -388,9 +442,13 @@ class Handler(SimpleHTTPRequestHandler):
             if len(body) != length:
                 raise ValueError()
             edits = json.loads(body)
+            version = None
             if signature is not None:
+                expected = self.headers.get("X-Edit-Version")
+                if expected is not None and expected != _edit_version(slug, signature, previous and previous[-1]):
+                    raise EditConflict()
                 if episode_source(slug) != source or _native_signature(source) != signature:
-                    raise ValueError("Episode changed during upload")
+                    raise EpisodeChanged()
                 limits = _native_edit_limits(source, signature)
             else:
                 # CLI duration can depend on a fresh audio probe.
@@ -398,28 +456,25 @@ class Handler(SimpleHTTPRequestHandler):
                 limits = _edit_limits(data)
             if not _valid_edits(edits, *limits):
                 raise ValueError()
-            # Stage native edits outside the episode so swapping its directory cannot
-            # redirect the temporary write or strand a draft inside the old episode.
-            with tempfile.TemporaryDirectory(dir=source.parent if signature is not None else source) as temp:
-                pending = Path(temp) / "player-edits.json"
-                pending.write_text(json.dumps(edits))
-                if signature is None:
+            if signature is not None:
+                raw = json.dumps(edits).encode()
+                _commit_native_edits(source, signature, previous, raw)
+                version = _edit_version(slug, signature, hashlib.sha256(raw).digest())
+            else:
+                with tempfile.TemporaryDirectory(dir=source) as temp:
+                    pending = Path(temp) / "player-edits.json"
+                    pending.write_text(json.dumps(edits))
                     pending.replace(source / pending.name)
-                else:
-                    # Serialize only the final checks and rename, never a slow load or upload.
-                    with _EDIT_COMMIT_LOCK:
-                        if episode_source(slug) != source or _native_signature(source) != signature:
-                            raise ValueError("Episode changed while saving")
-                        if _file_signature(destination, follow_symlinks=False) != previous:
-                            raise EditConflict()
-                        pending.replace(destination)
-        except EditConflict:
-            return self._send_json(409, {"error": "Edits changed while saving. Reload the episode."})
+        except (EditConflict, EpisodeChanged) as exc:
+            # Keep the original invalid-source status for unversioned callers.
+            if isinstance(exc, EpisodeChanged) and "X-Edit-Version" not in self.headers:
+                return self._send_json(400, {"error": "Invalid episode or edits."})
+            return self._send_json(409, {"error": "Episode changed elsewhere. Copy your draft before reloading."})
         except (ValueError, TypeError, KeyError, RecursionError):
             return self._send_json(400, {"error": "Invalid episode or edits."})
         except OSError:
             return self._send_json(500, {"error": "Could not save edits."})
-        self._send_json(200, {"saved": True})
+        self._send_json(200, {"saved": True}, edit_version=version)
 
     def do_POST(self):
         path = urlsplit(self.path).path
@@ -464,19 +519,26 @@ class Handler(SimpleHTTPRequestHandler):
         if clean.startswith("/api/episodes/"):
             slug = clean.removeprefix("/api/episodes/")
             try:
+                signature = _native_signature(episode_source(slug)) if NATIVE_ID.fullmatch(slug) else None
                 source, data = saved_episode(slug)
+                if signature is not None and signature != _native_signature(source):
+                    return self._send_json(409, {"error": "Episode changed while opening. Try again."})
             except (OSError, KeyError, TypeError, ValueError):
                 return self._send_json(404, {"error": "No saved transcript for this episode"})
             path = source / "player-edits.json"
+            digest = None
             if path.is_file() and not path.is_symlink():
                 try:
-                    edits = json.loads(path.read_text())
+                    raw = path.read_bytes()
+                    digest = hashlib.sha256(raw).digest()
+                    edits = json.loads(raw)
                     if not valid_edits(edits, data):
                         raise ValueError()
                     data["edits"] = edits
                 except (OSError, ValueError, RecursionError):
                     data.setdefault("warnings", []).append("Could not load edits. Showing the original episode.")
-            return self._send_json(200, data)
+            version = _edit_version(slug, signature, digest) if signature is not None else None
+            return self._send_json(200, data, edit_version=version)
         if clean == "/api/samples":
             samples = []
             if SAMPLES_DIR.is_dir():
