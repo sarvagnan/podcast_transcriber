@@ -190,34 +190,7 @@ mod ffi {
         }
     }
 
-    #[cfg(target_arch = "wasm32")]
-    struct BrowserPcm {
-        len: usize,
-        scratch: Vec<f32>,
-    }
-
-    #[cfg(target_arch = "wasm32")]
-    impl crate::ad_classifier::Pcm for BrowserPcm {
-        fn len(&self) -> usize {
-            self.len
-        }
-
-        fn read(&mut self, start: usize, len: usize) -> &[f32] {
-            #[link(wasm_import_module = "env")]
-            unsafe extern "C" {
-                fn pc_read_pcm(start: usize, dst: *mut f32, len: usize);
-            }
-            if self.scratch.len() < len {
-                self.scratch.resize(len, 0.0);
-            }
-            // The synchronous host import fills this slice before returning.
-            unsafe { pc_read_pcm(start, self.scratch.as_mut_ptr(), len) };
-            &self.scratch[..len]
-        }
-    }
-
     /// Run multimodal ad classification from JSON request metadata and raw `f32` embedding/PCM slices.
-    /// On WASM a null PCM pointer with nonzero length reads from the host via `env.pc_read_pcm`.
     ///
     /// # Safety
     /// Non-null input pointers must be valid and properly aligned for reads of their given lengths,
@@ -250,17 +223,14 @@ mod ffi {
             &[]
         };
 
-        let classify = |weights: &Weights| {
-            #[cfg(target_arch = "wasm32")]
-            if pcm_ptr.is_null() && pcm_len > 0 {
-                let mut audio = BrowserPcm {
-                    len: pcm_len,
-                    scratch: Vec::new(),
-                };
-                return crate::ad_classifier::classify_ads_with_pcm(&req, emb, &mut audio, weights);
-            }
-            classify_ads(&req, emb, pcm, weights)
-        };
+        classify_json(&req, out_len_ptr, |w| classify_ads(&req, emb, pcm, w))
+    }
+
+    fn classify_json(
+        req: &ClassifyRequest,
+        out_len_ptr: *mut u32,
+        classify: impl FnOnce(&Weights) -> crate::ad_classifier::ClassifyResponse,
+    ) -> *mut u8 {
         let res = if let Some(ref w) = req.weights {
             classify(w)
         } else {
@@ -276,6 +246,100 @@ mod ffi {
         match serde_json::to_vec(&res) {
             Ok(bytes) => box_bytes_into_raw(bytes, out_len_ptr),
             Err(_) => std::ptr::null_mut(),
+        }
+    }
+
+    // Optional exports keep the original no-import module and raw PCM ABI
+    // usable by older loaders. Each synchronous call owns one pass per instance.
+    #[cfg(target_arch = "wasm32")]
+    mod stream {
+        use super::*;
+        use crate::ad_classifier::{AcousticPass, WINDOW, classify_ads_with_features};
+        use std::cell::RefCell;
+
+        struct Stream {
+            req: ClassifyRequest,
+            pass: AcousticPass,
+            scratch: Vec<f32>,
+            window: [u32; 3],
+            done: bool,
+        }
+
+        thread_local! {
+            static STREAM: RefCell<Option<Stream>> = const { RefCell::new(None) };
+        }
+
+        /// # Safety
+        /// The request must be readable for `len` bytes.
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn pc_ad_stream_begin(
+            ptr: *const u8,
+            len: usize,
+            pcm_len: usize,
+        ) -> bool {
+            if ptr.is_null() || len == 0 || STREAM.with_borrow(Option::is_some) {
+                return false;
+            }
+            let bytes = unsafe { slice::from_raw_parts(ptr, len) };
+            let Ok(req) = serde_json::from_slice(bytes) else {
+                return false;
+            };
+            STREAM.set(Some(Stream {
+                req,
+                pass: AcousticPass::new(pcm_len),
+                scratch: vec![0.0; WINDOW.min(pcm_len)],
+                window: [0; 3],
+                done: false,
+            }));
+            true
+        }
+
+        /// Consume the last window and return [sample offset, count, destination]
+        /// until all beats are complete. The descriptor is borrowed until the next call.
+        #[unsafe(no_mangle)]
+        pub extern "C" fn pc_ad_stream_next() -> *const u32 {
+            STREAM.with_borrow_mut(|slot| {
+                let Some(s) = slot else {
+                    return std::ptr::null();
+                };
+                let previous = &s.scratch[..s.window[1] as usize];
+                let Some(range) = s.pass.advance(&s.req.beats, previous) else {
+                    s.done = true;
+                    return std::ptr::null();
+                };
+                s.window = [
+                    range.start as u32,
+                    range.len() as u32,
+                    s.scratch.as_mut_ptr() as u32,
+                ];
+                s.window.as_ptr()
+            })
+        }
+
+        /// # Safety
+        /// Embeddings must be readable for `len` floats and `out_len` writable for one u32.
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn pc_ad_stream_finish(
+            ptr: *const f32,
+            len: usize,
+            out_len: *mut u32,
+        ) -> *mut u8 {
+            let Some(s) = STREAM.take() else {
+                return std::ptr::null_mut();
+            };
+            if !s.done || ptr.is_null() || len == 0 {
+                return std::ptr::null_mut();
+            }
+            drop(s.scratch);
+            let emb = unsafe { slice::from_raw_parts(ptr, len) };
+            classify_json(&s.req, out_len, |w| {
+                classify_ads_with_features(&s.req, emb, w, || s.pass.normalized(&s.req.beats))
+            })
+        }
+
+        #[unsafe(no_mangle)]
+        pub extern "C" fn pc_ad_stream_abort() {
+            STREAM.set(None);
         }
     }
 
