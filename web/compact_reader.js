@@ -10,10 +10,12 @@ function compactReader(reader, turns, clock, onResize) {
     // Limit deferred layout to Chromium. Gecko can omit skipped passages
     // from immediate native copy, and WebKit can leave a native find offscreen.
     const defer = !!window.chrome && CSS.supports('content-visibility: auto');
-    const groups = [];
+    const groups = [], skipped = new Set();
+    let width, destination;
     new ResizeObserver(() => {
         if (!reader.clientWidth) return;
-        if (defer && groups.length) {
+        if (groups.length && width !== reader.clientWidth) {
+            width = reader.clientWidth;
             // Estimate the yet-unseen groups at this width. The browser remembers
             // their actual heights once visited. Measure only the first paragraph.
             const sample = reader.querySelector('p');
@@ -26,11 +28,29 @@ function compactReader(reader, turns, clock, onResize) {
                     const length = row.querySelector('p').firstChild.length;
                     height += 44 + line * Math.ceil(length / chars);
                 }
-                group.style.containIntrinsicBlockSize = 'auto ' + Math.round(height) + 'px';
+                const estimate = Math.round(height) + 'px';
+                group.style.containIntrinsicBlockSize = 'auto ' + estimate;
+                // Chromium can keep a visited group's old height across width
+                // changes. Override it only while that group is skipped.
+                if (group !== destination && skipped.has(group)) group.style.height = estimate;
             }
         }
         onResize();
     }).observe(reader);
+    // A hit near the end of a long skipped group can lie beyond its estimated
+    // height. A Range can then report a visible position while Chromium still
+    // paints the next group there. Lay out just the destination before measuring.
+    function prepare(target) {
+        if (!defer) return;
+        const el = target.startContainer?.parentElement ?? target;
+        const group = el.closest('article').parentElement;
+        if (group === destination) return;
+        destination?.classList.remove('destination');
+        destination = group;
+        group.style.height = '';
+        group.classList.add('destination');
+    }
+
     // After a remote jump, Chromium first lays out neighboring groups and
     // then applies scroll anchoring. Both can take a frame. Check after both
     // have painted, unless a newer jump or manual input has taken over.
@@ -62,6 +82,13 @@ function compactReader(reader, turns, clock, onResize) {
         if (!defer) return frag.append(row);
         if (!frag.lastChild || frag.lastChild.childElementCount === 12) {
             const group = document.createElement('div');
+            group.addEventListener('contentvisibilityautostatechange', e => {
+                if (e.skipped) skipped.add(group);
+                else {
+                    skipped.delete(group);
+                    group.style.height = '';
+                }
+            });
             groups.push(group);
             frag.append(group);
         }
@@ -86,8 +113,7 @@ function compactReader(reader, turns, clock, onResize) {
         return sentence;
     }
 
-    function range({ el, from, to }) {
-        const r = document.createRange();
+    function range({ el, from, to }, r = document.createRange()) {
         r.setStart(el.firstChild, from);
         r.setEnd(el.firstChild, to);
         return r;
@@ -114,10 +140,13 @@ function compactReader(reader, turns, clock, onResize) {
         const caret = document.caretPositionFromPoint?.(x, y) ?? document.caretRangeFromPoint?.(x, y);
         if ((caret?.offsetNode ?? caret?.startContainer) !== target.firstChild) return;
         const offset = caret.offset ?? caret.startOffset;
-        // A caret denotes a boundary, including the right half of a glyph.
-        // Check both neighbors and reject clicks on inter-word or trailing space.
-        return words.find(w => w.from <= offset && offset <= w.to &&
-            [...range(w).getClientRects()].some(r => x >= r.left && x <= r.right && y >= r.top && y <= r.bottom));
+        // At a bidi boundary the caret can be on the opposite end of a run.
+        // Try its logical neighbors first, then the painted boxes in this one
+        // paragraph (at most 85 words). Whitespace must not start playback.
+        const probe = document.createRange();
+        const contains = w => [...range(w, probe).getClientRects()].some(r =>
+            x >= r.left && x <= r.right && y >= r.top && y <= r.bottom);
+        return words.find(w => w.from <= offset && offset <= w.to && contains(w)) ?? words.find(contains);
     }
 
     let hovered;
@@ -133,7 +162,7 @@ function compactReader(reader, turns, clock, onResize) {
     reader.onscroll = () => hover();
 
     return {
-        appendRow, appendWord, activate, wordAt, recheck,
+        appendRow, appendWord, activate, wordAt, prepare, recheck,
         get active() { return marks.now.values().next().value; },
         get selected() { return marks.selected.values().next().value; },
         clear() { cancel(); marks.match.clear(); marks.selected.clear(); },

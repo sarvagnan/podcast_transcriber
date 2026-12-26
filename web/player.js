@@ -237,6 +237,7 @@ export function createPlayer(root, onTools, onEdit, standaloneReader) {
     seek.onpointerleave = () => { hover.hidden = true; };
     function reveal(el, pane = reader, center = false, retries = 2) {
         if (!el || !pane.clientHeight) return;
+        if (pane === reader) compact?.prepare(el);
         const rect = el.getBoundingClientRect();
         const top = rect.top - pane.getBoundingClientRect().top;
         if (center || top < 18 || top + rect.height > pane.clientHeight - 30) {
