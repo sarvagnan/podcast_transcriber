@@ -8,6 +8,18 @@
 <link rel="stylesheet" href="./player.css">
 <style>
   [hidden] { display:none!important }
+  /* Keep the transcript layout for a quick trip to the studio. Only defer
+     display:none on exit, so startup stays hidden and longer visits release it. */
+  @supports (content-visibility: hidden) and (interactivity: inert) {
+    #player[hidden] {
+      transition: display 0s 15s allow-discrete;
+      position: fixed;
+      inset: 0;
+      visibility: hidden;
+      interactivity: inert;
+      content-visibility: hidden;
+    }
+  }
   body { font:15px/1.5 var(--body-font); color:var(--ink); }
   .wrap {
   --bg:var(--paper); --border:var(--line); --text:var(--ink); --accent:var(--primary); --bar-bg:var(--soft); --bar-fill:var(--primary);
