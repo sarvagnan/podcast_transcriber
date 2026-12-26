@@ -548,19 +548,29 @@ impl PrefixWindow {
 // Reserve the optional cache after the solver workspace. Repeated timestamps
 // can make the legal graph quadratic, and even 16 MiB may exceed a WASM limit.
 // A smaller (or empty) cache changes only which rows we recompute.
-fn gain_cache(rows: &[Range<usize>]) -> Vec<f32> {
+fn gain_cache(required: usize) -> Vec<f32> {
     const MAX_GAINS: usize = 16 * 1024 * 1024 / size_of::<f32>();
-    let mut count = rows
-        .iter()
-        .map(Range::len)
-        .fold(0, usize::saturating_add)
-        .min(MAX_GAINS);
+    let mut count = required.min(MAX_GAINS);
     let mut cache = Vec::new();
     while cache.try_reserve_exact(count).is_err() {
         count /= 2;
     }
     cache.resize(count, 0.0);
     cache
+}
+
+// A row of unrelated embeddings often has a small peak gain. For similar
+// embeddings gain tends to grow with length, so also bound gain minus length.
+// Round the difference upward: adding the same f32 length back cannot give
+// less than the original gain, even when subtraction lost low bits.
+fn gain_bounds(gains: &[f32], ends: &[usize], start: usize) -> [f32; 2] {
+    let mut peak = 0.0f32;
+    let mut excess = f32::NEG_INFINITY;
+    for (&gain, &end) in gains.iter().zip(ends) {
+        peak = peak.max(gain);
+        excess = excess.max(gain - (end - start) as f32);
+    }
+    [peak, excess.next_up()]
 }
 
 fn segment_gain(start: &[f32], end: &[f32], len: usize) -> f32 {
@@ -648,14 +658,22 @@ pub fn adaptive_dp_segment(req: &AdaptiveDpRequest, flat_embs: &[f32]) -> Adapti
     let dur_min = total_duration / 60.0;
     let mut mid_cuts = Vec::new();
     let mut cache = Vec::new();
+    let mut bound_slots = 0;
     if dur_min >= 8.0 {
         mid_cuts.reserve_exact(max_cuts);
-        cache = gain_cache(&rows);
+        let required = rows.iter().map(Range::len).fold(0, usize::saturating_add);
+        cache = gain_cache(required);
+        // Share the existing cap. Small vectors cost little to recompute.
+        if dim >= 16 && cache.len() < required && cache.len() >= 2 * rows.len() {
+            bound_slots = 2 * rows.len();
+        }
     }
+    let (bounds, cache) = cache.split_at_mut(bound_slots);
+    let (bounds, _) = bounds.as_chunks_mut::<2>();
 
     let mut first_pass = true;
     let mut solve = |lam: f64, path: &mut Vec<usize>| {
-        let mut available = cache.as_mut_slice();
+        let mut available = &mut *cache;
         dp.fill(f32::NEG_INFINITY);
         parent.fill(0);
         prefixes.reset();
@@ -666,22 +684,44 @@ pub fn adaptive_dp_segment(req: &AdaptiveDpRequest, flat_embs: &[f32]) -> Adapti
             let a = boundaries[i];
             // Same row order and lengths on every pass, so the same rows
             // always fit. A miss uses one reusable row, with no allocation.
-            let (gains, compute) = match available.split_off_mut(..ends.len()) {
-                Some(row) => (row, first_pass),
-                None => (&mut scratch[..ends.len()], true),
+            let (gains, cached) = match available.split_off_mut(..ends.len()) {
+                Some(row) => (row, true),
+                None => (&mut scratch[..ends.len()], false),
             };
-            if compute {
+            let previous = dp[i];
+            let score = |gain: f32| previous + gain + bonus[a] - lam32;
+            if first_pass || !cached {
                 prefixes.advance(ends.end - 1, &boundaries, flat_embs);
                 let start = prefixes.prefix(i);
-                for (j, gain) in ends.clone().zip(gains.iter_mut()) {
-                    *gain = segment_gain(start, prefixes.prefix(j), boundaries[j] - a);
+                if !first_pass
+                    && i != 0
+                    && let Some(&[peak, excess]) = bounds.get(i)
+                {
+                    // A tied upper bound cannot replace the earlier predecessor.
+                    // Only a full-precision gain can change the chosen path.
+                    for (j, gain) in ends.clone().zip(gains.iter_mut()) {
+                        let len = boundaries[j] - a;
+                        let upper = peak.min(excess + len as f32);
+                        *gain = if score(upper) <= dp[j] {
+                            f32::NEG_INFINITY
+                        } else {
+                            segment_gain(start, prefixes.prefix(j), len)
+                        };
+                    }
+                } else {
+                    for (j, gain) in ends.clone().zip(gains.iter_mut()) {
+                        *gain = segment_gain(start, prefixes.prefix(j), boundaries[j] - a);
+                    }
+                    if !cached && let Some(bound) = bounds.get_mut(i) {
+                        *bound = gain_bounds(gains, &boundaries[ends.clone()], a);
+                    }
                 }
             }
             for (j, &gain) in ends.clone().zip(gains.iter()) {
                 if i == 0 {
                     dp[j] = gain;
                 } else {
-                    let sc = dp[i] + gain + bonus[a] - lam32;
+                    let sc = score(gain);
                     if sc > dp[j] {
                         dp[j] = sc;
                         parent[j] = i;
@@ -751,5 +791,24 @@ pub fn adaptive_dp_segment(req: &AdaptiveDpRequest, flat_embs: &[f32]) -> Adapti
         cuts,
         chosen_lam,
         var_ep,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::gain_bounds;
+
+    #[test]
+    fn row_bounds_cover_gains_lost_to_f32_cancellation() {
+        // Subtracting the segment length can lose the entire gain. Without
+        // outward rounding this would prune a potential winner as a zero.
+        let tiny = 0.00001f32;
+        assert_eq!((tiny - 4096.0) + 4096.0, 0.0);
+        let lengths = [4096, 4097, 4098];
+        let gains = [tiny, 0.25, 1.0];
+        let [peak, excess] = gain_bounds(&gains, &lengths, 0);
+        for (len, gain) in lengths.into_iter().zip(gains) {
+            assert!(peak.min(excess + len as f32) >= gain);
+        }
     }
 }
