@@ -1,8 +1,16 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { core } from "../web/core_wasm.js";
+import { core, readAssetBytes } from "../web/core_wasm.js";
 import { classifyAdsFromBeats, maskDaiTurnsForSpeakerId } from "../web/ad_classifier.js";
+
+test("shared WASM still instantiates with the original empty import object", async () => {
+    const bytes = await readAssetBytes(new URL("../web/podcast_core.wasm", import.meta.url));
+    const { module, instance } = await WebAssembly.instantiate(bytes, {});
+    assert.deepEqual(WebAssembly.Module.imports(module), []);
+    assert.equal(typeof instance.exports.pc_classify_ads_json, "function");
+    assert.equal(typeof instance.exports.pc_ad_stream_begin, "function");
+});
 
 test("WASM multimodal ad classifier scores synthetic beats with valid probabilities", async () => {
     const dim = 384;
@@ -91,6 +99,25 @@ test("even one long beat keeps WASM memory growth below the size of its PCM", as
     }
     // Linear memory cannot shrink, so the final size also captures peak growth.
     assert.ok(core.memory.buffer.byteLength - before < 2 * 1024 * 1024);
+});
+
+test("PCM reads reject invalid lengths, recover after errors and preserve unsigned offsets", async () => {
+    const embeddings = new Float32Array(384).fill(0.05);
+    const classify = (pcm16k, start = 0) => classifyAdsFromBeats({
+        beats: [{ start, end: start + 5 }], embeddings, pcm16k,
+    });
+    for (const length of [-1, 1.5, NaN, Infinity, 2 ** 32]) {
+        await assert.rejects(classify({ length }), RangeError);
+    }
+    const interrupted = { length: 80000, get 64000() { throw new Error("read failed"); } };
+    await assert.rejects(classify(interrupted), /read failed/);
+
+    // A sparse source exercises the final wasm32 sample without a 16 GiB fixture.
+    let reads = 0;
+    const sparse = { length: 0xffffffff, get 4294967294() { reads++; return 1; } };
+    const res = await classify(sparse, 268435);
+    assert.equal(res.allProbs.length, 1);
+    assert.ok(reads > 0);
 });
 
 test("WASM classifier handles empty inputs cleanly", async () => {

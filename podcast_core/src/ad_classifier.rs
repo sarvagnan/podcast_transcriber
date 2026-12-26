@@ -269,22 +269,6 @@ pub(crate) fn sample_index(time_sec: f64, sr: usize, max_len: usize) -> usize {
     }
 }
 
-/// A bounded view of the episode. The browser supplies samples on demand.
-pub(crate) trait Pcm {
-    fn len(&self) -> usize;
-    fn read(&mut self, start: usize, len: usize) -> &[f32];
-}
-
-impl Pcm for &[f32] {
-    fn len(&self) -> usize {
-        <[f32]>::len(self)
-    }
-
-    fn read(&mut self, start: usize, len: usize) -> &[f32] {
-        &self[start..start + len]
-    }
-}
-
 #[derive(Default)]
 struct BeatLevels {
     sum_sq: f64,
@@ -315,153 +299,198 @@ impl BeatLevels {
     }
 }
 
-fn compute_acoustic_features(pcm: &mut dyn Pcm, beats: &[BeatInput], sr: usize) -> Vec<f32> {
-    let n = beats.len();
-    let mut out = vec![0.0f32; n * 9];
-    if n == 0 {
-        return out;
+const SAMPLE_RATE: usize = 16000;
+const FRAME: usize = SAMPLE_RATE / 10;
+pub(crate) const WINDOW: usize = 40 * FRAME;
+
+/// Both the native slice and the browser feed the same sequence of bounded
+/// windows. Retain the eight raw features per beat for episode-wide medians.
+pub(crate) struct AcousticPass {
+    pcm_len: usize,
+    raw: Vec<f64>,
+    valid_indices: Vec<usize>,
+    levels: BeatLevels,
+    fr_db: Vec<f64>,
+    offset: usize,
+    fft: usize,
+    mean_p: [f64; FFT_BINS],
+}
+
+impl AcousticPass {
+    pub(crate) fn new(pcm_len: usize) -> Self {
+        Self {
+            pcm_len,
+            raw: Vec::new(),
+            valid_indices: Vec::new(),
+            levels: BeatLevels::default(),
+            fr_db: Vec::new(),
+            offset: 0,
+            fft: 0,
+            mean_p: [0.0; FFT_BINS],
+        }
     }
-    let mut raw = vec![0.0f64; n * 8];
-    let mut valid_indices = Vec::new();
 
-    if pcm.len() >= 800 && sr >= 10 {
-        let hann = hann_window();
-        let hz_per_bin = (sr as f64) / (FFT_N as f64);
-        let mut frame_buf = [0.0f64; FFT_N];
-        let mut mean_p = [0.0f64; FFT_BINS];
-        let fr_len = sr / 10;
-
-        for (i, b) in beats.iter().enumerate() {
-            let i0 = sample_index(b.start, sr, pcm.len());
-            let i1 = sample_index(b.end, sr, pcm.len());
-            if i1 <= i0 || i1 - i0 < 800 {
+    /// Supply the previous requested window (empty on the first call).
+    pub(crate) fn advance(
+        &mut self,
+        beats: &[BeatInput],
+        samples: &[f32],
+    ) -> Option<std::ops::Range<usize>> {
+        let mut input = samples;
+        while let Some(b) = beats.get(self.raw.len() / 8) {
+            let start = sample_index(b.start, SAMPLE_RATE, self.pcm_len);
+            let end = sample_index(b.end, SAMPLE_RATE, self.pcm_len);
+            let len = end.saturating_sub(start);
+            if len < 800 {
+                self.raw.extend([0.0; 8]);
                 continue;
             }
-            let len = i1 - i0;
-            let n_fr = len / fr_len;
-            let mut fr_db = Vec::with_capacity(n_fr);
-            let mut levels = BeatLevels::default();
-            // Read whole 100 ms frames so even an episode-sized beat needs only
-            // four seconds of PCM. Keep sample order and carry crossings across reads.
-            let chunk_len = 40 * fr_len;
-            for start in (i0..i1).step_by(chunk_len) {
-                let samples = pcm.read(start, chunk_len.min(i1 - start));
-                for frame in samples.chunks(fr_len) {
-                    let s2 = levels.add_frame(frame);
-                    if frame.len() == fr_len && n_fr >= 3 {
-                        fr_db.push(10.0 * (s2 / (fr_len as f64) + 1e-10).log10());
+
+            if !input.is_empty() {
+                if self.offset < len {
+                    // Read whole 100 ms frames except at the very end of the beat.
+                    for frame in input.chunks(FRAME) {
+                        let s2 = self.levels.add_frame(frame);
+                        if frame.len() == FRAME {
+                            self.fr_db.push(10.0 * (s2 / FRAME as f64 + 1e-10).log10());
+                        }
                     }
+                    self.offset += input.len();
+                } else {
+                    let mut frame = [0.0; FFT_N];
+                    for ((slot, &sample), &hann) in frame.iter_mut().zip(input).zip(hann_window()) {
+                        *slot = finite_or(sample as f64, 0.0) * hann;
+                    }
+                    for (bin, power) in self.mean_p.iter_mut().zip(fft512_power(&frame)) {
+                        *bin += power;
+                    }
+                    self.fft += 1;
+                }
+                input = &[];
+            }
+
+            if self.offset < len {
+                let pos = start + self.offset;
+                return Some(pos..pos + WINDOW.min(end - pos));
+            }
+            let n_fft = (len / FFT_N).clamp(1, 32);
+            if self.fft < n_fft {
+                let max_start = len - FFT_N;
+                let rel = if n_fft == 1 {
+                    0
+                } else {
+                    ((self.fft as f64 * max_start as f64 / (n_fft - 1) as f64) as usize)
+                        .min(max_start)
+                };
+                let pos = start + rel;
+                return Some(pos..pos + FFT_N);
+            }
+            self.finish_beat(len);
+        }
+        None
+    }
+
+    fn finish_beat(&mut self, len: usize) {
+        let rms = (self.levels.sum_sq / (len as f64) + 1e-10).sqrt();
+        let rms_db = 20.0 * rms.log10();
+        let crest = 20.0 * (self.levels.peak + 1e-10).log10() - rms_db;
+        let zcr = (self.levels.crossings as f64) / ((len - 1).max(1) as f64);
+
+        let dyn_range = if self.fr_db.len() >= 3 {
+            self.fr_db.sort_by(|a, b| a.total_cmp(b));
+            percentile_sorted(&self.fr_db, 90.0) - percentile_sorted(&self.fr_db, 10.0)
+        } else {
+            10.0
+        };
+
+        let hz_per_bin = SAMPLE_RATE as f64 / FFT_N as f64;
+        let (low_r, mid_r, high_r, spec_flat) = {
+            let mut tot = 0.0f64;
+            let mut low_s = 0.0f64;
+            let mut mid_s = 0.0f64;
+            let mut high_s = 0.0f64;
+            let mut log_sum = 0.0f64;
+            let denom = self.fft as f64;
+            for (k, &mp) in self.mean_p.iter().enumerate() {
+                let v = (mp / denom).max(1e-12);
+                tot += v;
+                log_sum += v.ln();
+                let hz = (k as f64) * hz_per_bin;
+                if hz < 300.0 {
+                    low_s += v;
+                } else if hz <= 3000.0 {
+                    mid_s += v;
+                } else {
+                    high_s += v;
                 }
             }
-            let rms = (levels.sum_sq / (len as f64) + 1e-10).sqrt();
-            let rms_db = 20.0 * rms.log10();
-            let crest = 20.0 * (levels.peak + 1e-10).log10() - rms_db;
-            let zcr = (levels.crossings as f64) / ((len - 1).max(1) as f64);
-
-            let dyn_range = if n_fr >= 3 {
-                fr_db.sort_by(|a, b| a.total_cmp(b));
-                percentile_sorted(&fr_db, 90.0) - percentile_sorted(&fr_db, 10.0)
-            } else {
-                10.0
-            };
-
-            let (low_r, mid_r, high_r, spec_flat) = if len >= FFT_N {
-                let max_start = len - FFT_N;
-                let n_fft = (len / FFT_N).clamp(1, 32);
-                mean_p.fill(0.0);
-                for f in 0..n_fft {
-                    let rel = if n_fft == 1 {
-                        0
-                    } else {
-                        (((f as f64) * (max_start as f64) / ((n_fft - 1) as f64)) as usize)
-                            .min(max_start)
-                    };
-                    let window = pcm.read(i0 + rel, FFT_N);
-                    for j in 0..FFT_N {
-                        frame_buf[j] = finite_or(window[j] as f64, 0.0) * hann[j];
-                    }
-                    let pow = fft512_power(&frame_buf);
-                    for k in 0..FFT_BINS {
-                        mean_p[k] += pow[k];
-                    }
-                }
-                let mut tot = 0.0f64;
-                let mut low_s = 0.0f64;
-                let mut mid_s = 0.0f64;
-                let mut high_s = 0.0f64;
-                let mut log_sum = 0.0f64;
-                let denom = n_fft as f64;
-                for (k, &mp) in mean_p.iter().enumerate() {
-                    let v = (mp / denom).max(1e-12);
-                    tot += v;
-                    log_sum += v.ln();
-                    let hz = (k as f64) * hz_per_bin;
-                    if hz < 300.0 {
-                        low_s += v;
-                    } else if hz <= 3000.0 {
-                        mid_s += v;
-                    } else {
-                        high_s += v;
-                    }
-                }
-                if tot > 0.0 && tot.is_finite() {
-                    let sf = (log_sum / (FFT_BINS as f64)).exp() / (tot / (FFT_BINS as f64));
-                    (low_s / tot, mid_s / tot, high_s / tot, finite_or(sf, 0.05))
-                } else {
-                    (0.2, 0.7, 0.1, 0.05)
-                }
+            if tot > 0.0 && tot.is_finite() {
+                let sf = (log_sum / (FFT_BINS as f64)).exp() / (tot / (FFT_BINS as f64));
+                (low_s / tot, mid_s / tot, high_s / tot, finite_or(sf, 0.05))
             } else {
                 (0.2, 0.7, 0.1, 0.05)
+            }
+        };
+        if rms_db > -45.0 {
+            self.valid_indices.push(self.raw.len() / 8);
+        }
+        self.raw.extend([
+            finite_or(rms_db, 0.0),
+            finite_or(crest, 0.0),
+            finite_or(dyn_range, 10.0),
+            finite_or(zcr, 0.0),
+            finite_or(low_r, 0.2),
+            finite_or(mid_r, 0.7),
+            finite_or(high_r, 0.1),
+            finite_or(spec_flat, 0.05),
+        ]);
+        self.levels = BeatLevels::default();
+        self.fr_db.clear();
+        self.offset = 0;
+        self.fft = 0;
+        self.mean_p.fill(0.0);
+    }
+
+    pub(crate) fn normalized(self, beats: &[BeatInput]) -> Vec<f32> {
+        let n = beats.len();
+        let mut out = vec![0.0f32; n * 9];
+        let Self {
+            raw, valid_indices, ..
+        } = self;
+        let mut med = [0.0f64; 8];
+        if !valid_indices.is_empty() {
+            let mut col_vals = Vec::with_capacity(valid_indices.len());
+            for c in 0..8 {
+                col_vals.clear();
+                for &idx in &valid_indices {
+                    col_vals.push(raw[idx * 8 + c]);
+                }
+                col_vals.sort_by(|a, b| a.total_cmp(b));
+                med[c] = percentile_sorted(&col_vals, 50.0);
+            }
+        }
+
+        for i in 0..n {
+            for c in 0..8 {
+                let v = finite_or((raw[i * 8 + c] - med[c]) / AC_SCALES[c], 0.0).clamp(-5.0, 5.0);
+                out[i * 9 + c] = v as f32;
+            }
+            let b_start = finite_or(beats[i].start, 0.0);
+            let b_end = finite_or(beats[i].end, b_start);
+            let pb = if i > 0 {
+                b_start - finite_or(beats[i - 1].end, 0.0)
+            } else {
+                b_start
             };
-
-            let base = i * 8;
-            raw[base] = finite_or(rms_db, 0.0);
-            raw[base + 1] = finite_or(crest, 0.0);
-            raw[base + 2] = finite_or(dyn_range, 10.0);
-            raw[base + 3] = finite_or(zcr, 0.0);
-            raw[base + 4] = finite_or(low_r, 0.2);
-            raw[base + 5] = finite_or(mid_r, 0.7);
-            raw[base + 6] = finite_or(high_r, 0.1);
-            raw[base + 7] = finite_or(spec_flat, 0.05);
-            if rms_db > -45.0 {
-                valid_indices.push(i);
-            }
+            let pa = if i + 1 < n {
+                finite_or(beats[i + 1].start, b_end) - b_end
+            } else {
+                0.0
+            };
+            out[i * 9 + 8] = finite_or(pb.max(pa).max(0.0).ln_1p(), 0.0) as f32;
         }
+        out
     }
-
-    let mut med = [0.0f64; 8];
-    if !valid_indices.is_empty() {
-        let mut col_vals = Vec::with_capacity(valid_indices.len());
-        for c in 0..8 {
-            col_vals.clear();
-            for &idx in &valid_indices {
-                col_vals.push(raw[idx * 8 + c]);
-            }
-            col_vals.sort_by(|a, b| a.total_cmp(b));
-            med[c] = percentile_sorted(&col_vals, 50.0);
-        }
-    }
-
-    for i in 0..n {
-        for c in 0..8 {
-            let v = finite_or((raw[i * 8 + c] - med[c]) / AC_SCALES[c], 0.0).clamp(-5.0, 5.0);
-            out[i * 9 + c] = v as f32;
-        }
-        let b_start = finite_or(beats[i].start, 0.0);
-        let b_end = finite_or(beats[i].end, b_start);
-        let pb = if i > 0 {
-            b_start - finite_or(beats[i - 1].end, 0.0)
-        } else {
-            b_start
-        };
-        let pa = if i + 1 < n {
-            finite_or(beats[i + 1].start, b_end) - b_end
-        } else {
-            0.0
-        };
-        out[i * 9 + 8] = finite_or(pb.max(pa).max(0.0).ln_1p(), 0.0) as f32;
-    }
-    out
 }
 
 fn compute_speaker_features(beats: &[BeatInput], duration: f64) -> Vec<f32> {
@@ -661,13 +690,12 @@ fn build_feature_matrix(
     beats: &[BeatInput],
     embeddings: &[f32],
     dim: usize,
-    pcm: &mut dyn Pcm,
+    ac_f: &[f32],
     duration: f64,
     show_title: &str,
 ) -> (Vec<f32>, usize) {
     let n = beats.len();
     let ctx_f = compute_context_contrast(embeddings, n, dim);
-    let ac_f = compute_acoustic_features(pcm, beats, 16000);
     let spk_f = compute_speaker_features(beats, duration);
     let lex_f = compute_lexical_features(beats, show_title);
 
@@ -927,17 +955,24 @@ fn guess_sponsor_label(text: &str, ad_type: &str, sponsors: &[SponsorInput]) -> 
 pub fn classify_ads(
     req: &ClassifyRequest,
     embeddings: &[f32],
-    mut pcm: &[f32],
+    pcm: &[f32],
     weights: &Weights,
 ) -> ClassifyResponse {
-    classify_ads_with_pcm(req, embeddings, &mut pcm, weights)
+    classify_ads_with_features(req, embeddings, weights, || {
+        let mut pass = AcousticPass::new(pcm.len());
+        let mut input = &[][..];
+        while let Some(range) = pass.advance(&req.beats, input) {
+            input = &pcm[range];
+        }
+        pass.normalized(&req.beats)
+    })
 }
 
-pub(crate) fn classify_ads_with_pcm(
+pub(crate) fn classify_ads_with_features(
     req: &ClassifyRequest,
     embeddings: &[f32],
-    pcm: &mut dyn Pcm,
     weights: &Weights,
+    acoustic: impl FnOnce() -> Vec<f32>,
 ) -> ClassifyResponse {
     let n = req.beats.len();
     let dim = req.dim;
@@ -962,7 +997,7 @@ pub(crate) fn classify_ads_with_pcm(
         &req.beats,
         &embeddings[..expected_emb],
         dim,
-        pcm,
+        &acoustic(),
         req.duration,
         &req.show_title,
     );
