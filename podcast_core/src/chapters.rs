@@ -462,6 +462,105 @@ pub struct AdaptiveDpResponse {
     pub var_ep: f64,
 }
 
+struct SegmentRow {
+    ends: std::ops::Range<usize>,
+    gains: Vec<f32>,
+}
+
+// Only the episode edges and legal interior cuts can occur on a path to n.
+// Ranges index this compact list, but span checks still use original beat indices.
+fn segment_rows(times: &[f64], min_len: usize, max_span: f64) -> (Vec<usize>, Vec<SegmentRow>) {
+    let n = times.len() - 1;
+    let mut cuts = vec![0];
+    cuts.extend(
+        (min_len..=n - min_len).filter(|&i| times[i] >= 30.0 && times[n] - times[i] >= 25.0),
+    );
+    cuts.push(n);
+
+    let mut rows = Vec::with_capacity(cuts.len() - 1);
+    let mut first = 1;
+    for &a in &cuts[..cuts.len() - 1] {
+        while cuts[first] < a + min_len {
+            first += 1;
+        }
+        // Enforce the limit only once a legal split fits. Stop at the first
+        // violation, even at a non-cut beat or if timestamps later go backwards.
+        let limit = (cuts[first] + min_len..=n)
+            .find(|&b| times[b] - times[a] > max_span)
+            .unwrap_or(n + 1);
+        let end = cuts.partition_point(|&b| b < limit);
+        rows.push(SegmentRow {
+            ends: first..end,
+            gains: Vec::new(),
+        });
+    }
+    (cuts, rows)
+}
+
+// When processing start i, every prefix we have visited is strictly before
+// i + width. Only the last width cut prefixes can still be needed.
+struct PrefixWindow {
+    values: Vec<f32>,
+    sum: Vec<f32>,
+    through: usize,
+}
+
+impl PrefixWindow {
+    fn new(rows: &[SegmentRow], dim: usize) -> Self {
+        let width = rows
+            .iter()
+            .enumerate()
+            .map(|(i, row)| row.ends.end - i)
+            .max()
+            .unwrap_or(1);
+        Self {
+            values: vec![0.0; width * dim],
+            sum: vec![0.0; dim],
+            through: 0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.through = 0;
+        self.sum.fill(0.0);
+        self.values[..self.sum.len()].fill(0.0);
+    }
+
+    fn prefix(&self, i: usize) -> &[f32] {
+        let dim = self.sum.len();
+        let off = i * dim % self.values.len();
+        &self.values[off..off + dim]
+    }
+
+    fn advance(&mut self, to: usize, cuts: &[usize], embs: &[f32]) {
+        let dim = self.sum.len();
+        while self.through < to {
+            let from = cuts[self.through] * dim;
+            self.through += 1;
+            let end = cuts[self.through] * dim;
+            // Include beats between legal cuts in the original f32 order.
+            for beat in embs[from..end].chunks_exact(dim) {
+                for (s, &v) in self.sum.iter_mut().zip(beat) {
+                    if v.is_finite() {
+                        *s += v;
+                    }
+                }
+            }
+            let off = self.through * dim % self.values.len();
+            self.values[off..off + dim].copy_from_slice(&self.sum);
+        }
+    }
+}
+
+fn segment_gain(start: &[f32], end: &[f32], len: usize) -> f32 {
+    let mut sq = 0.0f32;
+    for (&x, &y) in start.iter().zip(end) {
+        let diff = y - x;
+        sq += diff * diff;
+    }
+    sq / len as f32
+}
+
 /// Exact O(N^2) variance-prior penalized DP with monotonic density-bounded binary search.
 pub fn adaptive_dp_segment(req: &AdaptiveDpRequest, flat_embs: &[f32]) -> AdaptiveDpResponse {
     let n = req.beats.len();
@@ -474,7 +573,7 @@ pub fn adaptive_dp_segment(req: &AdaptiveDpRequest, flat_embs: &[f32]) -> Adapti
             var_ep: 0.0,
         };
     };
-    if n < 2 * min_len || dim == 0 || flat_embs.len() < expected {
+    if min_len > n / 2 || dim == 0 || flat_embs.len() < expected {
         return AdaptiveDpResponse {
             cuts: Vec::new(),
             chosen_lam: 0.0,
@@ -503,54 +602,16 @@ pub fn adaptive_dp_segment(req: &AdaptiveDpRequest, flat_embs: &[f32]) -> Adapti
     let var_ep = (1.0 - mean_norm_sq).max(0.05);
     let lam0 = req.lam_scale * var_ep;
 
-    // Prefix sums: cs[i * dim + d] = sum_{j < i} e_j[d]
-    let mut cs = vec![0.0f32; (n + 1) * dim];
-    for i in 0..n {
-        let prev = i * dim;
-        let cur = (i + 1) * dim;
-        for d in 0..dim {
-            let v = flat_embs[prev + d];
-            cs[cur + d] = cs[prev + d] + if v.is_finite() { v } else { 0.0 };
-        }
-    }
-
-    // Pairwise segment gain G[a * (n + 1) + b] = ||cs[b] - cs[a]||^2 / (b - a)
-    let stride = n + 1;
-    let mut gain = vec![f32::NEG_INFINITY; stride * stride];
     let mut times = Vec::with_capacity(n + 1);
-    times.push(0.0f64);
-    for beat in req.beats.iter().skip(1) {
-        times.push(finite_or(beat.start, 0.0));
-    }
+    times.push(0.0);
+    times.extend(
+        req.beats
+            .iter()
+            .skip(1)
+            .map(|beat| finite_or(beat.start, 0.0)),
+    );
     times.push(total_duration);
-    let valid: Vec<bool> = times
-        .iter()
-        .map(|&t| t >= 30.0 && total_duration - t >= 25.0)
-        .collect();
-    let max_span_sec = req.min_per_chapter_min * 60.0;
-
-    for a in 0..n {
-        if a > 0 && !valid[a] {
-            continue;
-        }
-        let mut split = a + min_len;
-        while split < n && !valid[split] {
-            split += 1;
-        }
-        let a_off = a * dim;
-        for b in (a + min_len)..=n {
-            if split <= b - min_len && times[b] - times[a] > max_span_sec {
-                break;
-            }
-            let b_off = b * dim;
-            let mut sq = 0.0f32;
-            for d in 0..dim {
-                let diff = cs[b_off + d] - cs[a_off + d];
-                sq += diff * diff;
-            }
-            gain[a * stride + b] = sq / ((b - a) as f32);
-        }
-    }
+    let (cuts, mut rows) = segment_rows(&times, min_len, req.min_per_chapter_min * 60.0);
 
     let mut bonus = vec![0.0f32; n + 1];
     for i in 1..n {
@@ -567,36 +628,63 @@ pub fn adaptive_dp_segment(req: &AdaptiveDpRequest, flat_embs: &[f32]) -> Adapti
         }
     }
 
-    let mut dp = vec![f32::NEG_INFINITY; n + 1];
-    let mut parent = vec![0usize; n + 1];
+    let mut prefixes = PrefixWindow::new(&rows, dim);
+    // Repeated timestamps can make even the legal graph quadratic. Recompute
+    // excess rows on later lambda passes rather than truncating any candidates.
+    const MAX_CACHED_GAINS: usize = 16 * 1024 * 1024 / size_of::<f32>();
+    let mut cache_left = MAX_CACHED_GAINS;
+    let mut scratch = Vec::new();
+    let mut dp = vec![f32::NEG_INFINITY; cuts.len()];
+    let mut parent = vec![0usize; cuts.len()];
 
     let mut solve = |lam: f64| -> Vec<usize> {
         dp.fill(f32::NEG_INFINITY);
         parent.fill(0);
-        dp[0] = 0.0;
+        prefixes.reset();
         let lam32 = lam as f32;
-        for b in min_len..=n {
-            let mut best = gain[b];
-            let mut best_a = 0usize;
-            let a_hi = b - min_len;
-            for a in min_len..=a_hi {
-                let sc = dp[a] + gain[a * stride + b] + bonus[a] - lam32;
-                if sc > best {
-                    best = sc;
-                    best_a = a;
+        // Relax outgoing edges in ascending start order. Strict improvement
+        // preserves the original earliest predecessor on ties.
+        for (i, row) in rows.iter_mut().enumerate() {
+            let a = cuts[i];
+            let gains = if !row.gains.is_empty() {
+                &row.gains
+            } else {
+                prefixes.advance(row.ends.end - 1, &cuts, flat_embs);
+                let out = if row.ends.len() <= cache_left {
+                    cache_left -= row.ends.len();
+                    &mut row.gains
+                } else {
+                    scratch.clear();
+                    &mut scratch
+                };
+                let start = prefixes.prefix(i);
+                out.extend(
+                    row.ends
+                        .clone()
+                        .map(|j| segment_gain(start, prefixes.prefix(j), cuts[j] - a)),
+                );
+                out
+            };
+            for (j, &gain) in row.ends.clone().zip(gains.iter()) {
+                if i == 0 {
+                    dp[j] = gain;
+                } else {
+                    let sc = dp[i] + gain + bonus[a] - lam32;
+                    if sc > dp[j] {
+                        dp[j] = sc;
+                        parent[j] = i;
+                    }
                 }
             }
-            dp[b] = best;
-            parent[b] = best_a;
         }
-        let mut cuts = Vec::new();
-        let mut cur = parent[n];
+        let mut path = Vec::new();
+        let mut cur = parent[cuts.len() - 1];
         while cur > 0 {
-            cuts.push(cur);
+            path.push(cuts[cur]);
             cur = parent[cur];
         }
-        cuts.reverse();
-        cuts
+        path.reverse();
+        path
     };
 
     let mut cuts = solve(lam0);
