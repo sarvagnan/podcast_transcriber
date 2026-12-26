@@ -108,11 +108,11 @@ function episodePath(slug) {
 }
 
 async function episodeMedia(file) {
-    const { cover, chapters } = await embeddedMetadata(file).catch(() => ({ chapters: [] }));
+    const { cover, chapters, id3Bytes } = await embeddedMetadata(file).catch(() => ({ chapters: [] }));
     artworkUrl = cover ? URL.createObjectURL(cover) : null;
     recording = file;
     episodeUrl = URL.createObjectURL(file);
-    return { src: episodeUrl, art: artworkUrl, cover, ...(chapters.length ? { chapters } : {}) };
+    return { src: episodeUrl, art: artworkUrl, cover, id3Bytes, ...(chapters.length ? { chapters } : {}) };
 }
 
 function inputMessage(message) {
@@ -839,6 +839,7 @@ async function runPipeline(cover = "", { id = null, optimizeStep = false, autoDi
         const modelDirs = () => dirs ??= resolveModelDirs();
         const language = $("speech-language").value;
         const prepared = await prepareAudio(state.audioFile, {
+            id3Bytes: media.id3Bytes,
             language: language === "auto" ? null : language,
             prefetch: asrOptions.prefetch,
             decoderSlots: asrOptions.decoderSlots,
