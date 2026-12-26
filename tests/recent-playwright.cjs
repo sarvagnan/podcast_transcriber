@@ -226,7 +226,126 @@ async function regression(browser) {
     assert.equal(await page.locator(".replay").count(), 1);
     assert.ok(await page.isHidden("#more-recent"));
     await page.context().close();
+    await recovery(browser);
     console.log("Recent episode upgrades, bounded reads, ties, playback positions, feed and retry passed");
+}
+
+async function recovery(browser) {
+    const page = await fixture(browser);
+    const errors = [];
+    page.on("pageerror", error => errors.push(error.message));
+    await page.evaluate(seed, { size: 2049 });
+    // Hold a v2 connection open while a second tab requests v4.
+    const other = await page.context().newPage();
+    await other.goto("http://localhost/");
+    await other.evaluate(async () => {
+        window.db = await new Promise((resolve, reject) => {
+            const request = indexedDB.open("podcast-transcriber", 2);
+            request.onsuccess = () => resolve(request.result);
+            request.onerror = () => reject(request.error);
+        });
+    });
+    await assert.rejects(start(page), /Close other Podcast Transcriber tabs/);
+    await other.evaluate(() => db.close());
+    await page.evaluate(() => recent.refresh());
+    await page.context().setOffline(false);
+    await other.evaluate(async () => { window.lib = await import("./library.js"); });
+    await page.evaluate(async () => {
+        const db = await new Promise((resolve, reject) => {
+            const request = indexedDB.open("podcast-transcriber", 4);
+            request.onsuccess = () => resolve(request.result);
+            request.onerror = () => reject(request.error);
+        });
+        window.corrupt = change => new Promise((resolve, reject) => {
+            const tx = db.transaction("order", "readwrite");
+            const store = tx.objectStore("order"), order = store.get("recent");
+            order.onsuccess = () => {
+                if (!change) store.delete("recent");
+                else {
+                    change(order.result);
+                    store.put(order.result, "recent");
+                }
+            };
+            tx.oncomplete = resolve;
+            tx.onabort = () => reject(tx.error);
+        });
+        window.check = async () => {
+            const { ids, rows } = await lib.recentPage(5);
+            const all = await lib.recentEpisodes();
+            return rows.length === 5 && ids.size === all.length && all.every(r => ids.has(r.id)) &&
+                rows.every((r, i) => r.id === all[i].id && r.processedAt === all[i].processedAt);
+        };
+    });
+    assert.ok(await page.evaluate(async () => {
+        for (const change of [null, o => o.times.pop(), o => { o.ids.pop(); o.times.pop(); },
+            o => o.times[0]++, o => o.ids[0] = "deleted", o => o.ids[1] = o.ids[0], o => o.ids.reverse()]) {
+            await corrupt(change);
+            if (!await check()) return false;
+        }
+        // Failed cache repair still permits reading the original saved data.
+        await corrupt();
+        const put = IDBObjectStore.prototype.put;
+        IDBObjectStore.prototype.put = function (...args) {
+            const req = put.apply(this, args);
+            if (this.name === "order") this.transaction.abort();
+            return req;
+        };
+        try { if (!await check()) return false; }
+        finally { IDBObjectStore.prototype.put = put; }
+        // A write can be the first operation after the cache disappears.
+        await corrupt();
+        await lib.saveEpisode({ id: "insert", processedAt: Date.now() }, {}, new Blob(["x"]));
+        await corrupt();
+        await lib.removeEpisode("insert");
+        return check();
+    }));
+    // A repair and a save in another tab must serialize in either order.
+    await page.evaluate(() => corrupt());
+    await Promise.all([page.evaluate(() => lib.recentPage(5)), other.evaluate(() =>
+        lib.saveEpisode({ id: "race", processedAt: Date.now() }, {}, new Blob(["y"])))]);
+    assert.ok(await page.evaluate(async () => (await lib.recentPage(5)).rows[0].id === "race" && await check()));
+    assert.equal(await page.evaluate(async () => {
+        const put = IDBObjectStore.prototype.put;
+        let writes = 0;
+        IDBObjectStore.prototype.put = function (...args) {
+            if (this.name === "order") writes++;
+            return put.apply(this, args);
+        };
+        const [row] = await lib.readEpisode("race");
+        await lib.saveEpisode({ ...row, title: "Replacement" }, {}, new Blob(["z"]));
+        await lib.removeEpisode("absent");
+        await lib.savePosition({ ...row, position: 12 });
+        await lib.saveEdits(row, { names: [] });
+        return writes;
+    }), 0);
+    assert.deepEqual(errors, []);
+    await page.context().close();
+}
+
+// Exercise a UI rollback against an already upgraded library. Supply the old
+// recent.js separately so the deployed version 4 storage code stays in use.
+async function rollback(browser, oldUI) {
+    const page = await fixture(browser);
+    await page.evaluate(seed, { size: 12 });
+    await start(page);
+    await page.context().setOffline(false);
+    await page.route("**/recent.js", route => route.fulfill({ path: path.resolve(oldUI) }));
+    const { reads } = await start(page);
+    assert.deepEqual(reads, { recent: 12, positions: 12 });
+    await page.evaluate(async () => {
+        await lib.saveEpisode({ id: "rollback", title: "Rollback", processedAt: Date.now(),
+            duration: 12, size: 1 }, {}, new Blob(["x"]));
+        await lib.removeEpisode("0".repeat(64));
+        await recent.refresh();
+    });
+    assert.equal(await page.locator(".replay b").first().textContent(), "Rollback");
+    await page.context().setOffline(false);
+    await page.unroute("**/recent.js");
+    await start(page);
+    assert.equal(await page.locator(".replay b").first().textContent(), "Rollback");
+    assert.ok(await page.evaluate(() => recent.has("rollback") && !recent.has("0".repeat(64))));
+    await page.context().close();
+    console.log("Version 4 UI rollback, write, delete and forward deployment passed");
 }
 
 async function benchmark(browser) {
@@ -282,7 +401,8 @@ async function benchmark(browser) {
 (async () => {
     const browser = await engine.launch(engine === chromium ? { channel: process.env.PW_CHANNEL } : {});
     try {
-        if (process.argv.includes("--bench")) await benchmark(browser);
+        if (process.argv.includes("--rollback")) await rollback(browser, process.argv[process.argv.indexOf("--rollback") + 1]);
+        else if (process.argv.includes("--bench")) await benchmark(browser);
         else await regression(browser);
     } finally {
         await browser.close();
