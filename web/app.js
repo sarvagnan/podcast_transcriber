@@ -420,6 +420,14 @@ function playSpeakerClip(speakerId) {
     playClipAt(best.start, durSec);
 }
 
+function applyChapterTitle(chapter, result) {
+    if (!chapter || typeof result?.title !== "string" || !result.title) return;
+    // Keep a quick edit visible and use the generated title as its undo target.
+    if (beforeQuickEdit.has(chapter)) beforeQuickEdit.set(chapter, result.title);
+    else chapter.title = result.title;
+    chapter.summary = typeof result.summary === "string" ? result.summary : "";
+}
+
 function renderChapters(emptyMessage) {
     const empty = $("enable-chapters").checked ? "Generating chapters…" : "Chapter generation is off.";
     player.setChapters(state.chapters, emptyMessage || empty);
@@ -757,6 +765,7 @@ async function runPipeline(cover = "", id = null) {
         const chapterAds = !!state.chapterSource;
         const wantEmbeddings = wantChapters || wantSpeakerId || (wantAds && !chapterAds);
         const modelId = $("llm-model").value;
+        let dpRes = null;
         const llmOptions = {
             context: state.context || { show: {}, episode: {} },
             publishedChapters: state.chapterSource ? state.chapters : [],
@@ -799,7 +808,9 @@ async function runPipeline(cover = "", id = null) {
             },
             onChapterProgress: (msg, frac) => setStage("chapters", frac, msg),
             onChapterTitle: (i, title) => {
-                Object.assign(state.chapters[i], title);
+                if (controller.signal.aborted || dpRes?.chapters !== state.chapters ||
+                    !Number.isInteger(i) || !state.chapters[i]) return;
+                applyChapterTitle(state.chapters[i], title);
                 player.setChapters(state.chapters);
             },
             onLog: log,
@@ -892,7 +903,6 @@ async function runPipeline(cover = "", id = null) {
         renderSpeakersAndTranscript();
 
         // 4a. Shared BGE-small beat embeddings (reused by chapters, DAI speaker masking, and opt-in external ads)
-        let dpRes = null;
         if (!state.chapterSource) renderChapters();
         renderAds();
 
@@ -1060,13 +1070,9 @@ async function runPipeline(cover = "", id = null) {
             const llmRes = outcome.value;
             state.llmResult = llmRes;
 
-            if (wantChapters && dpRes) {
+            if (wantChapters && dpRes && state.chapters === dpRes.chapters) {
                 for (let i = 0; i < state.chapters.length; i++) {
-                    const titled = llmRes.chapterTitles?.[i];
-                    if (titled) {
-                        state.chapters[i].title = titled.title || state.chapters[i].title;
-                        state.chapters[i].summary = titled.summary || "";
-                    }
+                    applyChapterTitle(state.chapters[i], llmRes.chapterTitles?.[i]);
                 }
                 if (state.ads.length) tagTurnsAndChaptersWithAds(combined.turns, state.chapters, state.ads, dec.duration);
                 const chTotalMs = dpRes.embedLoadMs + dpRes.embedRunMs + dpRes.dpMs + (llmRes.chapterGenMs || 0);
