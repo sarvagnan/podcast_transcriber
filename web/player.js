@@ -51,6 +51,16 @@ export function speakerLabel(seen, id, name) {
 
 export function createPlayer(root, onTools, onEdit) {
     root.classList.add('episode-player');
+    // A long hidden transcript can retain 75 MiB. Without a memory hint, be
+    // conservative on touch devices while keeping narrow desktop windows fast.
+    const memory = navigator.deviceMemory;
+    const enoughMemory = memory == null
+        ? matchMedia('(pointer: fine) and (hover: hover)').matches
+        : memory >= 8;
+    // WebKit and Firefox currently rebuild skipped content at a cost to opening
+    // Chapters. Interactivity support distinguishes engines that reuse layout.
+    const retainLayout = enoughMemory && CSS.supports('interactivity: inert') && CSS.supports('content-visibility: hidden');
+    root.classList.toggle('retain-transcript', retainLayout);
     root.innerHTML = `
     <audio preload="auto"></audio>
     <header class="mast">
@@ -140,7 +150,15 @@ export function createPlayer(root, onTools, onEdit) {
     btn('close').onclick = () => $('.notes').close();
     $('.notes').onclick = e => { if (e.target === $('.notes')) $('.notes').close(); };
 
+    let releaseTimer;
     function tab(browse) {
+        // Retain layout only for short visits. Let the browser apply the change
+        // on its next render, including when a background tab resumes.
+        if (retainLayout) {
+            clearTimeout(releaseTimer);
+            if (browse) releaseTimer = setTimeout(() => root.classList.remove('retain-transcript'), 15000);
+            else root.classList.add('retain-transcript');
+        }
         root.classList.toggle('browsing', browse);
         btn('read').setAttribute('aria-pressed', !browse);
         btn('browse').setAttribute('aria-pressed', browse);
@@ -234,7 +252,8 @@ export function createPlayer(root, onTools, onEdit) {
     };
     seek.onpointerleave = () => { hover.hidden = true; };
     function reveal(el, pane = reader, center = false) {
-        if (!el || !pane.clientHeight) return;
+        // Measuring descendants of a skipped transcript would force layout during playback.
+        if (!el || pane.checkVisibility?.() === false || !pane.clientHeight) return;
         const top = el.getBoundingClientRect().top - pane.getBoundingClientRect().top;
         if (center || top < 18 || top + el.offsetHeight > pane.clientHeight - 30)
             pane.scrollTop += top - pane.clientHeight * .32;

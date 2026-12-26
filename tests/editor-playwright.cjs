@@ -101,7 +101,10 @@ const fs = require("node:fs/promises");
         assert.equal(await page.locator(".reader article p").first().textContent(),"Hello there");
         await correct("Hello beautiful world");
         assert.equal(await page.locator(".reader article p").first().textContent(),"Hello beautiful world");
-        if (!local) await button("Chapters").click();
+        if (!local) {
+            await page.clock.install();
+            await button("Chapters").click();
+        }
         const start = page.getByLabel("Chapter start time"), title = page.getByLabel("New chapter title");
         async function add(at,name) {
             await page.click(".new-chapter");
@@ -110,8 +113,16 @@ const fs = require("node:fs/promises");
             await button("Add").click();
         }
         await add("0:12","Headline");
-        await page.getByLabel("Chapter at 0:00:12").fill("News");
-        await page.getByLabel("Chapter at 0:00:12").press("Enter");
+        const chapter = page.getByLabel("Chapter at 0:00:12");
+        await chapter.fill("News");
+        if (!local) {
+            // Expiring the hidden reader must leave the unsaved chapter edit alone.
+            await page.clock.fastForward(16000);
+            assert.equal(await page.locator("#player .transcript").evaluate(el => getComputedStyle(el).display), "none");
+            assert.ok(await chapter.evaluate(el => el === document.activeElement));
+            assert.equal(await chapter.inputValue(), "News");
+        }
+        await chapter.press("Enter");
         await add("0:12","Break");
         await page.locator(".edit-error").filter({hasText:"already"}).waitFor();
         await add("0:06","Break");
