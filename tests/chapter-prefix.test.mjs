@@ -184,3 +184,46 @@ test("a turn spanning many updates closes at the same word and yields the same b
         assert.deepEqual(buildBeats(turns.slice(0, -1)), buildBeats(expected.slice(0, -1)));
     }
 });
+
+for (const [name, BufferType, offset] of [
+    ["ordinary", ArrayBuffer, 0],
+    ["shared", SharedArrayBuffer, 0],
+    ["misaligned", ArrayBuffer, 4],
+]) {
+    test("recheck corrected " + name + " scores and resume under the same stream ID", () => {
+        const { segments, scores } = recording(300);
+        const original = scores.probs;
+        const copy = () => {
+            const result = new Float32Array(new BufferType(original.byteLength + offset), offset);
+            result.set(original);
+            return result;
+        };
+        scores.scoreStream = "one pass";
+        scores.probs = copy();
+        const join = prefixTranscript();
+        function check(count, invalidated) {
+            const items = segments.slice(0, count);
+            const result = join(items, scores);
+            assert.equal(result.unchanged === 0, invalidated);
+            assert.deepEqual(result.turns, full(items, scores));
+        }
+        check(3, true);
+        // Writing future frames must not invalidate a valid prefix.
+        scores.probs.fill(0, 27000 * 8);
+        check(4, false);
+        // A single changed score in an earlier block alters a word's confidence.
+        scores.probs[129 * 8] = 0;
+        check(5, true);
+        check(6, false);
+        // The old stream ID can also accompany a different backing store.
+        scores.probs = copy();
+        check(7, true);
+        check(8, false);
+        // Change the last channel in a later block, then restore it.
+        for (let i = 21100; i < 21600; i++) scores.probs[i * 8 + 7] = 1;
+        check(9, true);
+        scores.probs.set(original);
+        check(10, true);
+        check(10, false);
+    });
+}
