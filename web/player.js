@@ -49,6 +49,16 @@ export function speakerLabel(seen, id, name) {
     return name;
 }
 
+const endsSentence = text => /[.!?。！？؟]["'”’)]?$/.test(text);
+const startsPassage = (count, sentenceEnded) => count >= 85 || (count >= 46 && sentenceEnded);
+
+// A paragraph-only update must preserve the row's seek button and every
+// passage boundary that a fresh render would create.
+export function fitsPassage(row, words) {
+    return words.length > 0 && row.querySelector('button[data-at]')?.dataset.at === String(words[0].start) &&
+        !words.some((w, i) => i + 1 < words.length && startsPassage(i + 1, endsSentence(w.text)));
+}
+
 export function createPlayer(root, onTools, onEdit) {
     root.classList.add('episode-player');
     root.innerHTML = `
@@ -415,13 +425,16 @@ export function createPlayer(root, onTools, onEdit) {
         else paragraph.dataset.before = before;
         sentence.append(el);
         destination.push({ start: w.start, before, el, sentence });
-        return /[.!?。！？؟]["'”’)]?$/.test(w.text) ? null : sentence;
+        return endsSentence(w.text) ? null : sentence;
     }
 
     // Keep playback and search attached to the words when a passage changes.
     function replacePassage(paragraph, words) {
         const first = entries.findIndex(entry => paragraph.contains(entry.el));
         const count = paragraph.querySelectorAll('[data-at]').length;
+        // A detached or rebuilt paragraph no longer identifies an entry
+        // range. Never splice at -1 or replace unrelated playback entries.
+        if (first < 0 || !count || !paragraph.contains(entries[first + count - 1]?.el)) return false;
         const updated = [];
         let sentence = null;
         paragraph.replaceChildren();
@@ -432,6 +445,7 @@ export function createPlayer(root, onTools, onEdit) {
         active = -1;
         sync();
         if (search.value) find();
+        return true;
     }
 
     function appendTurns(turns) {
@@ -440,7 +454,7 @@ export function createPlayer(root, onTools, onEdit) {
             if (!t.words?.length) continue;
             let row, paragraph, sentence, count = 0;
             for (const w of t.words) {
-                if (!row || count >= 85 || (count >= 46 && !sentence)) {
+                if (!row || startsPassage(count, !sentence)) {
                     row = document.createElement('article');
                     row.dataset.turn = index;
                     const ts = document.createElement('button');
