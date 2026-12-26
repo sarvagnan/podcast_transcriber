@@ -66,10 +66,30 @@ class NativeAdAudio(unittest.TestCase):
         expected = self.classify(pcm16k=classifier.load_wav_16k(self.path))
         with patch.object(wave.Wave_read, "readframes", bounded):
             actual = self.classify(wav_path=self.path)
-        self.assertEqual(max(sizes), 64000)
+        # One end probe and four blocks cover the overlapping and repeated
+        # beats, including the unaligned first window and short final block.
+        self.assertEqual(sizes, [1, 64000, 64000, 64000, 16003])
         self.assertEqual(len(actual["dai_probs"]), len(self.beats))
         self.assertTrue(actual["ads"])
         self.assertTrue(actual["dai_spans"])
+        np.testing.assert_equal(actual, expected)
+
+    def test_overlapping_beats_reuse_blocks_and_evicted_audio_is_reread(self):
+        self.write_wav(64000 * 10)
+        overlap = [{"start": i / 100, "end": 7 + i / 100} for i in range(20)]
+        self.beats = overlap + [{"start": 8, "end": 40}] + overlap
+        expected = self.classify(pcm16k=classifier.load_wav_16k(self.path))
+        starts = []
+        read = wave.Wave_read.readframes
+
+        def record(wf, count):
+            if count > 1:
+                starts.append(wf.tell())
+            return read(wf, count)
+
+        with patch.object(wave.Wave_read, "readframes", record):
+            actual = self.classify(wav_path=self.path)
+        self.assertEqual(starts, [i * 64000 for i in range(10)] + [0, 64000])
         np.testing.assert_equal(actual, expected)
 
     def test_short_truncated_and_invalid(self):

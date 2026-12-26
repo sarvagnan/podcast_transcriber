@@ -9,6 +9,7 @@ from __future__ import annotations
 import ctypes
 import json
 import sys
+from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
@@ -134,6 +135,19 @@ def call_json_f32x2(fn_name: str, payload: dict, arr1, arr2):
 
 def call_ad_stream(payload: dict, embeddings, frames: int, read_pcm16):
     """Fill the Rust classifier's borrowed f32 window from signed 16-bit PCM."""
+    block_size = 64_000  # Four seconds, matching the largest Rust request.
+
+    # Each beat's FFT probes revisit the audio just used for levels. Cache
+    # aligned blocks for this call only, up to 8 * 64,000 * 4 bytes.
+    @lru_cache(maxsize=8)
+    def block(index: int) -> np.ndarray:
+        start = index * block_size
+        count = min(block_size, frames - start)
+        samples = np.frombuffer(read_pcm16(start, count), dtype=np.int16)
+        if len(samples) != count:
+            raise EOFError("WAV length changed during ad classification")
+        return samples * np.float32(1 / 32768)
+
     lib = load_lib()
     raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     _keep, ptr, length = _as_f32_ptr(embeddings)
@@ -143,14 +157,16 @@ def call_ad_stream(payload: dict, embeddings, frames: int, read_pcm16):
     try:
         while window := lib.pc_ad_stream_next():
             start, count, address = window[:3]
-            if not address or not 0 < count <= 64000 or start + count > frames:
+            if not address or not 0 < count <= block_size or start + count > frames:
                 raise ValueError("Invalid classifier PCM window")
-            samples = np.frombuffer(read_pcm16(start, count), dtype=np.int16)
-            if len(samples) != count:
-                raise EOFError("WAV length changed during ad classification")
             # The destination is valid only until the next stream call.
             dst = np.frombuffer((ctypes.c_float * count).from_address(address), dtype=np.float32)
-            np.multiply(samples, np.float32(1 / 32768), out=dst)
+            # An unaligned request can span at most two blocks.
+            index, offset = divmod(start, block_size)
+            first = min(count, block_size - offset)
+            dst[:first] = block(index)[offset:offset + first]
+            if first < count:
+                dst[first:] = block(index + 1)[:count - first]
         out_ptr = lib.pc_ad_stream_finish(ptr, length, ctypes.byref(out_len))
     finally:
         lib.pc_ad_stream_abort()
