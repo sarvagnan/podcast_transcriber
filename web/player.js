@@ -234,7 +234,8 @@ export function createPlayer(root, onTools, onEdit) {
     };
     seek.onpointerleave = () => { hover.hidden = true; };
     function reveal(el, pane = reader, center = false) {
-        if (!el || !pane.clientHeight) return;
+        // Measuring descendants of a skipped transcript would force layout during playback.
+        if (!el || pane.checkVisibility?.() === false || !pane.clientHeight) return;
         const top = el.getBoundingClientRect().top - pane.getBoundingClientRect().top;
         if (center || top < 18 || top + el.offsetHeight > pane.clientHeight - 30)
             pane.scrollTop += top - pane.clientHeight * .32;
