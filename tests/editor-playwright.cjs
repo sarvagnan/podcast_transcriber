@@ -1,15 +1,83 @@
 // Uses a saved browser fixture or a local test episode with the same turns.
-const { chromium } = require(process.env.PW || "playwright");
+const engine = require(process.env.PW || "playwright")[process.env.PW_BROWSER || "chromium"];
 const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
+
+async function checkTextInput(page) {
+    const passage = page.locator(".reader article p").first();
+    const field = page.locator(".copy");
+    const select = (start,end) => field.evaluate((el,[a,b]) => el.setSelectionRange(a,b),[start,end]);
+    const state = () => field.evaluate(el => [el.value,el.selectionStart,el.selectionEnd,
+        el === document.activeElement]);
+    const cdp = page.context().browser()?.browserType().name() === "chromium"
+        ? await page.context().newCDPSession(page) : null;
+    const compose = text => cdp.send("Input.imeSetComposition",{
+        text, selectionStart:0, selectionEnd:text.length,
+    });
+    await passage.click();
+    await select(5,5);
+    if (cdp) {
+        await compose("かな");
+        assert.deepEqual(await state(),["Helloかな there",5,7,true]);
+        await page.keyboard.press("Escape");
+        await compose("");
+        assert.deepEqual(await state(),["Hello there",5,5,true]);
+        assert.ok(await page.isDisabled(".undo"));
+        assert.ok(await page.isDisabled(".save"));
+    } else {
+        // Playwright exposes text insertion but no IME session on these engines.
+        await page.keyboard.insertText("かな");
+        await page.keyboard.press("Escape");
+        assert.equal(await passage.textContent(),"Hello there");
+        await passage.click();
+    }
+    await select(6,11);
+    if (cdp) {
+        await compose("にほん");
+        await compose("日本");
+        assert.deepEqual(await state(),["Hello 日本",6,8,true]);
+        await cdp.send("Input.insertText",{text:"日本語"});
+    } else {
+        await page.keyboard.insertText("日本語");
+    }
+    assert.deepEqual(await state(),["Hello 日本語",9,9,true]);
+    await page.keyboard.press("Control+z");
+    assert.equal(await passage.textContent(),"Hello there");
+    assert.ok(await page.isDisabled(".undo"));
+    await page.keyboard.press("Control+Shift+z");
+    assert.equal(await passage.textContent(),"Hello 日本語");
+    assert.ok(await page.isDisabled(".redo"));
+
+    // Canceling preedit over a selection may remove the selected text.
+    // Escape outside composition must still discard the entire field edit.
+    await passage.click();
+    await select(6,9);
+    if (cdp) {
+        await compose("中国");
+        await compose("");
+        await cdp.detach();
+    } else {
+        await page.keyboard.insertText("中国");
+    }
+    await page.keyboard.press("Escape");
+    assert.equal(await passage.textContent(),"Hello 日本語");
+    await page.keyboard.press("Control+z");
+    assert.equal(await passage.textContent(),"Hello there");
+    assert.ok(await page.isDisabled(".undo"));
+}
 
 (async () => {
     const base = new URL(process.argv[2]);
     assert.ok(["localhost", "127.0.0.1"].includes(base.hostname));
     const local = base.searchParams.has("episode");
-    const browser = await chromium.launch({ channel: process.env.PW_CHANNEL });
+    const viewport = local ? { width: 1280, height: 850 } : { width: 390, height: 760 };
+    // WebKit needs a disk-backed IndexedDB for the saved audio File. An
+    // empty directory argument creates a disposable Playwright profile.
+    const webkit = process.env.PW_BROWSER === "webkit";
+    const browser = webkit ? await engine.launchPersistentContext("",{viewport})
+        : await engine.launch({ channel: process.env.PW_CHANNEL });
     try {
-        const page = await browser.newPage({viewport: local ? { width: 1280, height: 850 } : { width: 390, height: 760 }});
+        const page = webkit ? browser.pages()[0] : await browser.newPage({viewport});
         page.setDefaultTimeout(6000);
         const errors = [];
         page.on("pageerror", e => errors.push(e.message));
@@ -68,6 +136,11 @@ const fs = require("node:fs/promises");
         };
         await open();
         assert.deepEqual(await labels(),["Speaker 0","Grace Hopper","Speaker 0"]);
+        if (!local) {
+            await edit();
+            await checkTextInput(page);
+            await button("Cancel").click();
+        }
         const rename = async name => {
             await page.locator(".reader .voice").first().click();
             await page.fill(".rename",name);
