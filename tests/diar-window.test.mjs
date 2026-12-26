@@ -23,7 +23,7 @@ test("speaker windows retain right context and reuse one bounded buffer", async 
     }
 });
 
-test("parallel speakers stream on devices with memory hints while transcript first prepares every block", async t => {
+test("devices with memory hints start streaming at the 15-minute overlap threshold", async t => {
     const { Diarizer } = await import("../web/diarize.js");
     const original = Object.getOwnPropertyDescriptor(navigator, "deviceMemory");
     Object.defineProperty(navigator, "deviceMemory", { configurable: true, value: 8 });
@@ -32,6 +32,30 @@ test("parallel speakers stream on devices with memory hints while transcript fir
         else delete navigator.deviceMemory;
     });
 
+    const model = new Diarizer();
+    model.melFilters = new Float32Array(128 * 257);
+    model.silenceEmbeds = new Float32Array(512);
+    const audio = new Float32Array(900 * 16000);
+    // Stop after two calls. Eager preparation reads a second block before any step.
+    async function firstCalls(samples, gpuReady) {
+        const calls = [];
+        const stop = new DOMException("Cancelled", "AbortError");
+        model.embedSess = { run() {
+            calls.push("embed");
+            if (calls.length === 2) throw stop;
+            return { embeds: { data: new Float32Array(1000 * 512) } };
+        } };
+        model.stepSess = { run() { calls.push("step"); throw stop; } };
+        await assert.rejects(model.diarize(samples, { gpuReady }), error => error === stop);
+        return calls;
+    }
+    assert.deepEqual(await firstCalls(audio.subarray(0, -1)), ["embed", "embed"]);
+    assert.deepEqual(await firstCalls(audio), ["embed", "step"]);
+    assert.deepEqual(await firstCalls(audio, Promise.resolve()), ["embed", "embed"]);
+});
+
+test("streaming without device hints and transcript-first preparation give identical speaker inputs", async () => {
+    const { Diarizer } = await import("../web/diarize.js");
     // The third step crosses the 1000-embedding seam. End on a partial frame.
     const audio = new Float32Array((1380 * 8 + 1) * 160 + 7);
     const model = new Diarizer();
