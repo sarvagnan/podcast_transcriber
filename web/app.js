@@ -13,10 +13,9 @@ import { editEpisode } from "./editor.js";
 import { embeddedMetadata } from "./artwork.js";
 import { canOverlapSpeech, desktopWithoutHints } from "./asr/desktop.js";
 import { playFileClip } from "./audio.js";
-import { SAMPLE_RATE } from "./asr/features.js";
+import { SAMPLE_RATE } from "./asr/sample_rate.js";
 import { LANGUAGES } from "./asr/modelstore.js";
 import { combineTranscript, speakerStalls, speechPrefix, UNKNOWN } from "./combine.js";
-import { profileAsr, profileSpeechOverlap } from "./asr/profile.js";
 import { benchmarkReadback, DEFAULT_BATCH, SLOW_BATCH } from "./asr/readback.js";
 import { fmtTime, parseRssXml } from "./rss.js";
 import { runLlmTasksInBrowser } from "./speaker_id.js";
@@ -683,7 +682,7 @@ async function loadNano(asrDir, { autoQ4 = true }, bench, signal) {
     return { transcriber, asrLoadMs: performance.now() - tAsrLoad0 };
 }
 
-async function transcribeAudio(dec, loaded, bench, tTotal0, deferGpu, { prefetch, decoderSlots }, onPartial, language) {
+async function transcribeAudio(dec, loaded, bench, tTotal0, deferGpu, { prefetch, decoderSlots }, onPartial, language, profileAsr) {
     const { transcriber, asrLoadMs, opening } = await loaded;
     try {
         log(`ASR loaded: device=${transcriber.device}, decoder=${transcriber.decoderDevice}, encoder=${transcriber.encoderFile}, source=${transcriber.source} (fetch ${(transcriber.loadMs / 1000).toFixed(1)}s, init ${(transcriber.initMs / 1000).toFixed(1)}s)`);
@@ -964,7 +963,9 @@ async function runPipeline(cover = "", { id = null, optimizeStep = false, autoDi
         });
 
         // Speaker separation needs the full recording. Nano may already have the opening.
-        const { asrDir, diarDir } = await modelDirs();
+        const [{ asrDir, diarDir }, { profileAsr, profileSpeechOverlap }] = await Promise.all([
+            modelDirs(), import("./asr/profile.js"),
+        ]);
         log(`Model sources: ASR=${asrDir} | Diarize=${diarDir}`);
         const diarMode = $("diar-backend")?.value || "webgpu";
         const deferGpu = diarMode === "transcript-first";
@@ -979,7 +980,7 @@ async function runPipeline(cover = "", { id = null, optimizeStep = false, autoDi
                 speakers.then(result => prefix.speakers(result.diarRes));
                 const loaded = pendingNano ?? selection?.take() ?? loadNano(asrDir, asrOptions, bench);
                 pendingNano = null; // transcribeAudio owns disposal from here
-                const transcription = transcribeAudio(dec, loaded, bench, tTotal0, deferGpu, asrOptions, prefix.transcript, language);
+                const transcription = transcribeAudio(dec, loaded, bench, tTotal0, deferGpu, asrOptions, prefix.transcript, language, profileAsr);
                 // BGE uses the CPU. Wait for a GPU slot before adding WebLLM
                 // to the two speech models, which can exhaust device memory.
                 namingReady = Promise.race([speakers, transcription]).catch(() => null);
