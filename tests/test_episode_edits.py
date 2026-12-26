@@ -4,10 +4,12 @@ import http.client
 import json
 import os
 from pathlib import Path
+import shutil
 import socket
 import tempfile
 import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
 from web import serve
@@ -70,6 +72,103 @@ class EpisodeEdits(unittest.TestCase):
             self.assertEqual(self.post(history={"actions": [[["text", 2500, "a", "b"]]], "cursor": 1}), 400)
             self.assertEqual(load.call_count, 1)
         self.assertEqual(json.loads(self.saved.read_text())["texts"], [[2499, "End"]])
+
+    def test_episode_isolation_and_eviction_reload_the_correct_source(self):
+        serve._native_edit_limits.cache_clear()
+        with patch.object(serve, "native_episode", wraps=serve.native_episode) as load:
+            self.assertEqual(self.post(), 200)
+            self.assertEqual(self.post(), 200)
+            self.assertEqual(load.call_count, 1)
+            for i in range(16):
+                other = self.source.with_name(f"native-{i:032x}")
+                shutil.copytree(self.source, other, ignore=shutil.ignore_patterns("player-edits.json"))
+                (other / "base" / "combined.json").write_text('{"turns": [{"speaker": 2}]}')
+                self.assertEqual(self.post(slug=other.name), 400)
+                self.assertFalse((other / "player-edits.json").exists())
+            self.assertEqual(serve._native_edit_limits.cache_info().currsize, 16)
+            self.assertEqual(self.post(), 200)
+            self.assertEqual(load.call_count, 18)
+        self.assertEqual(json.loads(self.saved.read_text()), self.edits)
+
+    def test_overlapping_saves_do_not_let_a_slow_request_overwrite_a_newer_one(self):
+        self.assertEqual(self.post(), 200)
+        validate = serve._valid_edits
+        waiting, resume = threading.Event(), threading.Event()
+
+        def pause_first(edits, *limits):
+            if edits["names"] == [[1, "Slow"]]:
+                waiting.set()
+                resume.wait(8)
+            return validate(edits, *limits)
+
+        with patch.object(serve, "_valid_edits", pause_first), ThreadPoolExecutor(1) as pool:
+            slow = pool.submit(self.post, names=[[1, "Slow"]])
+            try:
+                self.assertTrue(waiting.wait(5))
+                self.assertEqual(self.post(names=[[1, "New"]]), 200)
+            finally:
+                resume.set()
+            self.assertEqual(slow.result(), 409)
+        self.assertEqual(json.loads(self.saved.read_text())["names"], [[1, "New"]])
+
+    def test_external_edit_replacement_wins_even_with_same_size_and_mtime(self):
+        self.assertEqual(self.post(), 200)
+        validate = serve._valid_edits
+
+        def external_save(*args):
+            old = self.saved.stat()
+            other = self.source / "edited-elsewhere"
+            other.write_text(json.dumps(dict(self.edits, names=[[1, "Eve"]])))
+            os.utime(other, ns=(old.st_atime_ns, old.st_mtime_ns))
+            other.replace(self.saved)
+            return validate(*args)
+
+        with patch.object(serve, "_valid_edits", external_save):
+            self.assertEqual(self.post(), 409)
+        self.assertEqual(json.loads(self.saved.read_text())["names"], [[1, "Eve"]])
+
+    def test_stalled_upload_cannot_overwrite_first_save(self):
+        started = threading.Event()
+        signature = serve._native_signature
+
+        def capture(source):
+            result = signature(source)
+            started.set()
+            return result
+
+        port = self.server.server_port
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        self.addCleanup(conn.close)
+        body = json.dumps(self.edits).encode()
+        with patch.object(serve, "_native_signature", capture):
+            conn.request("POST", f"/api/episodes/{self.source.name}/edits", body[:-1], {
+                "Origin": f"http://127.0.0.1:{port}", "Content-Type": "application/json",
+                "Content-Length": str(len(body)),
+            })
+            self.assertTrue(started.wait(5))
+            self.assertEqual(self.post(texts=[]), 200)
+            conn.send(body[-1:])
+            with conn.getresponse() as response:
+                self.assertEqual(response.status, 409)
+        self.assertEqual(json.loads(self.saved.read_text())["texts"], [])
+
+    def test_episode_directory_replacement_during_save_never_receives_old_edits(self):
+        self.assertEqual(self.post(), 200)
+        validate = serve._valid_edits
+        original = self.source.with_name("original")
+
+        def swap_directory(*args):
+            self.source.rename(original)
+            shutil.copytree(original, self.source, ignore=shutil.ignore_patterns("player-edits.json"))
+            self.combined.write_text('{"turns": [{"speaker": 2}]}')
+            return validate(*args)
+
+        with patch.object(serve, "_valid_edits", swap_directory):
+            self.assertEqual(self.post(texts=[]), 400)
+        self.assertFalse(self.saved.exists())
+        self.assertEqual(json.loads((original / self.saved.name).read_text()), self.edits)
+        self.assertEqual(self.post(), 400)
+        self.assertEqual(self.post(names=[[2, "New"]]), 200)
 
     def test_replacement_with_same_size_and_mtime_and_corrected_fallback(self):
         self.assertEqual(self.post(), 200)
