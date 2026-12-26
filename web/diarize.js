@@ -322,10 +322,9 @@ export class Diarizer {
         const validMelFrames = Math.floor(audio.length / HOP_SAMPLES);
         if (validMelFrames < 2) throw new Error("audio too short");
         const numEmbeds = Math.ceil(validMelFrames / SUBSAMPLING);
-        // Browsers without memory hints can have large Web Audio allocations.
-        // Feed the recurrent model on demand. Transcript-first still prepares
-        // every block while Nano is running, before waiting for the GPU.
-        const stream = navigator.deviceMemory == null && navigator.userAgentData?.mobile == null && !gpuReady;
+        // Feed steps on demand to bound embedding storage on long recordings.
+        // Transcript-first prepares every block while Nano still owns the GPU.
+        const stream = !gpuReady;
         const embedBlock = 8000 / SUBSAMPLING;
         const span = stream ? CHUNK_LENGTH + CHUNK_RIGHT_CTX : numEmbeds;
         const readEmbeds = embeddingWindow(numEmbeds, D_MODEL, embedBlock, span, async (first, target) => {

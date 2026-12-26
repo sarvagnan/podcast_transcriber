@@ -23,6 +23,41 @@ test("speaker windows retain right context and reuse one bounded buffer", async 
     }
 });
 
+test("parallel speakers stream on devices with memory hints while transcript first prepares every block", async t => {
+    const { Diarizer } = await import("../web/diarize.js");
+    const original = Object.getOwnPropertyDescriptor(navigator, "deviceMemory");
+    Object.defineProperty(navigator, "deviceMemory", { configurable: true, value: 8 });
+    t.after(() => {
+        if (original) Object.defineProperty(navigator, "deviceMemory", original);
+        else delete navigator.deviceMemory;
+    });
+
+    // The third step crosses the 1000-embedding seam. End on a partial frame.
+    const audio = new Float32Array((1380 * 8 + 1) * 160 + 7);
+    const model = new Diarizer();
+    model.backend = "webgpu";
+    model.melFilters = new Float32Array(128 * 257);
+    model.silenceEmbeds = new Float32Array(512);
+    const events = [], inputs = [];
+    model.embedSess = { run({ features }) {
+        const frames = features.dims[1];
+        events.push(frames);
+        return { embeds: { data: new Float32Array(Math.ceil(frames / 8) * 512).fill(frames) } };
+    } };
+    model.stepSess = { run({ embeds }) {
+        events.push("step");
+        inputs.push(embeds.data.slice());
+        return { logits: { data: new Float32Array(embeds.dims[1] * 64) } };
+    } };
+    await model.diarize(audio);
+    assert.deepEqual(events, [8000, "step", "step", 3041, "step", "step", "step"]);
+    const streamed = inputs.splice(0);
+    events.length = 0;
+    await model.diarize(audio, { gpuReady: { then(resolve) { events.push("release"); resolve(); } } });
+    assert.deepEqual(events, [8000, 3041, "release", "step", "step", "step", "step", "step"]);
+    assert.deepEqual(inputs, streamed);
+});
+
 test("shared scores publish immutable frames without the model's lookahead", async t => {
     const { Diarizer } = await import("../web/diarize.js");
     const { readFile } = await import("node:fs/promises");
