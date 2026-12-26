@@ -31,6 +31,8 @@ function wav() {
         page.setDefaultTimeout(6000);
         await page.route("**/*", route => {
             const url = route.request().url();
+            // WebKit also routes the player's local object URLs through this handler.
+            if (url.startsWith("blob:" + base.origin + "/")) return route.continue();
             if (!url.startsWith(base.href)) return route.abort();
             const path = url.slice(base.href.length);
             if (path === "api/samples") return route.fulfill({ json: [] });
