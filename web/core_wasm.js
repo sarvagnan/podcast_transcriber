@@ -16,8 +16,23 @@ export async function readAssetBytes(url) {
 }
 
 const wasmBytes = await readAssetBytes(new URL("./podcast_core.wasm", import.meta.url));
-const { instance } = await WebAssembly.instantiate(wasmBytes, {});
+// Rust requests bounded windows during the synchronous classifier call. Reopen
+// the destination view on each read because WASM allocations can grow memory.
+let activePcm = null;
+const { module, instance } = await WebAssembly.instantiate(wasmBytes, {
+    env: {
+        pc_read_pcm(start, ptr, len) {
+            start >>>= 0;
+            const samples = activePcm.subarray
+                ? activePcm.subarray(start, start + len)
+                : Array.prototype.slice.call(activePcm, start, start + len);
+            new Float32Array(core.memory.buffer, ptr, len).set(samples);
+        },
+    },
+});
 export const core = instance.exports;
+// A cached older build treats a null PCM pointer as silence. Keep its full-buffer ABI.
+const canReadPcm = WebAssembly.Module.imports(module).some(i => i.name === "pc_read_pcm");
 
 function allocUtf8(text) {
     const bytes = encoder.encode(text);
@@ -84,12 +99,17 @@ export function callJsonF32(fnName, payload, arr) {
 export function callJsonF32x2(fnName, payload, arr1, arr2) {
     const req = allocUtf8(JSON.stringify(payload));
     const b1 = allocF32(arr1);
-    const b2 = allocF32(arr2);
+    // Only the classifier understands a null pointer with a nonzero host length.
+    const readFromHost = canReadPcm && fnName === "pc_classify_ads_json" && arr2?.length;
+    const b2 = readFromHost ? { ptr: 0, len: arr2.length } : allocF32(arr2);
     const outLenPtr = core.pc_alloc_f32(1);
+    const previous = activePcm;
     try {
+        if (readFromHost) activePcm = arr2;
         const outPtr = core[fnName](req.ptr, req.len, b1.ptr, b1.len, b2.ptr, b2.len, outLenPtr);
         return readAndFreeJson(outPtr, outLenPtr);
     } finally {
+        activePcm = previous;
         if (req.ptr) core.pc_dealloc_u8(req.ptr, req.len);
         if (b1.ptr) core.pc_dealloc_f32(b1.ptr, b1.len);
         if (b2.ptr) core.pc_dealloc_f32(b2.ptr, b2.len);

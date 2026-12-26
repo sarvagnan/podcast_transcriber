@@ -190,7 +190,34 @@ mod ffi {
         }
     }
 
+    #[cfg(target_arch = "wasm32")]
+    struct BrowserPcm {
+        len: usize,
+        scratch: Vec<f32>,
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    impl crate::ad_classifier::Pcm for BrowserPcm {
+        fn len(&self) -> usize {
+            self.len
+        }
+
+        fn read(&mut self, start: usize, len: usize) -> &[f32] {
+            #[link(wasm_import_module = "env")]
+            unsafe extern "C" {
+                fn pc_read_pcm(start: usize, dst: *mut f32, len: usize);
+            }
+            if self.scratch.len() < len {
+                self.scratch.resize(len, 0.0);
+            }
+            // The synchronous host import fills this slice before returning.
+            unsafe { pc_read_pcm(start, self.scratch.as_mut_ptr(), len) };
+            &self.scratch[..len]
+        }
+    }
+
     /// Run multimodal ad classification from JSON request metadata and raw `f32` embedding/PCM slices.
+    /// On WASM a null PCM pointer with nonzero length reads from the host via `env.pc_read_pcm`.
     ///
     /// # Safety
     /// Non-null input pointers must be valid and properly aligned for reads of their given lengths,
@@ -223,8 +250,19 @@ mod ffi {
             &[]
         };
 
+        let classify = |weights: &Weights| {
+            #[cfg(target_arch = "wasm32")]
+            if pcm_ptr.is_null() && pcm_len > 0 {
+                let mut audio = BrowserPcm {
+                    len: pcm_len,
+                    scratch: Vec::new(),
+                };
+                return crate::ad_classifier::classify_ads_with_pcm(&req, emb, &mut audio, weights);
+            }
+            classify_ads(&req, emb, pcm, weights)
+        };
         let res = if let Some(ref w) = req.weights {
-            classify_ads(&req, emb, pcm, w)
+            classify(w)
         } else {
             let Ok(guard) = weights_cache().lock() else {
                 return std::ptr::null_mut();
@@ -232,7 +270,7 @@ mod ffi {
             let Some(ref w) = *guard else {
                 return std::ptr::null_mut();
             };
-            classify_ads(&req, emb, pcm, w)
+            classify(w)
         };
 
         match serde_json::to_vec(&res) {
