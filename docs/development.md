@@ -33,13 +33,22 @@ node tests/player-playwright.cjs http://127.0.0.1:8787/apps/podcast_transcriber/
 
 Run these additional browser checks with the same server URL. Set `PW_CHANNEL=chrome` to use installed Chrome for the player tests.
 
-- `node tests/startup-playwright.cjs http://127.0.0.1:8765/` holds the entry script during a feed submission, drops the WASM download, retries with a stale module, and opens saved recordings offline and across a stalled import. It mocks the native endpoint and verifies local file submission.
+- `node tests/startup-playwright.cjs http://127.0.0.1:8765/` holds the entry script during a feed submission, drops the WASM download, retries with a stale module, and opens saved recordings offline and across a stalled import. It checks that a failed editor dependency preserves saved corrections and that a stalled tokenizer releases the file controls. It mocks the native endpoint. The tokenizer check also stubs audio decoding and the speaker worker.
 - `node tests/history-playwright.cjs` checks replay, edits, removal, a failed save and speaker labels while chapter generation is paused.
 - `node tests/editor-playwright.cjs http://127.0.0.1:8765/` uses a synthetic saved episode to check streaming speaker labels, inline editing, persistent undo and redo, restore, failed saves, seeking, search, exports and reopening.
 - `node tests/embeddings-playwright.cjs` checks incremental batches, invalidation, cancellation and recovery from extractor failure in the real embedding worker.
 - `node tests/naming-playwright.cjs` uses a deterministic model in the language model worker to check preloading, prompt selection, early ad checks and reuse when the transcript changes.
 
 Run the commands for the server you started. If Playwright is installed elsewhere, set `PW` to the path of its package. The two review tests in `tests/*review-playwright.cjs` use existing [review data](evaluation.md) and additional browsers. They are separate from the player test.
+
+For a real browser CPU job, start the Python server with the Cohere Nano Q4 and Nemotron diarization models already cached. Verify that it reports both local model mounts. The following macOS example uses a synthetic English recording. The test blocks external requests, runs the speech and speaker models through WASM, then reloads and reopens the saved transcript. It skips speaker naming, chapters and ads.
+
+```sh
+clip_dir=$(mktemp -d)
+say -v Samantha -o "$clip_dir/spoken.aiff" 'The quick brown fox jumps over the lazy dog. This is a test of speech recognition on a local computer.'
+ffmpeg -i "$clip_dir/spoken.aiff" -ar 16000 -ac 1 "$clip_dir/test.wav"
+node tests/cpu-startup-playwright.cjs http://127.0.0.1:8765/ "$clip_dir/test.wav"
+```
 
 To check [native processing](browser.md#native-processing), start the Python server with `--native`. Run `node tests/native-playwright.cjs http://127.0.0.1:8765/ recording.mp3` with a short spoken recording. This test runs the native models, checks cancellation and reconnecting during processing, and reopens the saved result. It leaves one completed episode in the local library and prints its ID.
 

@@ -5,9 +5,10 @@ const { chromium } = require(process.env.PW || "playwright");
 (async () => {
     const base = new URL(process.argv[2] || "http://127.0.0.1:8765/");
     assert.ok(["localhost", "127.0.0.1"].includes(base.hostname) && base.pathname === "/");
-    const browser = await chromium.launch({ channel: process.env.PW_CHANNEL });
+    const browser = await chromium.launch({ channel: process.env.PW_CHANNEL, args: ["--disable-gpu", "--disable-webgpu"] });
     try {
         const page = await browser.newPage();
+        await page.addInitScript(() => { delete Navigator.prototype.gpu; });
         page.setDefaultTimeout(15000);
         const errors = [], requests = [];
         page.on("pageerror", error => errors.push(error.message));
@@ -146,6 +147,69 @@ const { chromium } = require(process.env.PW || "playwright");
         await page.evaluate(() => import("./episode_tools.js").then(() => {}));
         assert.equal(await page.textContent("#player h1"), "Second");
         assert.match(await page.textContent(".reader"), /Second/);
+
+        // Lose a dependency of episode_tools.js. Reopening the saved recording
+        // must recover the correction, without exposing the original in between.
+        tools = "normal";
+        await page.route("**/editor.js", route => route.abort(), { times: 1 });
+        await page.reload();
+        await replay("First");
+        await page.locator(".notice").filter({ hasText: /Audio only/ }).waitFor();
+        assert.equal(await page.locator(".reader .voice").count(), 0);
+        await page.click('[data-id="tools"]');
+        await replay("First");
+        await page.locator('[data-id="edit"]').waitFor();
+        assert.match(await page.textContent(".reader"), /Corrected/);
+
+        // A stalled ASR dependency used to leave the studio locked forever.
+        // Isolate module loading from audio codecs and large model downloads.
+        const tokenizer = Promise.withResolvers();
+        await page.route("**/audio.js", route => route.fulfill({
+            contentType: "text/javascript",
+            body: "export const decodeTo16kMono = () => ({ pcm: new Float32Array(16000), duration: 1, ms: 0 });",
+        }));
+        await page.route("**/diar_worker.js", route => route.fulfill({
+            contentType: "text/javascript", body: "self.onmessage = () => {};",
+        }));
+        await page.route("**/models/**", route => route.abort());
+        await page.route("**/asr/tokenizer.js", async route => {
+            await tokenizer.promise;
+            await route.continue();
+        });
+        await page.click('[data-id="tools"]');
+        await page.selectOption("#processor", "browser");
+        await page.setInputFiles("#audio-file", { name: "retry.wav", mimeType: "audio/wav", buffer: wav });
+        await page.evaluate(() => {
+            window.MODEL_CONFIG = { modelsBase: "/models/" };
+            document.getElementById("new-episode").open = true;
+            document.getElementById("diar-backend").value = "wasm";
+            const delay = window.setTimeout;
+            window.setTimeout = (fn, ms, ...args) => {
+                if (ms === 30000) window.expireImport = fn;
+                return delay(fn, ms, ...args);
+            };
+        });
+        const blocked = page.waitForRequest("**/asr/tokenizer.js");
+        await page.click("#run-btn");
+        await blocked;
+        await page.evaluate(() => window.expireImport());
+        await page.locator(".notice").filter({ hasText: /reload the page/ }).waitFor();
+        await page.click('[data-id="tools"]');
+        assert.equal(await page.isEnabled("#run-btn"), true);
+        assert.match(await page.textContent("#audio-label"), /retry.wav/);
+        tokenizer.resolve();
+        await page.evaluate(() => import("./asr/asr.js").then(() => {}));
+        // The same file reaches model initialization on retry. Stop at its
+        // first tokenizer asset, before persistent storage or model loading.
+        await page.route("**/assets/tokenizer.json", route => route.abort());
+        const retry = page.waitForRequest("**/assets/tokenizer.json");
+        await page.click("#run-btn");
+        await retry;
+        await page.locator(".notice").filter({ hasText: /Processing stopped/ }).waitFor();
+        await page.click('[data-id="tools"]');
+        await replay("First");
+        await page.locator('[data-id="edit"]').waitFor();
+        assert.match(await page.textContent(".reader"), /Corrected/);
 
         // Mixed deployments can serve the new entry point before the language list.
         await page.route("**/asr/languages.js", route => route.abort());

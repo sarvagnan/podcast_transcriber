@@ -695,7 +695,7 @@ async function loadSample(slug) {
 async function transcribeAudio(dec, asrDir, bench, tTotal0, onPartial) {
     setStage("asr", 0.05, "Loading transcription model…");
     const tAsrLoad0 = performance.now();
-    const { Transcriber } = await import("./asr/asr.js");
+    const { Transcriber } = await loadModule("./asr/asr.js");
     const transcriber = await Transcriber.load({
         base: "./",
         dir: asrDir,
