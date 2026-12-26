@@ -28,17 +28,23 @@ from contextlib import contextmanager
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from functools import lru_cache
+from threading import Lock
 from urllib.parse import parse_qs, unquote, urlsplit
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 from pipeline.build_player import episode_data
 from pipeline.model_choices import catalog
-from pipeline.native_jobs import NativeError, NativeJobs, native_episode, read_context
+from pipeline.native_jobs import NativeError, NativeJobs, native_episode, native_episode_files, read_context
 
 WEB_DIR = REPO_ROOT / "web"
 SAMPLES_DIR = REPO_ROOT / "runs" / "podcasts"
 NATIVE_ID = re.compile(r"native-[0-9a-f]{32}")
+_EDIT_COMMIT_LOCK = Lock()
+
+
+class EditConflict(Exception):
+    pass
 
 
 def episode_source(slug):
@@ -65,23 +71,20 @@ def _edit_limits(data):
     return frozenset(t["speaker"] for t in turns), range(len(turns)), data["duration"]
 
 
+def _file_signature(path, *, follow_symlinks=True):
+    try:
+        stat = path.stat(follow_symlinks=follow_symlinks)
+    except FileNotFoundError:
+        return None
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
 def _native_signature(source):
-    # Track all native_episode inputs, including optional files and transcript fallback.
     # Saving player-edits.json changes the source directory times, but not its identity.
     directory = source.stat()
-    base = source / "base"
     # Include base itself in case a correction appears and disappears during a load.
-    inputs = (base, source / "episode_meta.json", base / "context.json", base / "combined.json",
-              base / "corrected.json", base / "chapters.json", base / "ads.json")
-    signature = []
-    for path in inputs:
-        try:
-            stat = path.stat()
-        except FileNotFoundError:
-            signature.append(None)
-        else:
-            signature.append((stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns))
-    return directory.st_dev, directory.st_ino, tuple(signature)
+    inputs = (source / "base", *native_episode_files(source).values())
+    return directory.st_dev, directory.st_ino, tuple(map(_file_signature, inputs))
 
 
 @lru_cache(maxsize=16)
@@ -373,29 +376,45 @@ class Handler(SimpleHTTPRequestHandler):
             length = int(self.headers.get("Content-Length", 0))
             if self.headers.get("Transfer-Encoding") or not 0 < length <= 4 * 1024 * 1024:
                 return self._send_json(413, {"error": "Edits must be under 4 MiB."})
+            # An older request can stall on the body while a later one commits.
+            signature = None
+            if NATIVE_ID.fullmatch(slug):
+                source = episode_source(slug)
+                destination = source / "player-edits.json"
+                previous = _file_signature(destination, follow_symlinks=False)
+                signature = _native_signature(source)
             self.connection.settimeout(30)
             body = self.rfile.read(length)
             if len(body) != length:
                 raise ValueError()
             edits = json.loads(body)
-            if NATIVE_ID.fullmatch(slug):
-                source = episode_source(slug)
-                signature = _native_signature(source)
+            if signature is not None:
+                if episode_source(slug) != source or _native_signature(source) != signature:
+                    raise ValueError("Episode changed during upload")
                 limits = _native_edit_limits(source, signature)
             else:
                 # CLI duration can depend on a fresh audio probe.
                 source, data = saved_episode(slug)
-                signature = None
                 limits = _edit_limits(data)
             if not _valid_edits(edits, *limits):
                 raise ValueError()
-            with tempfile.TemporaryDirectory(dir=source) as temp:
+            # Stage native edits outside the episode so swapping its directory cannot
+            # redirect the temporary write or strand a draft inside the old episode.
+            with tempfile.TemporaryDirectory(dir=source.parent if signature is not None else source) as temp:
                 pending = Path(temp) / "player-edits.json"
                 pending.write_text(json.dumps(edits))
-                if signature is not None and (episode_source(slug) != source
-                                              or _native_signature(source) != signature):
-                    raise ValueError("Episode changed while saving")
-                pending.replace(source / pending.name)
+                if signature is None:
+                    pending.replace(source / pending.name)
+                else:
+                    # Serialize only the final checks and rename, never a slow load or upload.
+                    with _EDIT_COMMIT_LOCK:
+                        if episode_source(slug) != source or _native_signature(source) != signature:
+                            raise ValueError("Episode changed while saving")
+                        if _file_signature(destination, follow_symlinks=False) != previous:
+                            raise EditConflict()
+                        pending.replace(destination)
+        except EditConflict:
+            return self._send_json(409, {"error": "Edits changed while saving. Reload the episode."})
         except (ValueError, TypeError, KeyError, RecursionError):
             return self._send_json(400, {"error": "Invalid episode or edits."})
         except OSError:
