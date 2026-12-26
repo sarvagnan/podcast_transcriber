@@ -249,6 +249,9 @@ export function createPlayer(root, onTools, onEdit) {
     reader.onkeydown = e => {
         if (['PageUp','PageDown','ArrowUp','ArrowDown','Home','End'].includes(e.key)) following(false);
     };
+    function showChapter(item) {
+        $('.track-text small').textContent = [item?.ad && 'Ad', item?.title, show].filter(Boolean).join(' · ');
+    }
     function sync(force = false) {
         const time = audio.currentTime;
         if (preview === null) {
@@ -259,7 +262,7 @@ export function createPlayer(root, onTools, onEdit) {
         if (ci !== chapter || force) {
             chapters[chapter]?.el.removeAttribute('aria-current');
             chapter = ci;
-            $('.track-text small').textContent = [chapters[ci]?.ad && 'Ad', chapters[ci]?.title, show].filter(Boolean).join(' · ');
+            showChapter(chapters[ci]);
             chapters[ci]?.el.setAttribute('aria-current','true');
             reveal(chapters[ci]?.el, list);
             btn('prev').hidden = btn('next').hidden = !chapters.length;
@@ -494,7 +497,32 @@ export function createPlayer(root, onTools, onEdit) {
         }
         appendTurns(turns);
     }
+    function chapterText(row, item) {
+        if (row.title !== item.title) {
+            row.title = item.title;
+            row.label.textContent = item.title;
+            if (row === chapters[chapter]) showChapter(row);
+        }
+        if (row.summary !== item.summary) {
+            row.summary = item.summary;
+            const summary = row.label.nextElementSibling;
+            if (item.summary) {
+                const el = summary || document.createElement('small');
+                el.textContent = item.summary;
+                if (!summary) row.label.after(el);
+            } else summary?.remove();
+        }
+    }
     function setChapters(items, empty = 'Waiting for chapters…', editRow) {
+        // Titles stream into existing objects. Only reuse ordinary rows with
+        // unchanged seek targets and badges. Editor rows own their own inputs.
+        if (!editRow && items.length && items.length === chapters.length &&
+            list.children.length === items.length && chapters.every((row, i) =>
+                row.item === items[i] && row.start === items[i].startTime && row.ad === items[i].is_ad &&
+                row.el === list.children[i] && row.el.contains(row.label))) {
+            chapters.forEach((row, i) => chapterText(row, items[i]));
+            return;
+        }
         chapter = -1;
         list.replaceChildren();
         $('.count').textContent = items.length || '';
@@ -506,26 +534,22 @@ export function createPlayer(root, onTools, onEdit) {
             }
             const el = document.createElement('button');
             const body = document.createElement('div');
-            const title = document.createElement('b');
-            title.textContent = item.title;
+            const label = document.createElement('b');
             if (item.is_ad) {
                 const badge = document.createElement('span');
                 badge.className = 'ad-label';
                 badge.textContent = 'Ad';
                 body.append(badge);
             }
-            body.append(title);
-            if (item.summary) {
-                const summary = document.createElement('small');
-                summary.textContent = item.summary;
-                body.append(summary);
-            }
+            body.append(label);
+            const row = { item, start: item.startTime, ad: item.is_ad, el, label };
+            chapterText(row, item);
             const time = document.createElement('time');
             time.textContent = clock(Math.round(item.startTime));
             el.append(time, body);
             el.onclick = () => { tab(false); following(true); jump(item.startTime); };
             list.append(el);
-            return { start: item.startTime, title: item.title, ad: item.is_ad, el };
+            return row;
         });
         if (!items.length) {
             const msg = document.createElement('p');
@@ -565,6 +589,7 @@ export function createPlayer(root, onTools, onEdit) {
         btn('notes').hidden = !data.notes;
         $('.notes p').textContent = data.notes || '';
         transcript(data.turns);
+        chapters = []; // Even identical chapter objects need new pins for a new duration.
         setChapters(data.chapters || []);
         following(true);
         reader.scrollTop = list.scrollTop = 0;
@@ -577,8 +602,7 @@ export function createPlayer(root, onTools, onEdit) {
             const item = chapters.find(c => c.start === start);
             if (!item) return;
             item.title = title;
-            if (chapters[chapter] === item)
-                $('.track-text small').textContent = [item.ad && 'Ad', title, show].filter(Boolean).join(' · ');
+            if (chapters[chapter] === item) showChapter(item);
         },
         enableEditing() { if (onEdit) btn('edit').hidden = false; },
         setSpeakerNames(speakers) {
