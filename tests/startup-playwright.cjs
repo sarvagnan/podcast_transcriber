@@ -146,6 +146,11 @@ const { chromium } = require(process.env.PW || "playwright");
         await page.evaluate(() => import("./episode_tools.js").then(() => {}));
         assert.equal(await page.textContent("#player h1"), "Second");
         assert.match(await page.textContent(".reader"), /Second/);
+
+        // Mixed deployments can serve the new entry point before the language list.
+        await page.route("**/asr/languages.js", route => route.abort());
+        await page.reload();
+        await page.locator("#input-message").filter({ hasText: /could not start the player/i }).waitFor();
         assert.deepEqual(errors, []);
         console.log("Early actions, native file, offline replay, stale modules and stalled import recovery passed");
     } finally { await browser.close(); }

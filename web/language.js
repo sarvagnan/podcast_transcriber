@@ -1,4 +1,4 @@
-import { LANGUAGES } from "./asr/modelstore.js";
+import { LANGUAGES } from "./asr/languages.js";
 
 export function languageCode(tag) {
     try {

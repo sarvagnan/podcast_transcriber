@@ -5,7 +5,7 @@ import { readEpisode, saveEpisode } from "./library.js";
 import { setupRecent } from "./recent.js";
 import { setupFeed, dateLabel } from "./feed.js";
 import { createPlayer, speakerLabel } from "./player.js";
-import { LANGUAGES } from "./asr/modelstore.js";
+import { LANGUAGES } from "./asr/languages.js";
 import { fmtTime, parseRssXml } from "./rss.js";
 
 const COLORS = ["#2563eb", "#059669", "#d97706", "#9333ea", "#dc2626", "#0891b2", "#4f46e5", "#be185d"];

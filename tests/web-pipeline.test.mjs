@@ -212,7 +212,13 @@ test("late worker messages cannot publish names after cancellation or replace fi
     assert.deepEqual(names, ["Alex Lee"]);
 });
 
-test("feed startup and dedicated workers do not transitively import top-level-await core_wasm.js", async () => {
+test("model storage still exports the same language list as the feed", async () => {
+    const { LANGUAGES } = await import("../web/asr/languages.js");
+    const store = await import("../web/asr/modelstore.js");
+    assert.equal(store.LANGUAGES, LANGUAGES);
+});
+
+test("feed startup stays within budget and workers avoid top-level-await core_wasm.js", async () => {
     const { readFileSync } = await import("node:fs");
     const { fileURLToPath } = await import("node:url");
     const importRe = /(?:^|\n)\s*(?:import|export)\s+(?:[^'"]*?\s+from\s+)?["'](\.[^"']+)["']/g;
@@ -226,9 +232,15 @@ test("feed startup and dedicated workers do not transitively import top-level-aw
         }
         return seen;
     }
-    const startup = [...collectImports(new URL("../web/app.js", import.meta.url))];
+    const entry = new URL("../web/app.js", import.meta.url);
+    const html = readFileSync(new URL("./index.html", entry), "utf8");
+    const modules = collectImports(entry);
+    for (const [, href] of html.matchAll(/<link rel="modulepreload"[^>]*href="([^"]+)"/g)) {
+        collectImports(new URL(href, entry), modules);
+    }
+    const startup = [...modules];
     assert.ok(!startup.some(url => url.endsWith("/core_wasm.js")), "feed setup must work without the processing core");
-    const html = readFileSync(new URL("../web/index.html", import.meta.url), "utf8");
+    assert.ok(!startup.some(url => url.endsWith("/asr/modelstore.js")), "language selection must not load model storage");
     const inline = [...html.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/g)]
         .reduce((sum, match) => sum + Buffer.byteLength(match[1]), 0);
     const bytes = startup.reduce((sum, url) => sum + readFileSync(new URL(url)).length, inline);
