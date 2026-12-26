@@ -223,10 +223,17 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) d
   }
 }`;
 // one query position, one workgroup per query head, D = 128 threads
-const ATTN = /* wgsl */ `${STATE}
+function attention(unroll) {
+    // Both KV caches and encoder keys have 128 floats per head, so kr is
+    // always vec4-aligned. Expose the loads without reordering the sum.
+    const score = unroll ? Array.from({ length: 32 }, (_, i) =>
+        `s += dot(qs[${i}u], K[kr / 4u + ${i}u]);`).join("\n    ") : /* wgsl */ `for (var i = 0u; i < 32u; i++) {
+      s += dot(qs[i], vec4<f32>(K[kr + i * 4u], K[kr + i * 4u + 1u], K[kr + i * 4u + 2u], K[kr + i * 4u + 3u]));
+    }`;
+    return /* wgsl */ `${STATE}
 struct P { T: u32, usePos: u32, rep: u32, headStride: u32, base: u32, scale: f32, slot: u32 }
 @group(0) @binding(0) var<storage, read> q: array<f32>;
-@group(0) @binding(1) var<storage, read> K: array<f32>;
+@group(0) @binding(1) var<storage, read> K: array<${unroll ? "vec4f" : "f32"}>;
 @group(0) @binding(2) var<storage, read> V: array<f32>;
 @group(0) @binding(3) var<storage, read_write> o: array<f32>;
 @group(0) @binding(4) var<uniform> p: P;
@@ -250,9 +257,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) d
   for (var j = d; j < T; j += 128u) {
     let kr = kb + j * 128u;
     var s = 0.0;
-    for (var i = 0u; i < 32u; i++) {
-      s += dot(qs[i], vec4<f32>(K[kr + i * 4u], K[kr + i * 4u + 1u], K[kr + i * 4u + 2u], K[kr + i * 4u + 3u]));
-    }
+    ${score}
     s *= p.scale;
     sc[j] = s;
     m = max(m, s);
@@ -295,6 +300,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) d
   for (; j < T; j++) { acc += sc[j] * V[kb + j * 128u + d]; }
   o[slot * HIDDEN + h * 128u + d] = acc / select(total, 1.0, T == 0u);
 }`;
+}
 const SILU = /* wgsl */ `
 @group(0) @binding(0) var<storage, read> gu: array<f32>;
 @group(0) @binding(1) var<storage, read_write> m: array<f32>;
@@ -494,8 +500,12 @@ export class GpuDecoder {
                 layout: "auto", compute: { module: device.createShaderModule({ code }), entryPoint: "main", constants },
             });
         };
+        // Only the paired Metal 3 plan has a measured win from unrolling.
+        const info = device.adapterInfo;
+        const unroll = fast && slots === 2 && info?.vendor === "apple" && info.architecture === "metal-3";
         const P = g.P = {
-            gemv: fast ? null : pipe(portableGemv(slots === 2)), embed: pipe(EMBED, { E, BS: wq("emb").block }), norm: pipe(NORM, { E }), heads: pipe(HEADS), attn: pipe(ATTN),
+            gemv: fast ? null : pipe(portableGemv(slots === 2)), embed: pipe(EMBED, { E, BS: wq("emb").block }), norm: pipe(NORM, { E }), heads: pipe(HEADS),
+            attn: pipe(attention(unroll)),
             silu: pipe(SILU, { I: c.inter }), argmax: pipe(ARGMAX, { V: c.vocab }),
         };
         const bind = (p, bufs) => device.createBindGroup({

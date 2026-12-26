@@ -132,7 +132,7 @@ test("grouped decoder timings sum once across both chunks", () => {
     assert.deepEqual(profile.chunks.map(c => c.decoderSlots), [2, 2]);
 });
 
-test("subgroup projections share pipelines by input width but bind independent output strides", t => {
+function decoderFixture(t) {
     const usage = globalThis.GPUBufferUsage;
     globalThis.GPUBufferUsage = { STORAGE: 1, UNIFORM: 2, COPY_DST: 4, COPY_SRC: 8, MAP_READ: 16 };
     t.after(() => {
@@ -156,6 +156,31 @@ test("subgroup projections share pipelines by input width but bind independent o
         "l0.gateup": projection(1024, 6144), "l0.down": projection(3072, 1024),
         "l0.ln1": {}, "l0.ln2": {}, "l0.ln3": {}, "l0.qn": {}, "l0.kn": {}, "l0.cqn": {}, norm: {},
     };
+    return { device, cfg, weights };
+}
+
+test("only fast Apple Metal 3 pairs unroll the 32 attention dots in order", t => {
+    const { device, cfg, weights } = decoderFixture(t);
+    const apple = { vendor: "apple", architecture: "metal-3" };
+    function shader(info, slots = 2, fast = true) {
+        device.adapterInfo = info;
+        return GpuDecoder.plan(device, cfg, weights, 32, slots, fast).P.attn.module.code;
+    }
+    const unrolled = shader(apple);
+    assert.match(unrolled, /K: array<vec4f>/);
+    const dots = [...unrolled.matchAll(/dot\(qs\[(\d+)u\], K\[kr \/ 4u \+ (\d+)u\]\)/g)];
+    assert.deepEqual(dots.map(([, q, k]) => [+q, +k]), Array.from({ length: 32 }, (_, i) => [i, i]));
+
+    for (const source of [shader(undefined), shader({ ...apple, vendor: "other" }),
+        shader({ ...apple, architecture: "metal-2" }), shader(apple, 2, false),
+        shader(apple, 1), shader(apple, 4)]) {
+        assert.match(source, /K: array<f32>/);
+        assert.match(source, /dot\(qs\[i\], vec4<f32>\(K\[/);
+    }
+});
+
+test("subgroup projections share pipelines by input width but bind independent output strides", t => {
+    const { device, cfg, weights } = decoderFixture(t);
     const fast = GpuDecoder.plan(device, cfg, weights, 32, 2, true);
     const ops = fast.ops.filter(op => op?.[0].constants.WORDS);
     assert.equal(new Set(ops.map(([pipe]) => pipe)).size, 2);
