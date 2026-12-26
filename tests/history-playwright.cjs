@@ -76,7 +76,10 @@ function wav() {
             await page.waitForFunction(() => window.__podcastBench?.done || window.__podcastBench?.error);
             assert.equal(await page.evaluate(() => window.__podcastBench.error), undefined);
         }
+        const player = page.locator("#player");
+        const back = page.locator("#return-player");
         await page.goto(base.href);
+        assert.equal(await player.evaluate(p => getComputedStyle(p).display), "none");
         assert.equal(await page.inputValue("#speech-language"), "auto");
         await selectFeed();
         await processEpisode();
@@ -84,6 +87,38 @@ function wav() {
         assert.deepEqual(await page.evaluate(() => window.__podcastBench.stages.asr.languages), ["en"]);
         await page.locator('.reader span[data-at="8"]').click();
         await page.waitForFunction(() => document.querySelector("audio").currentTime >= 8);
+        await page.click('[data-id="tools"]');
+        // A retained layout must be just as inaccessible as display:none.
+        const canRetain = await page.evaluate(() => CSS.supports("interactivity: inert") &&
+            CSS.supports("content-visibility: hidden") && CSS.supports("transition: display 0s 1s allow-discrete"));
+        if (canRetain) {
+            assert.deepEqual(await player.evaluate(p => {
+                const style = getComputedStyle(p);
+                return [style.display, style.visibility, style.interactivity, style.contentVisibility];
+            }), ["grid", "hidden", "inert", "hidden"]);
+        }
+        assert.ok(await player.evaluate(p => {
+            p.focus();
+            p.querySelector('[data-id="play"]').focus();
+            return p.hidden && document.activeElement.id === "return-player" && p.querySelector("audio").paused;
+        }));
+        await page.keyboard.press("Tab");
+        assert.ok(await page.evaluate(() => !!document.activeElement.closest("#studio")));
+        await page.setViewportSize({ width: 1280, height: 800 });
+        await back.click();
+        assert.ok(await player.evaluate(p => !p.hidden && document.activeElement === p &&
+            p.querySelector("audio").currentTime >= 8 && p.querySelector(".now")?.dataset.at === "8"));
+        await page.click('[data-id="tools"]');
+        // Simulate a longer visit without a wall-clock timeout.
+        await player.evaluate(p => {
+            for (const animation of p.getAnimations()) {
+                if (animation.transitionProperty === "display") animation.finish();
+            }
+        });
+        assert.equal(await player.evaluate(p => getComputedStyle(p).display), "none");
+        await page.setViewportSize({ width: 390, height: 760 });
+        await back.click();
+        assert.ok(await player.isVisible());
         await page.click('[data-id="tools"]');
         await page.evaluate(() => {
             for (const [selector, value] of [[".sp-input", "Alex"], [".ch-title", "Edited"]]) {
