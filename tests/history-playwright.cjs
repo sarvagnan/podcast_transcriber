@@ -160,7 +160,11 @@ function wav() {
         await page.reload();
         await page.check("#save-episode");
         await selectFeed();
-        await page.evaluate(() => { document.querySelector("#enable-ads").checked = false; });
+        await page.evaluate(() => {
+            // Firefox restores the previous scenario's checkbox state on reload.
+            document.querySelector("#enable-llm").checked = true;
+            document.querySelector("#enable-ads").checked = false;
+        });
         await page.locator("#episode-list button").click();
         await page.locator(".reader .voice").first().waitFor();
         await page.fill(".find input", "News");

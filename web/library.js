@@ -3,12 +3,22 @@ const stores = ["recent", "results", "audio", "positions", "edits"];
 let connection;
 function open() {
     return connection ??= new Promise((resolve, reject) => {
-        const req = indexedDB.open("podcast-transcriber", 3);
+        const req = indexedDB.open("podcast-transcriber", 4);
         req.onupgradeneeded = () => {
             for (const name of stores) {
                 if (!req.result.objectStoreNames.contains(name)) req.result.createObjectStore(name);
             }
-            req.transaction.objectStore("recent").createIndex("processedAt", "processedAt");
+            // Version 3 indexed each row. Building that index dominates Firefox
+            // upgrades. Store the display order once, without artwork or positions.
+            const recent = req.transaction.objectStore("recent");
+            if (recent.indexNames.contains("processedAt")) recent.deleteIndex("processedAt");
+            const order = req.result.createObjectStore("order");
+            const all = recent.getAll();
+            all.onsuccess = () => {
+                // getAll returns primary key order, so ties stay in ascending ID order.
+                const sorted = all.result.sort(newestFirst);
+                order.put({ ids: sorted.map(r => r.id), times: sorted.map(r => r.processedAt) }, "recent");
+            };
         };
         req.onerror = () => reject(req.error);
         req.onsuccess = () => {
@@ -27,7 +37,8 @@ async function transaction(names, mode, run) {
         try {
             const requests = run(...names.map(name => tx.objectStore(name)));
             tx.oncomplete = () => resolve(requests?.map(req => req.result));
-            if (mode === "readwrite") tx.commit?.();
+            // Order updates enqueue writes from a read callback.
+            if (mode === "readwrite" && !names.includes("order")) tx.commit?.();
         } catch (error) {
             tx.abort();
             reject(error);
@@ -46,43 +57,64 @@ function restorePosition(row, saved) {
     if (saved && saved.processedAt === row.processedAt) row.position = saved.position;
 }
 
+function newestFirst(a, b) {
+    return b.processedAt - a.processedAt;
+}
+
 export async function recentEpisodes() {
     const [rows, positions] = await transaction(["recent", "positions"], "readonly",
         (recent, saved) => [recent.getAll(), saved.getAll()]);
     const byId = new Map(positions.map(item => [item.id, item]));
     for (const row of rows) restorePosition(row, byId.get(row.id));
-    return rows.sort((a, b) => b.processedAt - a.processedAt);
+    return rows.sort(newestFirst);
 }
 
-// The feed needs every ID, but only visible entries need artwork and positions.
+// Read feed membership, visible rows and playback positions in one snapshot.
 export async function recentPage(limit) {
-    const rows = [];
-    const [ids, ...positions] = await transaction(["recent", "positions"], "readonly", (recent, saved) => {
-        const requests = [recent.getAllKeys()];
-        const index = recent.index("processedAt");
-        // Visit dates newest first. Within each date getAll returns ascending
-        // primary keys, matching the stable sort in recentEpisodes even at a cut.
-        const dates = index.openKeyCursor(null, "prevunique");
-        dates.onsuccess = () => {
-            const cursor = dates.result;
-            if (!cursor) return;
-            const group = index.getAll(cursor.key, limit - rows.length);
-            group.onsuccess = () => {
-                for (const row of group.result) {
-                    rows.push(row);
-                    requests.push(saved.get(row.id));
+    const [order, ...items] = await transaction(["recent", "positions", "order"], "readonly",
+        (recent, saved, order) => {
+            const current = order.get("recent");
+            const requests = [current];
+            current.onsuccess = () => {
+                for (const id of current.result.ids.slice(0, limit)) {
+                    requests.push(recent.get(id), saved.get(id));
                 }
-                if (rows.length < limit) cursor.continue();
             };
-        };
-        return requests;
-    });
-    rows.forEach((row, i) => restorePosition(row, positions[i]));
-    return { rows, ids: new Set(ids) };
+            return requests;
+        });
+    const rows = [];
+    for (let i = 0; i < items.length; i += 2) {
+        restorePosition(items[i], items[i + 1]);
+        rows.push(items[i]);
+    }
+    return { rows, ids: new Set(order.ids) };
+}
+
+// Only saves and deletions affect ordering. Keep the parallel ID and time
+// arrays in the same transaction as the episode, including across tabs.
+function updateOrder(order, id, processedAt) {
+    const current = order.get("recent");
+    current.onsuccess = () => {
+        const { ids, times } = current.result;
+        const old = ids.indexOf(id);
+        if (old >= 0) {
+            ids.splice(old, 1);
+            times.splice(old, 1);
+        }
+        if (processedAt !== undefined) {
+            const at = times.findIndex((t, i) => t < processedAt ||
+                (t === processedAt && ids[i] > id));
+            const index = at < 0 ? ids.length : at;
+            ids.splice(index, 0, id);
+            times.splice(index, 0, processedAt);
+        }
+        order.put({ ids, times }, "recent");
+    };
 }
 
 export function saveEpisode(row, data, file, changes) {
-    return transaction(stores, "readwrite", (recent, results, audio, positions, edits) => {
+    return transaction([...stores, "order"], "readwrite", (recent, results, audio, positions, edits, order) => {
+        updateOrder(order, row.id, row.processedAt);
         recent.put(row, row.id);
         results.put(data, row.id);
         audio.put(file, row.id);
@@ -111,7 +143,10 @@ export async function readEpisode(id) {
 }
 
 export function removeEpisode(id) {
-    return transaction(stores, "readwrite", (...tables) => tables.forEach(table => table.delete(id)));
+    return transaction([...stores, "order"], "readwrite", (...tables) => {
+        updateOrder(tables.pop(), id);
+        for (const table of tables) table.delete(id);
+    });
 }
 
 // Queue the write and commit together. A read-modify-write callback can
