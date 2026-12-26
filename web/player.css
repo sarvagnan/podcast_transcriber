@@ -226,8 +226,8 @@ body { margin: 0; background: var(--paper) }
      Use interactivity support as a proxy for engines that retain the word layout.
      Clip the empty box for hit testing. Inherited inertness would restyle every word. */
   @supports (interactivity: inert) and (content-visibility: hidden) {
-    .episode-player .transcript { contain: strict }
-    .episode-player.browsing .transcript { display: flex; content-visibility: hidden; clip-path: inset(100%) }
+    .episode-player.retain-transcript .transcript { contain: strict }
+    .episode-player.retain-transcript.browsing .transcript { display: flex; content-visibility: hidden; clip-path: inset(100%) }
   }
   .episode-player .chapter-list { padding-top: 10px }
   .episode-player .transcript .section-head { border: none; padding-bottom: 6px }

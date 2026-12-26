@@ -33,6 +33,19 @@ The tradeoff is memory while browsing chapters. In three fresh Chrome sessions p
 
 WebKit 27.2 and Firefox 159 spent more time opening Chapters with skipped content. Both use the original `display: none` path. Recheck switching costs when those engines implement CSS `interactivity`, which currently distinguishes the optimized path.
 
+#### Memory limit for retaining layout
+
+The player now releases the hidden layout when `navigator.deviceMemory` reports less than 8 GiB. The 75 MiB observed above is about 1% of 8 GiB. This threshold is a heuristic based on approximate total memory. It cannot detect current memory pressure. When the hint is missing, only a fine primary pointer with hover support qualifies, so touch-only devices take the lower-memory path. The player checks once at creation.
+
+In a follow-up Chrome 159 run with touch emulation at 390 × 800 px, the same 40,000 words produced the following results. Each row is one fresh renderer with an overridden memory hint. Emulation changes the policy input without limiting physical RAM.
+
+| Reported memory | RSS reading | RSS browsing chapters | Layout objects browsing chapters |
+| --- | ---: | ---: | ---: |
+| 4 GiB | 258 MiB | 186 MiB | 468 |
+| 8 GiB | 259 MiB | 260 MiB | 133,329 |
+
+The lower-memory path pays the original cost of rebuilding the transcript. Both paths passed playback and chapter seeking in the 12,592-word offline export. Median return times were 137.7 ms at the 4 GiB hint and 0.9 ms at 8 GiB. Narrow desktop Chrome with no memory hint still returned in 2.2 ms and jumped in 4.5 ms at 40,000 words.
+
 ## Native pipeline
 
 | Stage | Measured performance |

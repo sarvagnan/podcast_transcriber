@@ -12,10 +12,17 @@ const read = file => fs.readFileSync(__dirname + "/../web/" + file, "utf8");
         page.on("pageerror", error => errors.push(error.message));
         const css = read("player.css").replace(/\.\/assets\/fonts\/([\w-]+\.woff2)/g, (_, name) =>
             "data:font/woff2;base64," + fs.readFileSync(__dirname + "/../web/assets/fonts/" + name, "base64"));
-        await page.setContent(`<!doctype html><style>${css}</style><main></main>
+        const html = `<!doctype html><style>${css}</style><main></main>
             <script type="module">${read("player.js")}
-            window.player = createPlayer(document.querySelector("main"));</script>`);
-        await page.waitForFunction(() => window.player);
+            window.player = createPlayer(document.querySelector("main"));</script>`;
+        async function mount(target, memory) {
+            await target.evaluate(value => {
+                Object.defineProperty(navigator, "deviceMemory", { value });
+            }, memory);
+            await target.setContent(html);
+            await target.waitForFunction(() => window.player);
+        }
+        await mount(page, 8);
         const count = Number(process.argv[2] || 2000);
         assert.ok(Number.isInteger(count) && count >= 2000 && count % 100 === 0, "Use a multiple of 100 ≥ 2000");
         const load = await page.evaluate(async count => {
@@ -111,9 +118,27 @@ const read = file => fs.readFileSync(__dirname + "/../web/" + file, "utf8");
             });
             console.log("Milliseconds through layout", { count, load, ...costs });
         }
-        const expected = await page.evaluate(() =>
+        const supported = await page.evaluate(() =>
             CSS.supports("interactivity: inert") && CSS.supports("content-visibility: hidden"));
-        assert.equal(retained, expected, "Retain the transcript layout on supported browsers");
+        assert.equal(retained, supported, "Keep the layout in narrow desktop windows");
+        await page.context().close();
+        if (supported) {
+            // Use small fixtures for the memory and input-device policy, even during benchmarks.
+            for (const [hasTouch, memory, keep] of [
+                [true, 4, false], [true, 8, true], [true, undefined, false],
+                [false, 4, false], [false, undefined, true],
+            ]) {
+                const device = await browser.newPage({ hasTouch, viewport: { width: 703, height: 800 } });
+                await mount(device, memory);
+                await device.locator("[data-id=browse]").click();
+                assert.equal(await device.getByRole("searchbox").count(), 0);
+                assert.equal(await device.locator(".transcript").evaluate(el => getComputedStyle(el).display !== "none"),
+                    keep, `touch=${hasTouch}, deviceMemory=${memory}`);
+                await device.locator("[data-id=read]").click();
+                assert.equal(await device.getByRole("searchbox").count(), 1);
+                await device.context().close();
+            }
+        }
         console.log("Mobile player tabs passed", browser.version());
     } finally {
         await browser.close();
