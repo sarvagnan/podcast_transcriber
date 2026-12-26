@@ -70,7 +70,8 @@ export function editEpisode(root, player, state, { base, history, storage, save,
     // A field edit is one action, regardless of how many keystrokes it took.
     function bind(field, value, apply, done = () => {}) {
         field.value = value;
-        field.oninput = () => buttons(true);
+        // Canceling IME composition can restore the original text without blur.
+        field.oninput = () => buttons(field.value !== value);
         field.onkeydown = e => {
             if (e.isComposing) return;
             if (e.key === "Escape") field.value = value;
