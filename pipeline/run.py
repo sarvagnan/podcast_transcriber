@@ -1,6 +1,6 @@
 """End-to-end podcast transcription, diarization, correction, chapterization, and viewer pipeline.
 
-Output layout (inside --out-dir, default: runs/<audio_stem>/):
+Output layout (inside --out-dir, default: runs/<audio_stem>/, or its previews/<seconds>s/ subdirectory):
   audio_16k.wav         16 kHz mono WAV prepared from the input audio
   context.json          RSS show info + episode show notes (when --rss/--context given)
   transcript.json       Raw Cohere ASR words with 10 ms timestamps
@@ -34,10 +34,12 @@ Examples:
 import argparse
 import concurrent.futures
 import json
+import math
 import platform
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -76,6 +78,31 @@ def _need(path: Path, force: bool, label: str, *, to_stderr: bool) -> bool:
         _log(f"[{label}] skip (exists: {path})", to_stderr=to_stderr)
         return False
     return True
+
+
+def _prepare_audio(source: Path, wav_path: Path, frames: int | None, *, from_cache: bool = False, to_stderr: bool) -> None:
+    # A failed decode (including --force) must never become a cache hit.
+    with tempfile.TemporaryDirectory(dir=wav_path.parent) as folder:
+        temp = Path(folder) / wav_path.name
+        if frames is not None and from_cache:
+            import soundfile as sf
+
+            _log(f"[audio] reading preview from {source}", to_stderr=to_stderr)
+            with sf.SoundFile(temp, "w", 16000, 1, subtype="PCM_16") as out:
+                for block in sf.blocks(source, frames=frames, blocksize=65536, dtype="int16"):
+                    out.write(block)
+        else:
+            ffmpeg = shutil.which("ffmpeg")
+            if not ffmpeg:
+                raise SystemExit("ffmpeg not found on PATH")
+            cmd = [ffmpeg, "-y", "-i", str(source)]
+            if frames is not None:
+                # Count output samples, independent of stream timestamps and duration rounding.
+                fmt = "aformat=sample_rates=16000:sample_fmts=s16:channel_layouts=mono"
+                cmd += ["-af", f"{fmt},atrim=end_sample={frames}"]
+            cmd += ["-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(temp)]
+            _run(cmd, "audio", to_stderr=to_stderr)
+        temp.replace(wav_path)
 
 
 def resolve_stages(args) -> set[str]:
@@ -167,7 +194,7 @@ def main():
     add_language_argument(parser)
     parser.add_argument("--batch-size", type=int, default=None, help="ASR chunk batch size (default: 4 for cohere-metal, 8 for transformers/whisper)")
     parser.add_argument("--diarize-backend", choices=["metal", "cpu", "transformers"], default=default_diar)
-    parser.add_argument("--limit-seconds", type=float, help="Optional duration cap for quick tests")
+    parser.add_argument("--limit-seconds", type=float, help="Preview the first N seconds in <out-dir>/previews/<seconds>s/")
     parser.add_argument("--sequential", action="store_true", help="Run transcribe and diarize sequentially instead of in parallel")
 
     # Correction LLM
@@ -225,12 +252,24 @@ def main():
     else:
         raise SystemExit("Provide either an input audio file or --out-dir.")
 
+    full_wav = out_dir / "audio_16k.wav"
+    frames = None
+    if args.limit_seconds is not None:
+        samples = args.limit_seconds * 16000
+        if not math.isfinite(samples) or samples < 1:
+            parser.error("--limit-seconds must be finite and cover at least one 16 kHz sample")
+        frames = int(samples)
+        # All stages use existence-based caching, including transcripts and speaker scores.
+        seconds = str(args.limit_seconds).removesuffix(".0")
+        out_dir = out_dir / "previews" / f"{seconds}s"
     out_dir.mkdir(parents=True, exist_ok=True)
     to_stderr = args.stdout
     py = sys.executable
 
     wav_path = out_dir / "audio_16k.wav"
     ctx_path = Path(args.context).expanduser().resolve() if args.context else (out_dir / "context.json")
+    if frames is not None and not args.context and not args.rss and not ctx_path.exists():
+        ctx_path = full_wav.with_name("context.json")
     tr_path = out_dir / "transcript.json"
     diar_path = out_dir / "diarization.json"
     comb_path = out_dir / "combined.json"
@@ -288,17 +327,13 @@ def main():
 
     # Prerequisite 1: 16 kHz mono WAV (needed when running transcribe or diarize)
     if ("transcribe" in selected or "diarize" in selected) and _need(wav_path, args.force, "audio", to_stderr=to_stderr):
-        if audio_in is None:
+        source = audio_in
+        if frames is not None and full_wav.is_file() and (not args.force or audio_in is None):
+            source = full_wav
+        if source is None:
             raise SystemExit(f"Stage requires audio input (or existing {wav_path}), but no audio file was given.")
-        if audio_in != wav_path:
-            ffmpeg = shutil.which("ffmpeg")
-            if not ffmpeg:
-                raise SystemExit("ffmpeg not found on PATH")
-            _run(
-                [ffmpeg, "-y", "-i", str(audio_in), "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(wav_path)],
-                "audio",
-                to_stderr=to_stderr,
-            )
+        if source != wav_path:
+            _prepare_audio(source, wav_path, frames, from_cache=source == full_wav, to_stderr=to_stderr)
 
     # Prerequisite 2: RSS / Context (needed when running correct, chapters, or ads with RSS)
     has_context = False

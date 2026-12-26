@@ -57,10 +57,9 @@ def run_transformers_backend(args):
     import torch
     from transformers import AutoModelForAudioFrameClassification, AutoProcessor
 
-    waveform, sample_rate = sf.read(args.audio, dtype="float32")
+    stop = int(args.limit_seconds * 16000) if args.limit_seconds else None
+    waveform, sample_rate = sf.read(args.audio, stop=stop, dtype="float32")
     assert sample_rate == 16000 and waveform.ndim == 1, "expected 16 kHz mono"
-    if args.limit_seconds:
-        waveform = waveform[: int(args.limit_seconds * sample_rate)]
     duration = len(waveform) / sample_rate
 
     processor = AutoProcessor.from_pretrained(args.model)
