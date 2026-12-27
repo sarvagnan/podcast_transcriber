@@ -47,6 +47,92 @@ test("unknown memory limits an extended preview to 12 MiB", async () => {
     assert.deepEqual(sizes, [2, 12]);
 });
 
+const MiB = 1024 ** 2;
+const readLimit = 100 * MiB;
+const unreadable = () => new DOMException("Failed to read recording", "NotReadableError");
+
+test("a large failed read retries sequential slices and decodes the entire recording once", async () => {
+    const size = readLimit + 1;
+    let offset = 0, decodes = 0;
+    const file = {
+        size,
+        async arrayBuffer() { throw unreadable(); },
+        slice(start, end) {
+            assert.equal(start, offset);
+            assert.equal(end, Math.min(start + 8 * MiB, size));
+            return { async arrayBuffer() {
+                await setImmediate();
+                offset = end;
+                return new Uint8Array(end - start).fill(start / (8 * MiB) + 1).buffer;
+            } };
+        },
+    };
+    const { dec } = await prepareAudio(file, {
+        browser: {},
+        decode(buffer, { shared }) {
+            decodes++;
+            assert.ok(shared);
+            assert.ok(buffer instanceof ArrayBuffer);
+            assert.equal(buffer.byteLength, size);
+            const bytes = new Uint8Array(buffer);
+            for (let i = 0; i < size; i += 8 * MiB) {
+                const expected = i / (8 * MiB) + 1;
+                assert.equal(bytes[i], expected);
+                assert.equal(bytes[Math.min(i + 8 * MiB, size) - 1], expected);
+            }
+            return "audio";
+        },
+    });
+    assert.equal(offset, size);
+    assert.equal(decodes, 1);
+    assert.equal(dec, "audio");
+});
+
+test("small read errors, unrelated errors and decoder failures never trigger slices", async () => {
+    for (const [size, error, decodeFails] of [
+        [readLimit, unreadable(), false],
+        [readLimit + 1, new DOMException("Denied", "SecurityError"), false],
+        [readLimit + 1, unreadable(), true],
+    ]) {
+        let decodes = 0;
+        const file = {
+            size,
+            async arrayBuffer() {
+                if (!decodeFails) throw error;
+                return new ArrayBuffer(1);
+            },
+            slice() { assert.fail("unexpected retry"); },
+        };
+        await assert.rejects(prepareAudio(file, {
+            browser: {},
+            decode() { decodes++; return Promise.reject(error); },
+        }), e => e === error);
+        assert.equal(decodes, Number(decodeFails));
+    }
+});
+
+test("failed or truncated slices stop the read before decoding", async () => {
+    for (const truncated of [false, true]) {
+        const failure = unreadable();
+        let reads = 0;
+        const file = {
+            size: readLimit + 1,
+            async arrayBuffer() { throw unreadable(); },
+            slice(start, end) {
+                return { async arrayBuffer() {
+                    if (++reads === 1) return new ArrayBuffer(end - start);
+                    if (!truncated) throw failure;
+                    return new ArrayBuffer(end - start - 1);
+                } };
+            },
+        };
+        await assert.rejects(prepareAudio(file, {
+            browser: {}, decode() { assert.fail("partial audio reached decoder"); },
+        }), truncated ? /incomplete/i : e => e === failure);
+        assert.equal(reads, 2);
+    }
+});
+
 const rate = 16000;
 const silent = seconds => new Float32Array(seconds * rate);
 const span = ({ start, audio }) => ({ start: start / rate, end: (start + audio.length) / rate });
