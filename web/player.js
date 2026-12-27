@@ -416,32 +416,88 @@ export function createPlayer(root, onTools, onEdit) {
     }
 
     const precedes = (a, b) => a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING;
+    const query = () => search.value.trim().toLowerCase().replace(/\s+/g, ' ');
+    // Retain the index only while a search is open.
+    // Offsets are in the normalized string (lowercasing can change length).
+    let searchIndex = null, voices = null;
+    function indexWords() {
+        let text = '';
+        const starts = new Uint32Array(entries.length);
+        for (let i = 0; i < entries.length; i++) {
+            const { before, el } = entries[i];
+            if (text && before) text += ' ';
+            starts[i] = text.length;
+            text += el.textContent.toLowerCase().replace(/\s+/g, ' ');
+        }
+        return { text, starts };
+    }
+    function indexLabels(node) {
+        return Array.from(node.querySelectorAll('.voice'), label => [label, label.title.toLowerCase()]);
+    }
+    const marked = [];
+    function mark(el) {
+        // Multiple occurrences in one word count separately but share a highlight.
+        if (el === marked[marked.length - 1]) return;
+        el.classList.add('match');
+        marked.push(el);
+    }
     let searchState = null;
     function scan(first, labels) {
         const { q, consume } = searchState;
         const added = [];
         function found(start, end) {
             added.push(entries[start].el);
-            // Repeated hits in one word share a highlight, even across appends.
             for (let i = Math.max(start, searchState.markedUntil); i <= end; i++)
-                entries[i].el.classList.add('match');
+                mark(entries[i].el);
             searchState.markedUntil = end + 1;
         }
-        for (let i = first; i < entries.length; i++) {
-            const { before, el } = entries[i];
-            if (i && before) consume(' ', i, found);
-            consume(el.textContent.toLowerCase().replace(/\s+/g, ' '), i, found);
+        if (first) {
+            for (let i = first; i < entries.length; i++) {
+                const { before, el } = entries[i];
+                if (i && before) consume(' ', i, found);
+                consume(el.textContent.toLowerCase().replace(/\s+/g, ' '), i, found);
+            }
+        } else {
+            const { text, starts } = searchIndex ??= indexWords();
+            let i = 0, end = 0;
+            for (let pos = text.indexOf(q); pos >= 0; pos = text.indexOf(q, pos+q.length)) {
+                // Jump directly to sparse hits even near the end of a long episode.
+                let hi = starts.length;
+                while (i + 1 < hi) {
+                    const mid = (i + hi) >>> 1;
+                    if (starts[mid] <= pos) i = mid;
+                    else hi = mid;
+                }
+                added.push(entries[i].el);
+                end = pos + q.length;
+                for (let j = i; j < starts.length && starts[j] < end; j++) {
+                    mark(entries[j].el);
+                }
+            }
+            // Only an unmatched suffix shorter than q can start a future hit.
+            // Keep its word offsets, even if the suffix begins mid-word.
+            const cut = Math.max(end, text.length - q.length + 1);
+            // Seed the live matcher from only the unmatched end of the indexed scan.
+            if (cut < text.length) {
+                let suffix = starts.length - 1;
+                while (suffix > 0 && starts[suffix] > cut) suffix--;
+                for (let j = suffix; j < starts.length; j++)
+                    consume(text.slice(Math.max(cut, starts[j]), starts[j + 1]), j, found);
+            }
         }
 
         const wordHits = added.length;
-        for (const label of labels) {
-            if (label.title.toLowerCase().includes(q)) {
-                label.classList.add("match");
+        for (const [label, title] of labels) {
+            if (title.includes(q)) {
+                mark(label);
                 added.push(label);
             }
         }
         if (wordHits && added.length > wordHits)
-            added.sort((a, b) => precedes(a, b) ? -1 : 1);
+            added.sort((a, b) => {
+                const first = a.el ?? a, second = b.el ?? b;
+                return first === second ? 0 : precedes(first, second) ? -1 : 1;
+            });
         return added;
     }
     function extendSearch(first, labels) {
@@ -459,21 +515,24 @@ export function createPlayer(root, onTools, onEdit) {
         else showCount();
     }
     function find(preserveSelection = false) {
-        for (const el of reader.querySelectorAll('.match')) el.classList.remove('match','selected');
-        const value = search.value;
-        const q = value.trim().toLowerCase().replace(/\s+/g, ' ');
+        for (const el of marked) el.classList.remove('match','selected');
+        marked.length = 0;
+        const q = query();
         // A rename can insert speaker hits before a word with several matches.
         const keep = preserveSelection && q === searchState?.q ? hits[hit] : null;
         const occurrence = keep ? hit - hits.indexOf(keep) : 0;
         hits = [];
         hit = -1;
-        searchState = q ? { value, q, consume: wordMatcher(q), markedUntil: 0 } : null;
+        searchState = q ? { q, value: search.value, consume: wordMatcher(q), markedUntil: 0 } : null;
         if (q && matches.hidden) resumeFollow = follow;
         if (!q && !matches.hidden && resumeFollow) following(true);
         matches.hidden = !q;
-        if (!q) return;
+        if (!q) {
+            searchIndex = voices = null;
+            return;
+        }
         following(false);
-        hits = scan(0, reader.querySelectorAll('.voice'));
+        hits = scan(0, voices ??= indexLabels(reader));
         const previous = keep ? hits.indexOf(keep) : -1;
         if (previous >= 0) hit = previous + occurrence - 1;
         showHit(1);
@@ -523,6 +582,7 @@ export function createPlayer(root, onTools, onEdit) {
         entries[active]?.el.classList.remove('now');
         entries[active]?.sentence.classList.remove('current');
         entries = entries.slice(0, first).concat(updated, entries.slice(first + count));
+        searchIndex = null;
         active = -1;
         sync();
         if (searchState || search.value) find();
@@ -568,8 +628,9 @@ export function createPlayer(root, onTools, onEdit) {
         }
         // A restored input value may have changed without an input event.
         const value = search.value;
-        const labels = first && value === searchState?.value ? frag.querySelectorAll('.voice') : null;
+        const labels = first && value === searchState?.value ? indexLabels(frag) : null;
         reader.append(frag);
+        searchIndex = voices = null;
         if (labels) extendSearch(first, labels);
         else if (searchState || value.trim()) find();
         sync();
@@ -584,6 +645,7 @@ export function createPlayer(root, onTools, onEdit) {
     function transcript(turns = [], empty = 'Waiting for transcript…') {
         seen.clear();
         entries = [];
+        marked.length = 0;
         active = -1;
         reader.replaceChildren();
         if (!turns.length) {
@@ -710,6 +772,7 @@ export function createPlayer(root, onTools, onEdit) {
                 const id = Number(label.dataset.speaker);
                 labelVoice(label, id, speakers.get(id)?.name ?? label.title);
             }
+            voices = null;
             if (searchState || search.value) find(true);
         },
         append(turn) {
