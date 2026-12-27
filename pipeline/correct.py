@@ -201,11 +201,10 @@ def main():
             beats = chapterize.build_segments(raw_turns, target_words=45)
             if beats:
                 emb = chapterize.embed_segments_bge(beats)
-                pcm = ad_classifier.load_wav_16k(args.audio)
                 dur = float(data.get("duration") or (turns[-1]["end"] if turns else 0.0))
                 show_title = str(((ctx or {}).get("show") or {}).get("title") or "")
                 cls = ad_classifier.classify_ads_from_beats(
-                    beats, turns, emb, pcm16k=pcm, duration=dur, show_title=show_title
+                    beats, turns, emb, wav_path=args.audio, duration=dur, show_title=show_title
                 )
                 if cls["dai_spans"]:
                     masked_turns, mcnt, mspk = ad_classifier.mask_dai_turns_for_speaker_id(

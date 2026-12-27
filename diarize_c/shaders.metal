@@ -3,6 +3,14 @@ using namespace metal;
 
 constant float LN_EPS = 1e-5f;
 
+// Finish broadcasting the first reduction before thread 0 can overwrite shared[0]
+// with its contribution to the next reduction.
+inline float read_before_reuse(threadgroup const float *shared) {
+    float result = shared[0];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return result;
+}
+
 /* LayerNorm: FP32 input (S, 512) -> FP32 output (S, 512), 1 threadgroup (256 threads) per row */
 kernel void layer_norm_f32(
     device const float *in    [[buffer(0)]],
@@ -26,7 +34,7 @@ kernel void layer_norm_f32(
         if (tid < s) shared[tid] += shared[tid + s];
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    float mean = shared[0] / float(D);
+    float mean = read_before_reuse(shared) / float(D);
 
     float vsum = 0.0f;
     for (uint i = tid; i < D; i += tg_size) {
@@ -69,7 +77,7 @@ kernel void layer_norm_f32_to_f16(
         if (tid < s) shared[tid] += shared[tid + s];
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    float mean = shared[0] / float(D);
+    float mean = read_before_reuse(shared) / float(D);
 
     float vsum = 0.0f;
     for (uint i = tid; i < D; i += tg_size) {
@@ -119,7 +127,7 @@ kernel void add_bias_and_ln_f16(
         if (tid < s) shared[tid] += shared[tid + s];
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    float mean = shared[0] / float(D);
+    float mean = read_before_reuse(shared) / float(D);
 
     float vsum = 0.0f;
     for (uint i = tid; i < D; i += tg_size) {
@@ -219,7 +227,7 @@ kernel void attn_softmax_f16(
         if (tid < s) shared[tid] = max(shared[tid], shared[tid + s]);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    float row_max = shared[0];
+    float row_max = read_before_reuse(shared);
 
     float sum = 0.0f;
     for (uint j = tid; j < S; j += tg_size) {

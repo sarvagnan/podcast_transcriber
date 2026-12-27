@@ -60,6 +60,10 @@ function wav() {
             if (path === "speech.js") return route.fulfill({ contentType: "text/javascript", body: `
                 export async function runSpeechTasks(pcm, options, transcribe) {
                     window.runs = (window.runs || 0) + 1;
+                    // The mock can finish before the player has read the WAV metadata.
+                    const audio = document.querySelector("#player audio");
+                    if (!audio.readyState) await new Promise(resolve =>
+                        audio.addEventListener("loadedmetadata", resolve, { once: true }));
                     return { words: await transcribe(Promise.resolve({})),
                         diarRes:{ frames:2000, probs:new Float32Array(16000).fill(1), talkTime:{0:10}, segments:[] },
                         loadMs:1, runMs:1 };
@@ -83,14 +87,51 @@ function wav() {
             await page.waitForFunction(() => window.__podcastBench?.done || window.__podcastBench?.error);
             assert.equal(await page.evaluate(() => window.__podcastBench.error), undefined);
         }
+        const player = page.locator("#player");
+        const back = page.locator("#return-player");
         await page.goto(base.href);
+        assert.equal(await player.evaluate(p => getComputedStyle(p).display), "none");
         assert.equal(await page.inputValue("#speech-language"), "auto");
         await selectFeed();
         await processEpisode();
         assert.equal(await page.evaluate(() => window.requestedLanguage), null);
+        assert.equal(await page.evaluate(() => window.__podcastBench.stages.decode.releasedPcmBytes),
+            20 * 16000 * Float32Array.BYTES_PER_ELEMENT);
         assert.deepEqual(await page.evaluate(() => window.__podcastBench.stages.asr.languages), ["en"]);
         await page.locator('.reader span[data-at="8"]').click();
         await page.waitForFunction(() => document.querySelector("audio").currentTime >= 8);
+        await page.click('[data-id="tools"]');
+        // A retained layout must be just as inaccessible as display:none.
+        const canRetain = await page.evaluate(() => CSS.supports("interactivity: inert") &&
+            CSS.supports("content-visibility: hidden") && CSS.supports("transition: display 0s 1s allow-discrete"));
+        if (canRetain) {
+            assert.deepEqual(await player.evaluate(p => {
+                const style = getComputedStyle(p);
+                return [style.display, style.visibility, style.interactivity, style.contentVisibility];
+            }), ["grid", "hidden", "inert", "hidden"]);
+        }
+        assert.ok(await player.evaluate(p => {
+            p.focus();
+            p.querySelector('[data-id="play"]').focus();
+            return p.hidden && document.activeElement.id === "return-player" && p.querySelector("audio").paused;
+        }));
+        await page.keyboard.press("Tab");
+        assert.ok(await page.evaluate(() => !!document.activeElement.closest("#studio")));
+        await page.setViewportSize({ width: 1280, height: 800 });
+        await back.click();
+        assert.ok(await player.evaluate(p => !p.hidden && document.activeElement === p &&
+            p.querySelector("audio").currentTime >= 8 && p.querySelector(".now")?.dataset.at === "8"));
+        await page.click('[data-id="tools"]');
+        // Simulate a longer visit without a wall-clock timeout.
+        await player.evaluate(p => {
+            for (const animation of p.getAnimations()) {
+                if (animation.transitionProperty === "display") animation.finish();
+            }
+        });
+        assert.equal(await player.evaluate(p => getComputedStyle(p).display), "none");
+        await page.setViewportSize({ width: 390, height: 760 });
+        await back.click();
+        assert.ok(await player.isVisible());
         await page.click('[data-id="tools"]');
         await page.evaluate(() => {
             for (const [selector, value] of [[".sp-input", "Alex"], [".ch-title", "Edited"]]) {
@@ -134,7 +175,11 @@ function wav() {
         assert.ok(!await page.isChecked("#save-episode"));
         await page.selectOption("#speech-language", "fr");
         await selectFeed();
+        // A player error must leave Web Audio previews available.
+        await page.locator("#player audio").evaluate(audio =>
+            Object.defineProperty(audio, "error", { value: { code: MediaError.MEDIA_ERR_DECODE } }));
         await processEpisode();
+        assert.equal(await page.evaluate(() => window.__podcastBench.stages.decode.releasedPcmBytes), undefined);
         assert.equal(await page.evaluate(() => window.requestedLanguage), "fr");
         assert.ok(await page.isHidden("#recent"));
         assert.ok(await page.isHidden(".notice"));
@@ -167,7 +212,11 @@ function wav() {
         await reloadPlayer();
         await page.check("#save-episode");
         await selectFeed();
-        await page.evaluate(() => { document.querySelector("#enable-ads").checked = false; });
+        await page.evaluate(() => {
+            // Firefox restores the previous scenario's checkbox state on reload.
+            document.querySelector("#enable-llm").checked = true;
+            document.querySelector("#enable-ads").checked = false;
+        });
         await page.locator("#episode-list button").click();
         await page.locator(".reader .voice").first().waitFor();
         await page.fill(".find input", "News");
