@@ -3,9 +3,11 @@
 import argparse
 import base64
 import difflib
+import hashlib
 import json
 import re
 import subprocess
+import tempfile
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 
@@ -17,6 +19,7 @@ else:
     from published_chapters import published_chapters
 
 WEB = Path(__file__).resolve().parents[1] / "web"
+INLINE_OPTIONS = ["-vn", "-map_metadata", "-1", "-ac", "1", "-ar", "24000", "-b:a", "40k", "-f", "mp3", "-"]
 
 
 def _edited_tokens(words, original, text):
@@ -88,6 +91,53 @@ def episode_data(source, *, embedded_chapters=None):
     }
 
 
+def _audio_digest(audio):
+    with audio.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").digest()
+
+
+def _inline_mp3(audio, output, ffmpeg):
+    """Keep one checksummed transcode per run, outside the standalone export."""
+    cache = audio.parent / "base" / ".inline-audio"
+    command = ffmpeg + INLINE_OPTIONS
+    if cache.parent.resolve().is_relative_to(output.resolve()):
+        return subprocess.check_output(command)
+    try:
+        version = subprocess.check_output(["ffmpeg", "-version"])
+        source_digest = _audio_digest(audio)
+    except (OSError, subprocess.CalledProcessError):
+        return subprocess.check_output(command)
+
+    # Bind the payload to the original bytes, encoding options and FFmpeg build.
+    key = source_digest + json.dumps(INLINE_OPTIONS).encode() + version
+
+    def checksum(mp3):
+        return hashlib.sha256(key + hashlib.sha256(mp3).digest()).digest()
+
+    try:
+        with cache.open("rb") as stream:
+            expected = stream.read(hashlib.sha256().digest_size)
+            mp3 = stream.read()
+        if mp3 and checksum(mp3) == expected:
+            return mp3
+    except OSError:
+        pass
+
+    mp3 = subprocess.check_output(command)
+    try:
+        # Do not cache an encode if the input changed while FFmpeg was running.
+        if mp3 and _audio_digest(audio) == source_digest:
+            with tempfile.TemporaryDirectory(dir=cache.parent) as staging:
+                pending = Path(staging) / cache.name
+                with pending.open("wb") as stream:
+                    stream.write(checksum(mp3))
+                    stream.write(mp3)
+                pending.replace(cache)
+    except OSError:
+        pass  # A read-only run directory can still produce a player.
+    return mp3
+
+
 def build(source, output, inline_audio=False):
     audio = source / "episode.mp3"
     # Standalone players strip the original ID3 tag, so read its chapters first.
@@ -97,8 +147,7 @@ def build(source, output, inline_audio=False):
     # Drop ID3 tags, which can include private feed URLs, and extract only cover art.
     if inline_audio:
         # Generatedpages doesn't serve byte ranges. A data URL lets the player seek locally.
-        mp3 = subprocess.check_output(ffmpeg + ["-vn", "-map_metadata", "-1", "-ac", "1", "-ar", "24000",
-                                                "-b:a", "40k", "-f", "mp3", "-"])
+        mp3 = _inline_mp3(audio, output, ffmpeg)
         src = "data:audio/mpeg;base64," + base64.b64encode(mp3).decode("ascii")
     else:
         src = "episode.mp3"
