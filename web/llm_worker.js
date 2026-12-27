@@ -119,8 +119,13 @@ const CHAPTER_TITLE_SCHEMA = JSON.stringify({
 });
 
 async function runWebLLM(mlcModel, userPrompt, alternatives, speakerIds, chapterPrompts = [], adPrompts = [], finalInputs, earlyAds) {
-    let transcriptReady = false;
-    if (finalInputs) finalInputs.then(() => { transcriptReady = true; });
+    let transcriptReady = false, cancelPrefix;
+    if (finalInputs) finalInputs.then(final => {
+        transcriptReady = true;
+        // Recovery (including DAI masking) unconditionally forbids reuse below.
+        // Otherwise the preferred final prompt may still match the prefix.
+        if (final.recovery) cancelPrefix?.();
+    });
     const tLoad0 = performance.now();
     self.postMessage({ type: "progress", msg: `Loading WebLLM ${mlcModel}...`, frac: 0.05 });
     self.postMessage({ type: "log", msg: `LLM worker (WebLLM): ${mlcModel}` });
@@ -151,6 +156,13 @@ async function runWebLLM(mlcModel, userPrompt, alternatives, speakerIds, chapter
         let speakerError = null;
         let compact = false;
         let selected = "";
+        async function interruptPrefix() {
+            try {
+                await engine.interruptGenerate();
+            } catch {
+                self.postMessage({ type: "log", msg: "Could not interrupt provisional naming. Waiting for completion." });
+            }
+        }
         async function identify(provisional = false) {
             speakerError = null;
             speakers = [];
@@ -167,6 +179,10 @@ async function runWebLLM(mlcModel, userPrompt, alternatives, speakerIds, chapter
                 }
                 if (!prompts.length) throw new Error("Speaker evidence exceeds the available model context");
                 self.postMessage({ type: "progress", msg: `Generating speaker map (${mlcModel})...`, frac: 0.60 });
+                let stopping;
+                if (provisional && typeof engine.interruptGenerate === "function") {
+                    cancelPrefix = () => { stopping = interruptPrefix(); };
+                }
                 for (let attempt = 0; attempt < 2; attempt++) {
                     const prompt = attempt ? prompts.at(-1) : prompts[0];
                     selected = prompt;
@@ -186,19 +202,34 @@ async function runWebLLM(mlcModel, userPrompt, alternatives, speakerIds, chapter
                         inTok = resp.usage?.prompt_tokens || 0;
                         outTok = resp.usage?.completion_tokens || 0;
                         tps = resp.usage?.extra?.decode_tokens_per_s || 0;
+                        // An interrupted completion can return partial JSON. Never retry it.
+                        if (stopping) break;
                         speakers = normalizeSpeakers(extractJsonObject(rawOutput), speakerIds);
                         if (speakers.length !== speakerIds.length) throw new Error("Incomplete speaker JSON");
                         break;
                     } catch (error) {
+                        if (stopping) break;
                         if (attempt || !/context|JSON/i.test(error.message)) throw error;
                         self.postMessage({ type: "log", msg: "Retrying with shorter speaker excerpts and labels only." });
                     }
                 }
-                self.postMessage({ type: "log", msg: `WebLLM Speaker ID: ${compact ? "compact" : "full"} prompt=${inTok} tok, generated=${outTok} tok` });
+                if (stopping) {
+                    // WebLLM releases its lock when create settles and resets aborted
+                    // chat state on the next prefill. Drain the interrupt as well.
+                    await stopping;
+                    self.postMessage({ type: "log", msg: `Discarded provisional speaker map after ${outTok} tokens.` });
+                    rawOutput = "";
+                    inTok = outTok = tps = 0;
+                    compact = false;
+                } else {
+                    self.postMessage({ type: "log", msg: `WebLLM Speaker ID: ${compact ? "compact" : "full"} prompt=${inTok} tok, generated=${outTok} tok` });
+                }
             } catch (error) {
                 speakerError = error.message;
                 speakers = speakerIds.map(id => ({ id, name: `Speaker ${id}`, role: "unknown", evidence: "" }));
                 self.postMessage({ type: "log", msg: `Keeping numbered speakers. ${speakerError}` });
+            } finally {
+                cancelPrefix = undefined;
             }
             genMs += performance.now() - tGen0;
         }
