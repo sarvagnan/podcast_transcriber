@@ -172,6 +172,8 @@ uv run python pipeline/batch.py --manifest jobs.json --out-root runs/batch
 
 ## Standalone single-episode player
 
+For a separate MP3 hosted over HTTP or HTTPS, the player asks the browser to preload only metadata when the listener enables data saving. This can leave less audio buffered if the connection drops before playback. For offline listening, download the folder and open `index.html` locally.
+
 To package a completed episode with its generated chapters and aligned transcript, run the following from the project root with FFmpeg installed.
 
 ```bash
@@ -179,3 +181,5 @@ uv run python pipeline/build_player.py runs/podcasts/example runs/podcast-transc
 ```
 
 The source directory must contain `episode.mp3`, `base/corrected.json` and `base/chapters.json`. Open the resulting `index.html` with its companion files alongside it. The player needs no model downloads or server. Use a dedicated output folder and review the episode notes before sharing. For short episodes, `--inline-audio` embeds a 40 kbps mono MP3 so seeking works on hosts without byte ranges. Omit it to keep the original audio as a separate file.
+
+To speed up transcript and chapter edits, inline builds keep one stripped MP3 with a checksum in the source run’s `base/.inline-audio`. The builder checks the source bytes, encoding options, FFmpeg version and cached audio before reuse. Delete this file to force a fresh encode or reclaim space. Read-only runs can still export a player.

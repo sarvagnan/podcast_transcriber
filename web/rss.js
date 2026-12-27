@@ -104,13 +104,16 @@ export function parsePodcastFeed(xmlString, base = "") {
             pub_date: firstText(item, "pubDate"),
             duration: firstText(item, "itunes:duration"),
         };
+        // Capturing item in context() would keep the entire XML document alive.
+        const author = firstText(item, "itunes:author", "author");
+        const episodePeople = people(item);
         const notes = firstText(item, "content:encoded", "encoded", "description", "itunes:summary");
         return {
             ...episode, guid: firstText(item, "guid"), audio: enclosure(item, base), art: artwork(item, base),
             // Keep enclosure URLs out of model prompts. Only clean notes for the selected item.
             context: () => ({ show, episode: {
-                ...episode, author: firstText(item, "itunes:author", "author"),
-                people: people(item), show_notes: stripHtml(notes),
+                ...episode, author, people: episodePeople.map(person => ({ ...person })),
+                show_notes: stripHtml(notes),
             } }),
         };
     });

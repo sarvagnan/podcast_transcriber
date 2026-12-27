@@ -54,12 +54,49 @@ def load_wav_16k(wav_path: Path | str | None) -> np.ndarray | None:
     return np.ascontiguousarray(pcm, dtype=np.float32)
 
 
+def _available_frames(wf: wave.Wave_read) -> int:
+    """Match readframes(n) when the WAV header overstates the available PCM."""
+    frames = wf.getnframes()
+    if not frames:
+        return 0
+    wf.setpos(frames - 1)
+    try:
+        if len(wf.readframes(1)) == 2:
+            return frames
+    except RuntimeError:
+        # The data chunk may extend past the declared end of the RIFF chunk.
+        pass
+    wf.rewind()
+    size = 0
+    while chunk := wf.readframes(64000):
+        size += len(chunk)
+    if size % 2:
+        raise ValueError("Incomplete 16-bit WAV sample")
+    return size // 2
+
+
+def _classify_wav(req: dict, embeddings: np.ndarray, wav_path: Path | str):
+    if Path(wav_path).is_file() and core_native.supports_ad_stream():
+        with wave.open(str(wav_path), "rb") as wf:
+            if wf.getframerate() == 16000 and wf.getnchannels() == 1 and wf.getsampwidth() == 2:
+                def read_pcm16(start, count):
+                    if wf.tell() != start:
+                        wf.setpos(start)
+                    return wf.readframes(count)
+
+                return core_native.call_ad_stream(req, embeddings, _available_frames(wf), read_pcm16)
+
+    # Keep the original downmix/resampling and support pre-streaming libraries.
+    return core_native.call_json_f32x2("pc_classify_ads_json", req, embeddings, load_wav_16k(wav_path))
+
+
 def classify_ads_from_beats(
     beats: list[dict],
     turns: list[dict],
     embeddings: np.ndarray,
     *,
     pcm16k: np.ndarray | None = None,
+    wav_path: Path | str | None = None,
     duration: float = 0.0,
     show_title: str = "",
     sponsors: list[dict] | None = None,
@@ -100,7 +137,12 @@ def classify_ads_from_beats(
     if weights is not None:
         req_obj["weights"] = weights
 
-    parsed = core_native.call_json_f32x2("pc_classify_ads_json", req_obj, emb_arr, pcm16k)
+    if wav_path and pcm16k is not None:
+        raise ValueError("Supply either wav_path or pcm16k")
+    if wav_path:
+        parsed = _classify_wav(req_obj, emb_arr, wav_path)
+    else:
+        parsed = core_native.call_json_f32x2("pc_classify_ads_json", req_obj, emb_arr, pcm16k)
     if not parsed:
         return {
             "dai_probs": np.zeros(0, dtype=np.float32),

@@ -321,8 +321,15 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   }
   .seg-table {
     width: 100%;
-    border-collapse: collapse;
+    border-spacing: 0;
     font-size: 12px;
+  }
+  /* Avoid measuring previous rows on each append when all columns fit. */
+  @media (min-width: 720px) {
+    .seg-table { table-layout: fixed; }
+    .seg-table th:first-child { width: 9%; }
+    .seg-table th:nth-child(2) { width: 20%; }
+    .seg-table th:last-child { width: 15%; }
   }
   .seg-table th, .seg-table td {
     text-align: left;
@@ -636,6 +643,7 @@ function render() {
   const root = document.getElementById("stage-root");
   const q = state.query.trim();
   const ql = q.toLowerCase();
+  let renderMore = render;
 
   if (state.tab === "corrected") {
     const spkChips = Object.keys(DATA.speakers).sort((a, b) => Number(a) - Number(b)).map(id => {
@@ -860,20 +868,6 @@ function render() {
     const filteredSegs = DATA.diarization.segments.filter(s =>
       state.speaker === "all" || String(s[0]) === state.speaker
     );
-    const shownSegs = filteredSegs.slice(0, state.limit);
-    const tableRows = shownSegs.map((s, i) => `
-      <tr>
-        <td class="mono muted">${i + 1}</td>
-        <td><span class="dot spk-${s[0]}"></span> Speaker ${s[0]}</td>
-        <td class="mono">${fmt(s[1])} <span class="muted">(${s[1].toFixed(2)}s)</span></td>
-        <td class="mono">${fmt(s[2])} <span class="muted">(${s[2].toFixed(2)}s)</span></td>
-        <td class="mono">${(s[2] - s[1]).toFixed(2)}s</td>
-      </tr>
-    `).join("");
-
-    const moreBtn = filteredSegs.length > state.limit
-      ? `<button class="load-more" id="load-more">Show more (${shownSegs.length} of ${filteredSegs.length} segments)</button>` : "";
-
     root.innerHTML = `
       <div class="card timeline-wrap">
         <div style="font-weight:600;font-size:12px;margin-bottom:8px;">Speaker Activity Timeline (${fmt(dur)})</div>
@@ -890,12 +884,36 @@ function render() {
         <div class="scroll-pane" style="height:310px;">
           <table class="seg-table">
             <thead><tr><th>#</th><th>Speaker</th><th>Start</th><th>End</th><th>Duration</th></tr></thead>
-            <tbody>${tableRows}</tbody>
+            <tbody></tbody>
           </table>
-          ${moreBtn}
+          <button class="load-more" id="load-more"></button>
         </div>
       </div>
     `;
+
+    // Keep the timeline and scroll pane intact until the tab or speaker changes.
+    const body = root.querySelector(".seg-table tbody");
+    const more = root.querySelector("#load-more");
+    let shown = 0;
+    renderMore = () => {
+      const batch = filteredSegs.slice(shown, state.limit);
+      body.insertAdjacentHTML("beforeend", batch.map(([speaker, start, end], i) => `
+        <tr>
+          <td class="mono muted">${shown + i + 1}</td>
+          <td><span class="dot spk-${esc(speaker)}"></span> Speaker ${esc(speaker)}</td>
+          <td class="mono">${fmt(start)} <span class="muted">(${start.toFixed(2)}s)</span></td>
+          <td class="mono">${fmt(end)} <span class="muted">(${end.toFixed(2)}s)</span></td>
+          <td class="mono">${(end - start).toFixed(2)}s</td>
+        </tr>
+      `).join(""));
+      shown += batch.length;
+      if (shown < filteredSegs.length) {
+        more.textContent = `Show more (${shown} of ${filteredSegs.length} segments)`;
+      } else {
+        more.remove();
+      }
+    };
+    renderMore();
   } else if (state.tab === "transcript") {
     // Group raw words/turns into ~60-second unattributed paragraphs (no speaker labels)
     const blocks = [];
@@ -964,7 +982,7 @@ function render() {
   if (lm) {
     lm.addEventListener("click", () => {
       state.limit += 100;
-      render();
+      renderMore();
     });
   }
   const chSel = document.getElementById("chapter-select");
