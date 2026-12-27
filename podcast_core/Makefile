@@ -6,7 +6,7 @@ native:
 	cargo build --release
 
 wasm:
-	cargo build --release --target wasm32-unknown-unknown
+	cargo build --locked --release --target wasm32-unknown-unknown
 	cp target/wasm32-unknown-unknown/release/podcast_core.wasm ../web/podcast_core.wasm
 
 test:
