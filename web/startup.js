@@ -1,6 +1,6 @@
 import { desktopWithoutHints } from "./asr/desktop.js";
 import { splitAudio } from "./asr/chunks.js";
-import { SAMPLE_RATE } from "./asr/features.js";
+import { SAMPLE_RATE } from "./asr/sample_rate.js";
 import { decodeTo16kMono } from "./audio.js";
 
 const MIB = 1024 * 1024;

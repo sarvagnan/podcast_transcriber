@@ -38,6 +38,10 @@ const assert = require("node:assert/strict");
         });
         await page.goto(base.href);
         assert.equal(await page.evaluate(() => window.crossOriginIsolated), true);
+        const eagerAsr = await page.evaluate(() => performance.getEntriesByType("resource")
+            .map(entry => new URL(entry.name).pathname)
+            .filter(path => /\/asr\/(features|profile)\.js$/.test(path)));
+        assert.deepEqual(eagerAsr, [], "feed startup should skip feature extraction and profiling");
         // Exercise the speech import and WASM bytes with every external request blocked.
         const runtime = await page.evaluate(async () => {
             const { Transcriber } = await import("./asr/asr.js");

@@ -1,4 +1,4 @@
-import { SAMPLE_RATE } from "./asr/features.js";
+import { SAMPLE_RATE } from "./asr/sample_rate.js";
 
 // These channel arrays belong only to this decode. A long stereo recording
 // can otherwise retain two more full-length buffers until the next GC.
