@@ -269,10 +269,12 @@ export function createPlayer(root, onTools, onEdit) {
         }
         position(preview ?? audio.currentTime);
     }
+    let keepReadingPosition = false;
     audio.onloadedmetadata = () => {
         if (Number.isFinite(audio.duration)) duration = audio.duration;
         timeline();
-        sync(true);
+        sync(!keepReadingPosition);
+        keepReadingPosition = false;
     };
     seek.oninput = () => { preview = Number(seek.value); position(preview); };
     seek.onchange = () => {
@@ -600,6 +602,7 @@ export function createPlayer(root, onTools, onEdit) {
                     row = document.createElement('article');
                     row.dataset.turn = index;
                     const ts = document.createElement('button');
+                    ts.disabled = deck.hidden;
                     ts.textContent = clock(w.start);
                     ts.dataset.at = w.start;
                     ts.title = 'Play from ' + ts.textContent;
@@ -636,6 +639,7 @@ export function createPlayer(root, onTools, onEdit) {
         sync();
     }
     reader.onclick = e => {
+        if (!audio.hasAttribute('src')) return;
         const word = e.target.closest(root.classList.contains('editing') ? 'button[data-at]' : '[data-at]');
         if (word && !window.getSelection()?.toString()) {
             following(true);
@@ -719,6 +723,24 @@ export function createPlayer(root, onTools, onEdit) {
         timeline();
         sync();
     }
+    function attachMedia({ src, art }, preservePosition = true) {
+        keepReadingPosition = preservePosition;
+        deck.hidden = btn('play').disabled = list.inert = !src;
+        if (preservePosition) {
+            for (const ts of reader.querySelectorAll('button[data-at]')) ts.disabled = false;
+        }
+        if (src) audio.src = src;
+        else {
+            audio.removeAttribute('src');
+            audio.load();
+        }
+        for (const image of root.querySelectorAll('.art img')) {
+            image.hidden = !art;
+            image.onerror = () => { image.hidden = true; };
+            if (art) image.src = art;
+            else image.removeAttribute('src');
+        }
+    }
     function load(data) {
         if (onEdit) btn('edit').hidden = true;
         audio.pause();
@@ -731,13 +753,7 @@ export function createPlayer(root, onTools, onEdit) {
         searchState = null;
         matches.hidden = true;
         hits = [];
-        audio.src = data.src;
-        for (const image of root.querySelectorAll('.art img')) {
-            image.hidden = !data.art;
-            image.onerror = () => { image.hidden = true; };
-            if (data.art) image.src = data.art;
-            else image.removeAttribute('src');
-        }
+        attachMedia(data, false);
         $('h1').textContent = data.title;
         document.title = data.title + ' · Podcast Transcriber';
         $('.meta').replaceChildren();
@@ -757,7 +773,7 @@ export function createPlayer(root, onTools, onEdit) {
         sync(true);
     }
     return {
-        load, transcript, setChapters, status, replacePassage,
+        load, attachMedia, transcript, setChapters, status, replacePassage,
         renameChapter(start, title) {
             const item = chapters.find(c => c.start === start);
             if (!item) return;
