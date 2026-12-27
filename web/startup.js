@@ -38,8 +38,8 @@ export function sameOpening({ pcm, segments }, longer) {
     return true;
 }
 
-// WebKit can reject a single read above 100 MiB even when the bytes are
-// accessible. Web Audio still needs one contiguous buffer for the decode.
+// WebKit reports a page error for reads above 100 MiB even if we catch the
+// rejection. Keep each read bounded and assemble one buffer for Web Audio.
 async function readInSlices(file) {
     const bytes = new Uint8Array(file.size);
     const step = 8 * MIB;
@@ -58,13 +58,7 @@ export async function prepareAudio(file, {
     load, show, language = null, prefetch, decoderSlots, browser = globalThis.navigator, decode = decodeTo16kMono,
 }) {
     async function read(blob) {
-        let buffer;
-        try {
-            buffer = await blob.arrayBuffer();
-        } catch (error) {
-            if (blob !== file || file.size <= 100 * MIB || error?.name !== "NotReadableError") throw error;
-            buffer = await readInSlices(file);
-        }
+        const buffer = blob.size > 100 * MIB ? await readInSlices(blob) : await blob.arrayBuffer();
         return decode(buffer, { shared: blob === file });
     }
 
