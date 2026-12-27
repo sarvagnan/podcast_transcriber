@@ -116,6 +116,35 @@ def fmt(seconds):
     return f"{h:d}:{m:02d}:{s:02d}"
 
 
+def _matches_plain_transcript(words, text):
+    """Recognize unchanged JSON words with the Rust core's default space separator."""
+    if type(words) is not list or type(text) is not str or not text:
+        return False
+    numbers = (float, int)
+    parts = []
+    try:
+        for word in words:
+            # Requiring exactly these three fields excludes 'before' and other metadata.
+            if type(word) is not dict or len(word) != 3:
+                return False
+            token, start, end = word["text"], word["start"], word["end"]
+            if type(token) is not str or not token:
+                return False
+            if type(start) not in numbers or type(end) not in numbers:
+                return False
+            # Reject nonfinite times and integers outside the exact range of f64.
+            if not 0.0 <= start <= end <= 2.0**53:
+                return False
+            parts.append(token)
+        if " ".join(parts) != text:
+            return False
+        # Exact equality lets one check cover both the tokens and the raw text.
+        text.encode("utf-8")
+    except (KeyError, UnicodeEncodeError):
+        return False
+    return True
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("transcript", help="transcribe.py output")
@@ -139,7 +168,10 @@ def main():
     )
     frame = diarization["frame_seconds"]
 
-    words = restore_text(transcript["words"], transcript.get("text"))
+    words, text = transcript["words"], transcript.get("text")
+    plain = _matches_plain_transcript(words, text)
+    if not plain:
+        words = restore_text(words, text)
     regions = stalls(words, probs, frame)
     metadata = {"smoothing": args.smoothing}
     if regions:
@@ -178,7 +210,11 @@ def main():
     for turn in turns:
         if turn["speaker"] == UNKNOWN:
             turn["speaker_name"] = "Unknown speaker"
-        turn["text"] = words_text(turn["words"])
+        turn["text"] = (
+            " ".join(w["text"] for w in turn["words"])
+            if plain
+            else words_text(turn["words"])
+        )
 
     with open(args.out, "w") as f:
         json.dump({"turns": turns, **metadata}, f, indent=1)
