@@ -38,11 +38,31 @@ export function sameOpening({ pcm, segments }, longer) {
     return true;
 }
 
+// WebKit reports a page error for reads above 100 MiB even if we catch the
+// rejection. Keep each read bounded and assemble one buffer for Web Audio.
+async function readInSlices(file) {
+    const bytes = new Uint8Array(file.size);
+    const step = 8 * MIB;
+    for (let start = 0; start < file.size; start += step) {
+        const end = Math.min(start + step, file.size);
+        const part = await file.slice(start, end).arrayBuffer();
+        if (part.byteLength !== end - start) {
+            throw new DOMException("Incomplete audio read", "NotReadableError");
+        }
+        bytes.set(new Uint8Array(part), start);
+    }
+    return bytes.buffer;
+}
+
 export async function prepareAudio(file, {
     load, show, language = null, prefetch, decoderSlots, id3Bytes = 0,
     browser = globalThis.navigator, decode = decodeTo16kMono,
 }) {
-    const read = async blob => decode(await blob.arrayBuffer(), { shared: blob === file });
+    async function read(blob) {
+        const buffer = blob.size > 100 * MIB ? await readInSlices(blob) : await blob.arrayBuffer();
+        return decode(buffer, { shared: blob === file });
+    }
+
     if (!canPreview(file, browser)) return { dec: await read(file) };
 
     const prefix = bytes => read(file.slice(0, bytes)).catch(() => null);

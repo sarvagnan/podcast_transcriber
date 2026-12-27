@@ -31,7 +31,7 @@ test("missing browser hints permit bounded previews on capable non-touch desktop
 test("unknown memory limits an extended preview to 12 MiB", async () => {
     const sizes = [];
     const file = {
-        ...mp3, size: 150 * 1024 ** 2,
+        ...mp3, size: 96 * 1024 ** 2,
         arrayBuffer: () => setImmediate("full"),
         slice(start, end) {
             sizes.push(end / 1024 ** 2);
@@ -45,6 +45,102 @@ test("unknown memory limits an extended preview to 12 MiB", async () => {
     await early;
     assert.equal(dec.pcm, "full");
     assert.deepEqual(sizes, [2, 12]);
+});
+
+const MiB = 1024 ** 2;
+const readLimit = 100 * MiB;
+const unreadable = () => new DOMException("Failed to read recording", "NotReadableError");
+
+test("large recordings use sequential reads from the start and keep preview reads separate", async () => {
+    const size = 128 * MiB + 1;
+    const previews = [];
+    let offset = 0, decodes = 0;
+    const file = {
+        ...mp3, size,
+        arrayBuffer() { assert.fail("whole read would emit a WebKit page error"); },
+        slice(start, end) {
+            if (start === 0 && end !== 8 * MiB) {
+                return { arrayBuffer: async () => new ArrayBuffer(end) };
+            }
+            assert.equal(start, offset);
+            assert.equal(end, Math.min(start + 8 * MiB, size));
+            return { async arrayBuffer() {
+                await setImmediate();
+                offset = end;
+                return new Uint8Array(end - start).fill(start / (8 * MiB) + 1).buffer;
+            } };
+        },
+    };
+    const { dec, early } = await prepareAudio(file, {
+        browser: desktop,
+        load: async () => ({ transcriber: { transcribe: async () => [] } }),
+        decode(buffer, { shared }) {
+            if (!shared) {
+                previews.push(buffer.byteLength / MiB);
+                return { pcm: new Float32Array() };
+            }
+            decodes++;
+            assert.ok(buffer instanceof ArrayBuffer);
+            assert.equal(buffer.byteLength, size);
+            const bytes = new Uint8Array(buffer);
+            for (let i = 0; i < size; i += 8 * MiB) {
+                const expected = i / (8 * MiB) + 1;
+                assert.equal(bytes[i], expected);
+                assert.equal(bytes[Math.min(i + 8 * MiB, size) - 1], expected);
+            }
+            return "audio";
+        },
+    });
+    await early;
+    assert.deepEqual(previews, [2, 20]);
+    assert.equal(offset, size);
+    assert.equal(decodes, 1);
+    assert.equal(dec, "audio");
+});
+
+test("direct reads through 100 MiB preserve read and decoder failures", async () => {
+    for (const [size, error, decodeFails] of [
+        [readLimit, unreadable(), false],
+        [1024, new DOMException("Denied", "SecurityError"), false],
+        [readLimit, unreadable(), true],
+    ]) {
+        let decodes = 0;
+        const file = {
+            size,
+            async arrayBuffer() {
+                if (!decodeFails) throw error;
+                return new ArrayBuffer(1);
+            },
+            slice() { assert.fail("unexpected retry"); },
+        };
+        await assert.rejects(prepareAudio(file, {
+            browser: {},
+            decode() { decodes++; return Promise.reject(error); },
+        }), e => e === error);
+        assert.equal(decodes, Number(decodeFails));
+    }
+});
+
+test("failed or truncated slices stop the read before decoding", async () => {
+    for (const truncated of [false, true]) {
+        const failure = unreadable();
+        let reads = 0;
+        const file = {
+            size: readLimit + 1,
+            arrayBuffer() { assert.fail("unexpected whole read"); },
+            slice(start, end) {
+                return { async arrayBuffer() {
+                    if (++reads === 1) return new ArrayBuffer(end - start);
+                    if (!truncated) throw failure;
+                    return new ArrayBuffer(end - start - 1);
+                } };
+            },
+        };
+        await assert.rejects(prepareAudio(file, {
+            browser: {}, decode() { assert.fail("partial audio reached decoder"); },
+        }), truncated ? /incomplete/i : e => e === failure);
+        assert.equal(reads, 2);
+    }
 });
 
 const rate = 16000;
@@ -287,7 +383,7 @@ test("model failures reach normal error handling even when they precede audio de
 });
 
 test("the extended decode continues the same timeline without repeating the first chunk", async () => {
-    for (const size of [48, 150]) {
+    for (const size of [48, 96]) {
         const { pending, prefix, full, extended, events } = scenario({ size: size * 1024 ** 2 });
         prefix.resolve();
         await setImmediate();
@@ -408,7 +504,7 @@ test("staged setup failure skips the large decode and early decode failure dispo
 });
 
 test("smaller files and desktops with memory hints keep parallel decoding", async () => {
-    for (const [browser, size] of [[noHints, 64 * 1024 ** 2 - 1], [desktop, 128 * 1024 ** 2]]) {
+    for (const [browser, size] of [[noHints, 64 * 1024 ** 2 - 1], [desktop, 96 * 1024 ** 2]]) {
         const model = Promise.withResolvers();
         const { events, prefix, full, pending } = scenario({ browser, size, model: model.promise });
         prefix.resolve();
