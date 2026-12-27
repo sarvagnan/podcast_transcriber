@@ -1,27 +1,13 @@
 // Shared synchronous Rust/WASM bridge for Podcast Transcriber
 // (source: podcast_core/src/, compiled to web/podcast_core.wasm).
 
+import { loadCore } from "./core_instance.js";
+export { readAssetBytes } from "./core_instance.js";
+
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
-export async function readAssetBytes(url) {
-    const resolved = url instanceof URL ? url : new URL(url, import.meta.url);
-    if (resolved.protocol === "file:") {
-        const { readFile } = await import("node:fs/promises");
-        return new Uint8Array(await readFile(resolved));
-    }
-    const resp = await fetch(resolved);
-    if (!resp.ok) throw new Error(`Failed to fetch ${resolved} (${resp.status})`);
-    return new Uint8Array(await resp.arrayBuffer());
-}
-
-const wasmBytes = await readAssetBytes(new URL("./podcast_core.wasm", import.meta.url));
-// The current binary has no imports. Cached preview builds that required
-// this import still accept raw PCM and never call it with a non-null pointer.
-const { instance } = await WebAssembly.instantiate(wasmBytes, {
-    env: { pc_read_pcm() { throw new Error("Unexpected PCM callback"); } },
-});
-export const core = instance.exports;
+export const core = await loadCore();
 
 function allocUtf8(text) {
     const bytes = encoder.encode(text);

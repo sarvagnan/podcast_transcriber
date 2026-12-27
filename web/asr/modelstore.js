@@ -1,7 +1,7 @@
 // Adapted for Podcast Transcriber from rjwittams/earshot (Apache-2.0). See LICENSE.
 // Model files on this device: which files a model needs here, where they are stored, and fetching them.
 // No ONNX Runtime here, so the page can ask what's stored without loading it.
-export const LANGUAGES = ["ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh"];
+export { LANGUAGES } from "./languages.js";
 export const CACHE_NAME = "cohere-transcribe-web-v1";
 /** The key the voice model is stored under on this device (a new file needs a new key). */
 export const VOICE_KEY = "wespeaker-resnet34-LM";
