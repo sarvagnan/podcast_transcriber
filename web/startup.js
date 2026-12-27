@@ -39,13 +39,17 @@ export function sameOpening({ pcm, segments }, longer) {
 }
 
 export async function prepareAudio(file, {
-    load, show, language = null, prefetch, decoderSlots, browser = globalThis.navigator, decode = decodeTo16kMono,
+    load, show, language = null, prefetch, decoderSlots, id3Bytes = 0,
+    browser = globalThis.navigator, decode = decodeTo16kMono,
 }) {
     const read = async blob => decode(await blob.arrayBuffer(), { shared: blob === file });
     if (!canPreview(file, browser)) return { dec: await read(file) };
 
     const prefix = bytes => read(file.slice(0, bytes)).catch(() => null);
-    const first = prefix(PREFIX_BYTES);
+    // Large covers can fill the entire opening. Only enlarge the slice when
+    // it will reach past the tag, keeping byte zero for decoder alignment.
+    const largeTag = id3Bytes >= PREFIX_BYTES && id3Bytes < 4 * MIB;
+    const first = prefix(largeTag ? 4 * MIB : PREFIX_BYTES);
     // On large recordings Web Audio can allocate several GiB while Nano
     // initializes its WASM heap. Start both the model and the small preview
     // immediately, then let the full decode overlap inference, not setup.

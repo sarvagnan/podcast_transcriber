@@ -3,9 +3,11 @@
 import argparse
 import base64
 import difflib
+import hashlib
 import json
 import re
 import subprocess
+import tempfile
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 
@@ -17,6 +19,7 @@ else:
     from published_chapters import published_chapters
 
 WEB = Path(__file__).resolve().parents[1] / "web"
+INLINE_OPTIONS = ["-vn", "-map_metadata", "-1", "-ac", "1", "-ar", "24000", "-b:a", "40k", "-f", "mp3", "-"]
 
 
 def _edited_tokens(words, original, text):
@@ -41,10 +44,31 @@ def _edited_tokens(words, original, text):
     return tokens + text[cursor:].split()
 
 
-def timed_words(turn):
+def _plain_json_text(words, text):
+    """Join only plain text/start/end records straight from json.loads."""
+    if type(words) is not list or type(text) is not str:
+        return None
+    try:
+        # Three known keys exclude both custom separators and extra metadata.
+        # Stay within the exact integer range of a double, excluding NaN and infinity.
+        parts = [w["text"] for w in words if type(w) is dict and len(w) == 3
+                 and 0.0 <= w["start"] <= w["end"] <= 2.0**53]
+        if len(parts) == len(words):
+            raw = " ".join(parts)
+            # Reject lone surrogates just like the JSON bridge.
+            raw.encode("utf-8")
+            text.encode("utf-8")
+            return raw
+    except (KeyError, TypeError, OverflowError, UnicodeEncodeError):
+        pass
+    return None
+
+
+def timed_words(turn, *, from_json=False):
     """Retain corrected spelling, aligning only changed runs to their original times."""
     words = turn["words"]
-    raw = words_text(words)
+    plain = _plain_json_text(words, turn.get("text")) if from_json else None
+    raw = plain if plain is not None else words_text(words)
     if raw == turn["text"]:
         return [{k: w[k] for k in ("text", "start", "before") if k in w} for w in words]
     text = _edited_tokens(words, raw, turn["text"])
@@ -59,6 +83,9 @@ def timed_words(turn):
             end = words[j - 1]["end"] if j > i else start
             for k in range(a, b):
                 result.append({"text": text[k], "start": round(start + (k-a)*(end-start)/(b-a), 3)})
+    # The alignment emits exactly these tokens, with no explicit separators.
+    if plain is not None and " ".join(text) == turn["text"]:
+        return result
     return restore_text(result, turn["text"])
 
 
@@ -80,12 +107,60 @@ def episode_data(source, *, embedded_chapters=None):
         "title": title, "number": number, "show": info["show"]["title"],
         "date": parsedate_to_datetime(ep["pub_date"]).strftime("%b %-d, %Y") if ep.get("pub_date") else "",
         "notes": ep.get("show_notes", ""), "duration": duration,
-        "turns": [{"speaker": t["speaker"], "speaker_name": t.get("speaker_name"), "words": timed_words(t),
+        "turns": [{"speaker": t["speaker"], "speaker_name": t.get("speaker_name"),
+                   "words": timed_words(t, from_json=True),
                    "start": t["start"], "end": t["end"], "is_ad": bool(t.get("is_ad"))}
                   for t in data["turns"]],
         "chapters": [{k: c.get(k) for k in ("startTime", "endTime", "title", "summary", "is_ad", "ad_sponsor", "ad_type")}
                      for c in chapters],
     }
+
+
+def _audio_digest(audio):
+    with audio.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").digest()
+
+
+def _inline_mp3(audio, output, ffmpeg):
+    """Keep one checksummed transcode per run, outside the standalone export."""
+    cache = audio.parent / "base" / ".inline-audio"
+    command = ffmpeg + INLINE_OPTIONS
+    if cache.parent.resolve().is_relative_to(output.resolve()):
+        return subprocess.check_output(command)
+    try:
+        version = subprocess.check_output(["ffmpeg", "-version"])
+        source_digest = _audio_digest(audio)
+    except (OSError, subprocess.CalledProcessError):
+        return subprocess.check_output(command)
+
+    # Bind the payload to the original bytes, encoding options and FFmpeg build.
+    key = source_digest + json.dumps(INLINE_OPTIONS).encode() + version
+
+    def checksum(mp3):
+        return hashlib.sha256(key + hashlib.sha256(mp3).digest()).digest()
+
+    try:
+        with cache.open("rb") as stream:
+            expected = stream.read(hashlib.sha256().digest_size)
+            mp3 = stream.read()
+        if mp3 and checksum(mp3) == expected:
+            return mp3
+    except OSError:
+        pass
+
+    mp3 = subprocess.check_output(command)
+    try:
+        # Do not cache an encode if the input changed while FFmpeg was running.
+        if mp3 and _audio_digest(audio) == source_digest:
+            with tempfile.TemporaryDirectory(dir=cache.parent) as staging:
+                pending = Path(staging) / cache.name
+                with pending.open("wb") as stream:
+                    stream.write(checksum(mp3))
+                    stream.write(mp3)
+                pending.replace(cache)
+    except OSError:
+        pass  # A read-only run directory can still produce a player.
+    return mp3
 
 
 def build(source, output, inline_audio=False):
@@ -97,8 +172,7 @@ def build(source, output, inline_audio=False):
     # Drop ID3 tags, which can include private feed URLs, and extract only cover art.
     if inline_audio:
         # Generatedpages doesn't serve byte ranges. A data URL lets the player seek locally.
-        mp3 = subprocess.check_output(ffmpeg + ["-vn", "-map_metadata", "-1", "-ac", "1", "-ar", "24000",
-                                                "-b:a", "40k", "-f", "mp3", "-"])
+        mp3 = _inline_mp3(audio, output, ffmpeg)
         src = "data:audio/mpeg;base64," + base64.b64encode(mp3).decode("ascii")
     else:
         src = "episode.mp3"
@@ -125,7 +199,14 @@ def build(source, output, inline_audio=False):
 <script type="module">
 {(WEB / 'player.js').read_text()}
 {(WEB / 'compact_reader.js').read_text()}
-createPlayer(document.getElementById('player'), null, null, compactReader).load({encoded});
+const episode = {encoded};
+const root = document.getElementById('player');
+const player = createPlayer(root, null, null, compactReader);
+// Keep the initial playback buffer unless the listener opts into saving data.
+if (episode.src === 'episode.mp3' && /^https?:$/.test(location.protocol) && navigator.connection?.saveData) {{
+    root.querySelector('audio').preload = 'metadata';
+}}
+player.load(episode);
 </script></body></html>"""
     (output / "index.html").write_text(html)
 

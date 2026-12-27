@@ -322,10 +322,11 @@ export class Diarizer {
         const validMelFrames = Math.floor(audio.length / HOP_SAMPLES);
         if (validMelFrames < 2) throw new Error("audio too short");
         const numEmbeds = Math.ceil(validMelFrames / SUBSAMPLING);
-        // Browsers without memory hints can have large Web Audio allocations.
-        // Feed the recurrent model on demand. Transcript-first still prepares
-        // every block while Nano is running, before waiting for the GPU.
-        const stream = navigator.deviceMemory == null && navigator.userAgentData?.mobile == null && !gpuReady;
+        // Keep short recordings on their existing schedule. At the 15-minute
+        // speech overlap threshold, bound embedding storage on all browsers.
+        // Transcript-first still prepares every block while Nano owns the GPU.
+        const noHints = navigator.deviceMemory == null && navigator.userAgentData?.mobile == null;
+        const stream = !gpuReady && (noHints || audio.length >= 900 * SAMPLE_RATE);
         const embedBlock = 8000 / SUBSAMPLING;
         const span = stream ? CHUNK_LENGTH + CHUNK_RIGHT_CTX : numEmbeds;
         const readEmbeds = embeddingWindow(numEmbeds, D_MODEL, embedBlock, span, async (first, target) => {
@@ -357,6 +358,9 @@ export class Diarizer {
         // Chunked encoding with AOSC speaker cache
         const totalChunks = Math.ceil(numEmbeds / CHUNK_LENGTH);
         const shared = streamScores && globalThis.crossOriginIsolated && typeof SharedArrayBuffer !== "undefined";
+        // A worker retry can renumber speakers. Identify the pass across
+        // structured clones of its shared score buffer, including the final result.
+        const scoreStream = shared ? globalThis.crypto?.randomUUID?.() : undefined;
         const count = validMelFrames * NUM_SPEAKERS;
         const allProbs = shared
             ? new Float32Array(new SharedArrayBuffer(count * Float32Array.BYTES_PER_ELEMENT))
@@ -415,7 +419,7 @@ export class Diarizer {
             // context or copy an increasingly long recording on each step.
             const frames = outBase + copyFrames;
             const scores = shared && ci + 1 < totalChunks
-                ? { frames, probs: allProbs.subarray(0, frames * NUM_SPEAKERS) } : undefined;
+                ? { frames, probs: allProbs.subarray(0, frames * NUM_SPEAKERS), scoreStream } : undefined;
             onProgress?.(`Separating speakers · ${ci + 1}/${totalChunks}`, stream ? progress : 0.3 + 0.7 * progress, scores);
         }
 
@@ -457,6 +461,7 @@ export class Diarizer {
             },
             frames: validMelFrames,
             probs: allProbs,
+            scoreStream,
             segments,
             talkTime,
         };
