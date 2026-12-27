@@ -75,6 +75,16 @@ test("a pair that finishes early drains the other staging buffer exactly once", 
     assert.equal(pending.size, 0);
 });
 
+test("a reused pair resets EOS and keeps decoding whichever slot is still active", async () => {
+    const rows = [[3, 4], [0, 5], [0, 6], [0, 7], [0, 3]];
+    const { g, writes, pending } = simulate(rows);
+    assert.deepEqual(await g.decode([8, 9]), [[], [4, 5, 6, 7]]);
+    for (const row of rows) row.reverse();
+    assert.deepEqual(await g.decode([8, 9]), [[4, 5, 6, 7], []]);
+    assert.deepEqual(writes[3], [0, 2, 0, 3, 0, 2, 0, 3]);
+    assert.equal(pending.size, 0);
+});
+
 test("one chunk keeps flat results and incremental token callbacks", async () => {
     const { g } = simulate([[4], [5], [6], [3]]);
     const partial = [];
@@ -159,6 +169,9 @@ test("subgroup projections share pipelines by input width but bind independent o
     const fast = GpuDecoder.plan(device, cfg, weights, 32, 2, true);
     const ops = fast.ops.filter(op => op?.[0].constants.WORDS);
     assert.equal(new Set(ops.map(([pipe]) => pipe)).size, 2);
+    for (const [pipe] of ops) {
+        assert.match(pipe.module.code, /if \(SLOTS >= 2u && states\[slot\]\.done != 0u\) \{ continue; \}/);
+    }
     assert.deepEqual(ops.map(([pipe, bindings]) => [pipe.constants.WORDS, bindings[5].data[0]]), [
         [128, 2048], [128, 1024], [128, 2048], [128, 1024],
         [128, 6144], [384, 1024], [128, 16384],
