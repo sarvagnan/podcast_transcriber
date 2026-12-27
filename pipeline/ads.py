@@ -954,13 +954,12 @@ def detect_ads(
         raw_turns = [{k: v for k, v in t.items() if k != "speaker_name"} for t in turns]
         beats = chapterize.build_segments(raw_turns, target_words=45)
         emb = chapterize.embed_segments_bge(beats, model_id=embed_model) if beats else np.zeros((0, 384), dtype=np.float32)
-        pcm = ad_classifier.load_wav_16k(wav_path)
         show_title = str(((context or {}).get("show") or {}).get("title") or "")
         cls = ad_classifier.classify_ads_from_beats(
             beats,
             turns,
             emb,
-            pcm16k=pcm,
+            wav_path=wav_path,
             duration=duration,
             show_title=show_title,
             sponsors=sponsors,
