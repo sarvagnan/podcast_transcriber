@@ -321,20 +321,33 @@ def _compute_audio_loudness_outliers(wav_path: Path | None) -> list[tuple[float,
             sr = wf.getframerate()
             n_ch = wf.getnchannels()
             sw = wf.getsampwidth()
-            if sw != 2 or sr <= 0:
+            if sw != 2 or sr <= 0 or wf.getnframes() < 30 * sr:
                 return []
-            raw = wf.readframes(wf.getnframes())
-    except Exception:
+            # Target 256 KiB of PCM per read, with at least one whole second.
+            samples_per_sec = sr * n_ch
+            batch_sec = max(1, (128 * 1024) // samples_per_sec)
+            powers = []
+            while True:
+                raw = wf.readframes(batch_sec * sr)
+                # A truncated file can end mid-frame even when the header claims more.
+                seconds = len(raw) // (sw * samples_per_sec)
+                if not seconds:
+                    break
+                pcm = np.frombuffer(raw, dtype=np.int16, count=seconds * samples_per_sec)
+                samples = np.multiply(pcm, 1.0 / 32768.0, dtype=np.float32)
+                if n_ch > 1:
+                    samples = samples.reshape(-1, n_ch).mean(axis=1)
+                np.square(samples, out=samples)
+                powers.append(samples.reshape(seconds, sr).mean(axis=1))
+                if seconds < batch_sec:
+                    break
+    except (OSError, EOFError, wave.Error, RuntimeError):
         return []
 
-    samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
-    if n_ch > 1:
-        samples = samples.reshape(-1, n_ch).mean(axis=1)
-    n_sec = len(samples) // sr
+    n_sec = sum(map(len, powers))
     if n_sec < 30:
         return []
-    frames = samples[: n_sec * sr].reshape(n_sec, sr)
-    rms = np.sqrt(np.mean(frames * frames, axis=1) + 1e-10)
+    rms = np.sqrt(np.concatenate(powers) + 1e-10)
     db = 20.0 * np.log10(rms)
     # Episode speech baseline (median of active seconds above -45 dBFS)
     active = db[db > -45.0]
