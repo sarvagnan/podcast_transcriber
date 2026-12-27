@@ -57,11 +57,11 @@ export function setupDetails({ state, player, quickEdit, playClipAt, showTranscr
         card.hidden = false;
     }
 
-    function renderSpeakersAndTranscript({ namesOnly = false } = {}) {
+    function renderSpeakersAndTranscript({ namesOnly = false, keepTranscript = false } = {}) {
         if (!state.combined) return;
         $("diagnostics").hidden = false;
         if (namesOnly) player.setSpeakerNames(state.speakerMap);
-        else showTranscript();
+        else if (!keepTranscript) showTranscript();
         const spIds = [...new Set(state.combined.turns.map((t) => t.speaker))].sort((a, b) => a - b);
         const spContainer = $("speakers-list");
         spContainer.innerHTML = "";

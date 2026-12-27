@@ -8,6 +8,20 @@ The versioned files in `web/runtime/` ship with the player. To reproduce them, r
 
 For an upgrade, update the source versions and digests, the paths in `web/asr/ort.js` and `web/runtimes.js`, and the [notices](third-party.md). Match the WebLLM model library to the selected model in its prebuilt configuration. Remove obsolete version directories and test both server mounts before pushing.
 
+## Rebuild the shared browser core
+
+The browser loads `web/podcast_core.wasm` directly. When two branches change the binary, merge the Rust sources and Cargo files first, then rebuild once from the combined tree. Choosing either prebuilt file can silently discard changes even when the exports match.
+
+Install the `wasm32-unknown-unknown` target and cache the locked dependencies before running this offline build from the repository root.
+
+```sh
+(cd podcast_core && cargo build --locked --offline -j1 --release --target wasm32-unknown-unknown) &&
+    cp podcast_core/target/wasm32-unknown-unknown/release/podcast_core.wasm web/ &&
+    node --test --test-concurrency=1 tests/*.test.mjs
+```
+
+To verify a checked-in binary, use the same Rust toolchain as the builder and replace `cp` with `cmp podcast_core/target/wasm32-unknown-unknown/release/podcast_core.wasm web/podcast_core.wasm`. Review size changes before increasing the 480 KiB gzip budget in `tests/core-wasm.test.mjs`. This estimate covers compressed payload bytes only. Local servers may send the full uncompressed file.
+
 ## Automated checks
 
 Use Python 3.12 or later with [uv](https://docs.astral.sh/uv/) and a current Node.js release (22.18 or later). Run these commands from the repository root.

@@ -1,5 +1,5 @@
 // Adapted for Podcast Transcriber from rjwittams/earshot (Apache-2.0). See LICENSE.
-import { SAMPLE_RATE } from "./features.js";
+import { SAMPLE_RATE } from "./sample_rate.js";
 
 const CHUNK_S = 35, OVERLAP_S = 5, ENERGY_WIN = 1600;
 /** Split long audio at the quietest 0.1 s window in the last 5 s of each 35 s chunk (as transformers does). */

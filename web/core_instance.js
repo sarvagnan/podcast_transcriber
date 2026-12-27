@@ -16,7 +16,9 @@ async function instantiate() {
     const bytes = await readAssetBytes("./podcast_core.wasm", {
         signal: AbortSignal.timeout(45000), cache: retry ? "reload" : "default",
     });
-    const { instance } = await WebAssembly.instantiate(bytes, {});
+    const { instance } = await WebAssembly.instantiate(bytes, {
+        env: { pc_read_pcm() { throw new Error("Unexpected PCM callback"); } },
+    });
     if (!instance.exports.pc_words_text_json) throw new Error("Incompatible podcast core.");
     return instance.exports;
 }

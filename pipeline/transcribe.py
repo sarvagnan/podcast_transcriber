@@ -104,12 +104,15 @@ def _prepare_wav(audio_path: str, limit_seconds: float | None) -> tuple[str, flo
     if limit_seconds is None or limit_seconds >= info.duration:
         return audio_path, float(info.duration), None
 
-    waveform, sample_rate = sf.read(audio_path, dtype="int16")
-    waveform = waveform[: int(limit_seconds * sample_rate)]
-    tf = tempfile.NamedTemporaryFile(prefix="pod-tr-", suffix=".wav", delete=False)
-    tf.close()
-    tmp_wav = Path(tf.name)
-    sf.write(str(tmp_wav), waveform, sample_rate, subtype="PCM_16")
+    stop = int(limit_seconds * info.samplerate)
+    waveform, sample_rate = sf.read(audio_path, stop=stop, dtype="int16")
+    with tempfile.NamedTemporaryFile(prefix="pod-tr-", suffix=".wav", delete=False) as tf:
+        tmp_wav = Path(tf.name)
+    try:
+        sf.write(str(tmp_wav), waveform, sample_rate, subtype="PCM_16")
+    except BaseException:
+        tmp_wav.unlink(missing_ok=True)
+        raise
     return str(tmp_wav), len(waveform) / sample_rate, tmp_wav
 
 

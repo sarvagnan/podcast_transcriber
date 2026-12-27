@@ -7,9 +7,8 @@ import { prepareAudio, prepareSelectedModel, sameOpening } from "./startup.js";
 import { setupFeed, dateLabel } from "./feed.js";
 import { canOverlapSpeech, desktopWithoutHints } from "./asr/desktop.js";
 import { playFileClip } from "./audio.js";
-import { LANGUAGES } from "./asr/languages.js";
-import { profileAsr, profileSpeechOverlap } from "./asr/profile.js";
 import { benchmarkReadback, DEFAULT_BATCH, SLOW_BATCH } from "./asr/readback.js";
+import { LANGUAGES } from "./asr/languages.js";
 import { fmtTime, parseRssXml } from "./rss.js";
 
 const DEFAULT_HF_ASR_DIR = "https://huggingface.co/rjwittams/cohere-transcribe-2-nano-onnx-q4/resolve/main/";
@@ -128,16 +127,17 @@ async function loadEpisodeTools(core) {
     return tools;
 }
 
-async function episodeMedia(file) {
-    const [{ cover, chapters }] = await Promise.all([
+async function episodeMedia(file, signal) {
+    const [{ cover, chapters, id3Bytes }] = await Promise.all([
         loadModule("./artwork.js")
             .then(({ embeddedMetadata }) => embeddedMetadata(file)).catch(() => ({ chapters: [] })),
         preparePlayer(),
     ]);
+    signal?.throwIfAborted();
     artworkUrl = cover ? URL.createObjectURL(cover) : null;
     recording = file;
     episodeUrl = URL.createObjectURL(file);
-    return { src: episodeUrl, art: artworkUrl, cover, ...(chapters.length ? { chapters } : {}) };
+    return { src: episodeUrl, art: artworkUrl, cover, id3Bytes, ...(chapters.length ? { chapters } : {}) };
 }
 
 function inputMessage(message) {
@@ -145,54 +145,100 @@ function inputMessage(message) {
     $("input-message").textContent = message;
 }
 
-async function openSaved(slug) {
+function prepareSaved(data) {
+    resetEpisode();
+    state.audioFile = null;
+    state.context = null;
+    $("audio-file").value = "";
+    $("rss-file").value = "";
+    $("audio-label").textContent = "Choose audio";
+    $("rss-label").textContent = "none";
+    showHint(null);
+    state.audioSeconds = data.duration;
+    state.context = { show: { title: data.show }, episode: { title: data.title, show_notes: data.notes } };
+    state.combined = { turns: data.turns };
+    state.speakerMap = new Map(Object.entries(data.speakers || {}).map(([id, info]) => [Number(id), info]));
+    state.ads = data.adReport?.ads || [];
+    state.llmResult = { nativeAdReport: data.adReport };
+    const talkTime = {};
+    for (const turn of data.turns) {
+        if (turn.speaker_name && !state.speakerMap.has(turn.speaker)) {
+            state.speakerMap.set(turn.speaker, { name: turn.speaker_name });
+        }
+        talkTime[turn.speaker] = (talkTime[turn.speaker] || 0) + turn.end - turn.start;
+    }
+    state.diarResult = { talkTime };
+    return { title: data.title, show: data.show, notes: data.notes,
+        date: data.date, number: data.number, duration: data.duration };
+}
+
+let readingWhileLoading;
+function openSaved(slug) {
+    const controller = new AbortController();
+    // A resumed native job releases the studio controls when this returns.
+    // Let it finish on leave, even if a Blob read is still parsing ID3 tags.
+    const cancelled = new Promise(resolve =>
+        controller.signal.addEventListener("abort", () => resolve(), { once: true }));
+    return Promise.race([loadSaved(slug, controller), cancelled]);
+}
+
+async function loadSaved(slug, controller) {
+    const { signal } = controller;
     setBusy(true);
     inputMessage("Opening episode…");
     try {
         const id = encodeURIComponent(slug);
-        const [meta, audio] = await Promise.all([
-            fetch(`/api/episodes/${id}`), fetch(`/samples/${id}/episode.mp3`), preparePlayer(),
-        ]);
-        if (!meta.ok || !audio.ok) throw new Error("Saved episode unavailable. Try generating a transcript.");
-        const [data, file] = await Promise.all([meta.json(), audio.blob()]);
-        resetEpisode();
-        state.audioFile = null;
-        state.context = null;
-        $("audio-file").value = "";
-        $("rss-file").value = "";
-        $("audio-label").textContent = "Choose audio";
-        $("rss-label").textContent = "none";
-        showHint(null);
-        const media = await episodeMedia(file);
-        state.audioSeconds = data.duration;
-        state.context = { show: { title: data.show }, episode: { title: data.title, show_notes: data.notes } };
-        state.combined = { turns: data.turns };
-        state.speakerMap = new Map(Object.entries(data.speakers || {}).map(([id, info]) => [Number(id), info]));
-        state.ads = data.adReport?.ads || [];
-        state.llmResult = { nativeAdReport: data.adReport };
+        async function request(path) {
+            const response = await fetch(path, { signal });
+            if (!response.ok) throw new Error("Saved episode unavailable. Try generating a transcript.");
+            return response;
+        }
+        // Preserve an existing session on download failure. Saved corrections
+        // also need the final chapter base before we show any transcript.
+        const canPreview = !recording && !state.audioFile && !state.context;
+        let editVersion;
+        const transcript = Promise.all([request(`/api/episodes/${id}`), preparePlayer()]).then(async ([response]) => {
+            editVersion = response.headers.get("X-Edit-Version");
+            const data = await response.json();
+            if (canPreview && player.attachMedia && !signal.aborted && !data.edits) {
+                const info = prepareSaved(data);
+                player.load({ ...info, chapters: data.native ? data.chapters : [] });
+                showTranscript();
+                player.status(["Downloading audio for playback…", ...(data.warnings || [])].join(" "));
+                readingWhileLoading = controller;
+                episodePath(slug);
+                openPlayer();
+            }
+            return data;
+        });
+        const audio = request(`/samples/${id}/episode.mp3`).then(response => response.blob());
+        const [data, file] = await Promise.all([transcript, audio]);
+        signal.throwIfAborted();
+        const preview = readingWhileLoading === controller;
+        const info = preview ? null : prepareSaved(data);
+        const media = await episodeMedia(file, signal);
         const published = data.native ? [] : media.chapters ?? [];
         state.chapters = published.length ? published : data.chapters;
         state.chapterSource = published.length ? "embedded"
             : data.method === "local-dp" ? "native" : data.method || "local";
-        const talkTime = {};
-        for (const turn of data.turns) {
-            if (turn.speaker_name && !state.speakerMap.has(turn.speaker)) {
-                state.speakerMap.set(turn.speaker, { name: turn.speaker_name });
-            }
-            talkTime[turn.speaker] = (talkTime[turn.speaker] || 0) + turn.end - turn.start;
-        }
-        state.diarResult = { talkTime };
-        player.load({ ...media, title: data.title, show: data.show, notes: data.notes,
-            date: data.date, number: data.number, duration: data.duration });
-        episodePath(slug);
-        openPlayer();
+        if (preview) player.attachMedia(media);
+        else player.load({ ...media, ...info });
         finishSaved({ edits: data.edits, localId: id, warning: (data.warnings || []).join(" "),
-            parseNotes: !data.native && !media.chapters });
+            parseNotes: !data.native && !media.chapters, version: editVersion, keepTranscript: preview });
+        player.status((data.warnings || []).join(" "));
+        readingWhileLoading = null;
+        if (!preview) {
+            episodePath(slug);
+            openPlayer();
+        }
     } catch (error) {
-        inputMessage(error.message);
-    } finally {
-        setBusy(false);
+        if (signal.aborted) return;
+        controller.abort();
+        if (readingWhileLoading === controller) {
+            player.status("Audio download failed. Use Open episode to try again.");
+        } else inputMessage(error.message);
     }
+    setBusy(false);
 }
 $("open-saved").onclick = () => openSaved($("sample-select").value);
 
@@ -202,6 +248,18 @@ function leavePlayer() {
     $("player").hidden = true;
     $("studio").hidden = false;
     document.title = "Podcast Transcriber · Open episode";
+    if (readingWhileLoading) {
+        readingWhileLoading.abort();
+        readingWhileLoading = null;
+        resetEpisode();
+        state.context = null;
+        setBusy(false);
+        $("sample-controls").open = true;
+        // An on-demand library may still be fetching the selected episode.
+        const open = $("open-saved");
+        (open.hidden ? $("sample-controls").querySelector("summary") : open).focus();
+        return;
+    }
     $("return-player").focus();
 }
 
@@ -234,26 +292,36 @@ function episodeBase() {
     return { combined: state.combined, ads: state.ads, speakerMap, chapters };
 }
 
-function enableEditing(edits, localId, base = episodeBase()) {
-    editSession = { base, localId, history: edits?.history };
+function enableEditing(edits, localId, base = episodeBase(), version) {
+    editSession = { base, localId, history: edits?.history, version };
     if (edits) Object.assign(state, tools.applyEdits(base, edits, state.audioSeconds));
     editSession.saved = tools.draftEpisode(state);
     player.enableEditing();
     panel.exportButton.hidden = false;
 }
 
-function renderEpisode() {
-    panel.renderSpeakersAndTranscript();
+function renderEpisode(options) {
+    panel.renderSpeakersAndTranscript(options);
     renderChapters("No chapters yet. Add one in Edit episode.");
     panel.renderAds();
 }
 
+const conflictMessage = "This episode changed elsewhere. Your draft is still here. Copy your changes before reloading.";
+
 async function persistEdits(changes) {
-    if (!editSession.localId) return recent.save(changes);
-    const response = await fetch(`/api/episodes/${editSession.localId}/edits`, {
-        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(changes),
+    const session = editSession;
+    if (!session.localId) return recent.save(changes);
+    // Quick edits can arrive before a previous save has returned its version.
+    const body = JSON.stringify(changes);
+    session.pending = (session.pending ?? Promise.resolve()).catch(() => {}).then(async () => {
+        const headers = { "Content-Type": "application/json" };
+        if (session.version) headers["X-Edit-Version"] = session.version;
+        const response = await fetch(`/api/episodes/${session.localId}/edits`, { method: "POST", headers, body });
+        if (response.status === 409) throw new Error(conflictMessage);
+        if (!response.ok) throw new Error("Unable to save local edits. Check the local server and try again.");
+        session.version = response.headers.get("X-Edit-Version") || session.version;
     });
-    if (!response.ok) throw new Error("Unable to save local edits. Check the local server and try again.");
+    return session.pending;
 }
 
 function openEditor() {
@@ -283,13 +351,13 @@ $("studio").addEventListener("change", event => {
     const changes = next.serialize();
     editSession.saved = current;
     editSession.history = changes.history;
-    persistEdits(changes).catch(() =>
-        inputMessage("Could not update this saved episode. Export changes before leaving."));
+    persistEdits(changes).catch(error => inputMessage(error.message === conflictMessage
+        ? conflictMessage : "Could not update this saved episode. Export changes before leaving."));
 });
 
 // Audio can open without the editor. A late import must never change a newer
 // episode or resume playback after the listener has returned to the studio.
-async function finishSaved({ edits, localId, warning, parseNotes }) {
+async function finishSaved({ edits, localId, warning, parseNotes, version, keepTranscript }) {
     const src = episodeUrl;
     player.status("Loading transcript tools…");
     try {
@@ -303,8 +371,8 @@ async function finishSaved({ edits, localId, warning, parseNotes }) {
             }
         }
         for (const turn of state.combined.turns) turn.text ??= loaded.wordsText(turn.words);
-        enableEditing(edits, localId);
-        renderEpisode();
+        enableEditing(edits, localId, undefined, version);
+        renderEpisode({ keepTranscript });
         player.status(warning);
     } catch (error) {
         if (src !== episodeUrl) return;
@@ -499,6 +567,14 @@ function playClipAt(startSec, maxDur = 5.0) {
     state.playSrc = src;
 }
 
+function applyChapterTitle(chapter, result) {
+    if (!chapter || typeof result?.title !== "string" || !result.title) return;
+    // Keep a quick edit visible and use the generated title as its undo target.
+    if (beforeQuickEdit.has(chapter)) beforeQuickEdit.set(chapter, result.title);
+    else chapter.title = result.title;
+    chapter.summary = typeof result.summary === "string" ? result.summary : "";
+}
+
 function renderChapters(emptyMessage) {
     const empty = $("enable-chapters").checked ? "Generating chapters…" : "Chapter generation is off.";
     player.setChapters(state.chapters, emptyMessage || empty);
@@ -618,7 +694,7 @@ async function loadNano(asrDir, { autoQ4 = true }, bench, signal) {
     return { transcriber, asrLoadMs: performance.now() - tAsrLoad0 };
 }
 
-async function transcribeAudio(dec, loaded, bench, tTotal0, deferGpu, { prefetch, decoderSlots }, onPartial, language) {
+async function transcribeAudio(dec, loaded, bench, tTotal0, deferGpu, { prefetch, decoderSlots }, onPartial, language, profileAsr) {
     const { transcriber, asrLoadMs, opening } = await loaded;
     try {
         log(`ASR loaded: device=${transcriber.device}, decoder=${transcriber.decoderDevice}, encoder=${transcriber.encoderFile}, source=${transcriber.source} (fetch ${(transcriber.loadMs / 1000).toFixed(1)}s, init ${(transcriber.initMs / 1000).toFixed(1)}s)`);
@@ -773,14 +849,14 @@ async function runPipeline(cover = "", { id = null, optimizeStep = false, autoDi
         let dirs = selection?.dirs;
         const modelDirs = () => dirs ??= resolveModelDirs();
         const language = $("speech-language").value;
-        const ready = loadEpisodeTools(selection?.core);
+        const core = selection?.core ?? loadCore();
         const [prepared] = await Promise.all([prepareAudio(state.audioFile, {
+            id3Bytes: media.id3Bytes,
             language: language === "auto" ? null : language,
             prefetch: asrOptions.prefetch,
             decoderSlots: asrOptions.decoderSlots,
             load: async () => {
-                // Keep ownership with the selection until the processing tools are usable.
-                await ready;
+                await core;
                 return selection?.take() ?? loadNano((await modelDirs()).asrDir, asrOptions, bench);
             },
             show: result => {
@@ -791,7 +867,7 @@ async function runPipeline(cover = "", { id = null, optimizeStep = false, autoDi
                 player.append(result);
                 player.status("Opening transcript · Decoding the rest of the episode…");
             },
-        }), ready]);
+        }), loadEpisodeTools(core)]);
         pendingNano = prepared.early;
         const dec = prepared.dec;
         state.audioBuffer16k = dec.pcm;
@@ -802,7 +878,7 @@ async function runPipeline(cover = "", { id = null, optimizeStep = false, autoDi
         log(`Decoded ${fmtTime(dec.duration)} (${dec.pcm.length.toLocaleString()} samples) in ${(dec.ms / 1000).toFixed(2)}s`);
 
         const {
-            chaptersFromNotes, combineTranscript, speechPrefix, speakerStalls, UNKNOWN, runSpeechTasks,
+            chaptersFromNotes, combineTranscript, prefixTranscript, speechPrefix, speakerStalls, UNKNOWN, runSpeechTasks,
             buildChapterTitlePrompts, embedBeatsInBrowser, segmentChaptersFromBeats, startChapterEmbeddings,
             classifyAdsFromBeats, maskDaiTurnsForSpeakerId, adsFromPublishedChapters,
             extractShowNotesSponsors, tagTurnsAndChaptersWithAds, runLlmTasksInBrowser, editHistory, draftEpisode,
@@ -818,6 +894,7 @@ async function runPipeline(cover = "", { id = null, optimizeStep = false, autoDi
         const chapterAds = !!state.chapterSource;
         const wantEmbeddings = wantChapters || wantSpeakerId || (wantAds && !chapterAds);
         const modelId = $("llm-model").value;
+        let dpRes = null;
         const llmOptions = {
             context: state.context || { show: {}, episode: {} },
             publishedChapters: state.chapterSource ? state.chapters : [],
@@ -861,9 +938,11 @@ async function runPipeline(cover = "", { id = null, optimizeStep = false, autoDi
             },
             onChapterProgress: (msg, frac) => setStage("chapters", frac, msg),
             onChapterTitle: (i, title) => {
+                if (controller.signal.aborted || dpRes?.chapters !== state.chapters ||
+                    !Number.isInteger(i) || !state.chapters[i]) return;
                 post.firstTitleMs ??= elapsedPost();
                 post.lastTitleMs = elapsedPost();
-                Object.assign(state.chapters[i], title);
+                applyChapterTitle(state.chapters[i], title);
                 player.setChapters(state.chapters);
             },
             onLog: log,
@@ -871,20 +950,20 @@ async function runPipeline(cover = "", { id = null, optimizeStep = false, autoDi
 
         const webLLM = modelId.startsWith("webllm:");
         let stalled = false, namingReady;
+        const joinPrefix = prefixTranscript();
         const prefix = speechPrefix((segments, seconds, separated) => {
             const canName = wantSpeakerId && !naming && webLLM;
             const remaining = dec.duration - seconds;
             if (stalled || dec.duration < 900 || seconds >= dec.duration ||
                 (!embeddings && remaining < 90) || !(wantEmbeddings || canName)) return;
             try {
-                const words = segments.flatMap(s => s.words || []);
-                if (!bench.stages.overlap && speakerStalls(words, separated).length) {
+                if (!bench.stages.overlap && speakerStalls(segments.flatMap(s => s.words || []), separated).length) {
                     stalled = true;
                     return;
                 }
-                const { turns } = combineTranscript(words, { ...separated, unresolved: [] });
+                const { turns, unchanged } = joinPrefix(segments, separated);
                 bench.stages.overlap ??= { startMs: Math.round(performance.now() - tTotal0), seconds };
-                if (embeddings) embeddings.update(turns);
+                if (embeddings) embeddings.update(turns, unchanged);
                 else if (wantEmbeddings) embeddings = startChapterEmbeddings(turns, log, new Map([[UNKNOWN, { name: "Unknown speaker" }]]));
                 const startNaming = canName && turns.length > 20 && remaining >= 90;
                 if (startNaming) {
@@ -910,6 +989,7 @@ async function runPipeline(cover = "", { id = null, optimizeStep = false, autoDi
         });
 
         // Speaker separation needs the full recording. Nano may already have the opening.
+        const { profileAsr, profileSpeechOverlap } = tools;
         const { asrDir, diarDir } = await modelDirs();
         log(`Model sources: ASR=${asrDir} | Diarize=${diarDir}`);
         const diarMode = $("diar-backend")?.value || "webgpu";
@@ -925,7 +1005,7 @@ async function runPipeline(cover = "", { id = null, optimizeStep = false, autoDi
                 speakers.then(result => prefix.speakers(result.diarRes));
                 const loaded = pendingNano ?? selection?.take() ?? loadNano(asrDir, asrOptions, bench);
                 pendingNano = null; // transcribeAudio owns disposal from here
-                const transcription = transcribeAudio(dec, loaded, bench, tTotal0, deferGpu, asrOptions, prefix.transcript, language);
+                const transcription = transcribeAudio(dec, loaded, bench, tTotal0, deferGpu, asrOptions, prefix.transcript, language, profileAsr);
                 // BGE uses the CPU. Wait for a GPU slot before adding WebLLM
                 // to the two speech models, which can exhaust device memory.
                 namingReady = Promise.race([speakers, transcription]).catch(() => null);
@@ -991,7 +1071,6 @@ async function runPipeline(cover = "", { id = null, optimizeStep = false, autoDi
         panel.renderSpeakersAndTranscript();
 
         // 4a. Shared BGE-small beat embeddings (reused by chapters, DAI speaker masking, and opt-in external ads)
-        let dpRes = null;
         if (!state.chapterSource) renderChapters();
         panel.renderAds();
 
@@ -1043,13 +1122,12 @@ async function runPipeline(cover = "", { id = null, optimizeStep = false, autoDi
             })
             : Promise.resolve(null);
 
-        // The local classifier uses the full PCM. Release it only after that
-        // consumer finishes and the media element is ready to play clips.
+        // The classifier is the last PCM consumer. Keep the Web Audio fallback
+        // only if the local recording isn't available for review clips.
         adClassifierPromise.then(result => {
             if (result) post.adScanMs = result.ms;
             const audio = $("player").querySelector("audio");
-            if (navigator.deviceMemory == null && episodeUrl && audio?.readyState >= 1 &&
-                !audio.error && state.audioBuffer16k === dec.pcm) {
+            if (episodeUrl && audio?.readyState >= 1 && !audio.error && state.audioBuffer16k === dec.pcm) {
                 bench.stages.decode.releasedPcmBytes = dec.pcm.byteLength;
                 state.audioBuffer16k = dec.pcm = null;
             }
@@ -1175,13 +1253,9 @@ async function runPipeline(cover = "", { id = null, optimizeStep = false, autoDi
             state.llmResult = llmRes;
             Object.assign(post, llmRes.generation, { modelLoadMs: Math.round(llmRes.loadMs) });
 
-            if (wantChapters && dpRes) {
+            if (wantChapters && dpRes && state.chapters === dpRes.chapters) {
                 for (let i = 0; i < state.chapters.length; i++) {
-                    const titled = llmRes.chapterTitles?.[i];
-                    if (titled) {
-                        state.chapters[i].title = titled.title || state.chapters[i].title;
-                        state.chapters[i].summary = titled.summary || "";
-                    }
+                    applyChapterTitle(state.chapters[i], llmRes.chapterTitles?.[i]);
                 }
                 if (state.ads.length) tagTurnsAndChaptersWithAds(combined.turns, state.chapters, state.ads, dec.duration);
                 const chTotalMs = dpRes.embedLoadMs + dpRes.embedRunMs + dpRes.dpMs + (llmRes.chapterGenMs || 0);
@@ -1262,9 +1336,9 @@ async function runPipeline(cover = "", { id = null, optimizeStep = false, autoDi
         }));
         log(`ALL DONE in ${(totalMs / 1000).toFixed(1)}s!`);
     } catch (err) {
+        if (bench.stages.preview && !bench.stages.preview.verified) player.transcript();
         if (!player) inputMessage(err.message);
         else {
-            if (bench.stages.preview && !bench.stages.preview.verified) player.transcript();
             player.status(`Processing stopped. ${err.message || err} Use Open episode to try again.`);
             if (!state.chapters.length) player.setChapters([], "Chapters unavailable.");
         }
@@ -1331,8 +1405,8 @@ setupFeed({
         if (native?.enabled()) return;
         const bench = { env: window.__podcastBench?.env };
         const dirs = resolveModelDirs();
-        // Loading the transcriber before the retryable core request succeeds
-        // can cache a failed WASM import for the rest of this tab.
+        // Share the retryable core request with early recognition. Importing
+        // the transcriber before this resolves can cache a failed WASM import.
         const core = loadCore();
         const model = prepareSelectedModel(async () => {
             const [{ asrDir }] = await Promise.all([dirs, core]);
@@ -1390,36 +1464,97 @@ let choseSource = false;
 $("studio").addEventListener("input", () => { choseSource = true; }, { once: true });
 $("studio").addEventListener("submit", () => { choseSource = true; }, { once: true });
 
-async function loadAvailableSamples(openId) {
-    try {
-        const resp = await fetch("/api/samples");
-        if (!resp.ok) throw new Error("Could not load the local library.");
-        const samples = await resp.json();
-        if (!Array.isArray(samples)) throw new Error("Invalid library response.");
-        if (openId && !samples.some(s => s.slug === openId && s.ready)) throw new Error("Episode unavailable.");
-        if (!samples.length) return;
-        const sel = $("sample-select");
-        sel.replaceChildren();
-        for (const s of samples) {
-            const opt = document.createElement("option");
-            opt.value = s.slug;
-            opt.textContent = s.label;
-            opt.dataset.ready = String(s.ready);
-            sel.appendChild(opt);
-        }
-        $("sample-controls").hidden = false;
-        sel.onchange = () => {
-            $("open-saved").hidden = sel.selectedOptions[0]?.dataset.ready !== "true";
-        };
-        const selected = openId || (!choseSource && new URLSearchParams(location.search).get("episode"));
-        if ((openId || !$("run-btn").disabled) && selected && samples.some(s => s.slug === selected && s.ready)) {
-            sel.value = selected;
-            await openSaved(selected);
-        }
-        sel.onchange();
-    } catch {
-        if (openId) inputMessage("Episode saved. Reload the local player to open it.");
+function setupLocalLibrary() {
+    const controls = $("sample-controls"), select = $("sample-select");
+    const status = $("sample-status"), retry = $("retry-samples");
+    const urlEpisode = () => new URLSearchParams(location.search).get("episode");
+    let selected, summaryRequest, listRequest;
+
+    async function fetchSamples(query, signal) {
+        const timeout = AbortSignal.timeout(query ? 15000 : 60000);
+        const response = await fetch("/api/samples" + query, {
+            signal: AbortSignal.any?.([signal, timeout]) ?? signal,
+        });
+        if (!response.ok) throw new Error();
+        return response.json();
     }
+
+    select.onchange = () => {
+        selected = select.value;
+        $("open-saved").hidden = select.selectedOptions[0]?.dataset.ready !== "true";
+    };
+
+    function listState(message, failed = false) {
+        status.hidden = !message;
+        status.textContent = message;
+        retry.hidden = !failed;
+        select.hidden = $("load-sample-btn").hidden = !!message;
+        if (message) {
+            select.replaceChildren();
+            $("open-saved").hidden = true;
+        }
+    }
+
+    async function loadList() {
+        listRequest?.abort();
+        listState("Loading local episodes…");
+        if (!controls.open) return;
+        listRequest = new AbortController();
+        const { signal } = listRequest;
+        try {
+            const samples = await fetchSamples("", signal);
+            if (signal.aborted || !controls.open) return;
+            if (!Array.isArray(samples)) throw new Error();
+            if (!samples.length) return listState("No local episodes found.", true);
+
+            const options = document.createDocumentFragment();
+            for (const sample of samples) {
+                if (!sample.slug || typeof sample.slug !== "string") throw new Error();
+                const option = new Option(sample.label, sample.slug);
+                option.dataset.ready = String(sample.ready);
+                option.selected = sample.slug === selected;
+                options.append(option);
+            }
+            select.replaceChildren(options);
+            listState("");
+            select.onchange();
+        } catch {
+            if (!signal.aborted) listState("Could not load the local library.", true);
+        }
+    }
+    controls.ontoggle = retry.onclick = loadList;
+
+    return async function refresh(openId) {
+        // Native completion supersedes both startup and any pre-save listing.
+        summaryRequest?.abort();
+        listRequest?.abort();
+        summaryRequest = new AbortController();
+        const { signal } = summaryRequest;
+        const requested = openId || urlEpisode() || "";
+        if (openId) selected = openId;
+        if (controls.open) listState("Loading local episodes…");
+        try {
+            const data = await fetchSamples("?summary=" + encodeURIComponent(requested), signal);
+            if (signal.aborted) return;
+            // Older servers ignore the query and return the full array.
+            const { available, ready } = Array.isArray(data)
+                ? { available: !!data.length, ready: data.some(s => s.slug === requested && s.ready) }
+                : data;
+            if (typeof available !== "boolean" || typeof ready !== "boolean" || (openId && !ready)) {
+                throw new Error();
+            }
+            controls.hidden = !available;
+            const autoOpen = requested && ready && (openId || (!choseSource && !$("run-btn").disabled && requested === urlEpisode()));
+            if (autoOpen) selected = requested;
+            if (controls.open && available) loadList();
+            if (autoOpen) await openSaved(requested);
+        } catch {
+            if (signal.aborted || !openId) return;
+            inputMessage("Episode saved. Reload the local player to open it.");
+            controls.hidden = false;
+            if (controls.open) loadList();
+        }
+    };
 }
 
 // A selection can precede the module script, especially on a cold connection.
@@ -1434,6 +1569,7 @@ window.finishStartup?.();
 
 detectEnv();
 if (localServer) {
+    const loadAvailableSamples = setupLocalLibrary();
     try {
         const response = await fetch("/api/native", { cache: "no-store", signal: AbortSignal.timeout(15000) });
         const config = response.ok && await response.json();
