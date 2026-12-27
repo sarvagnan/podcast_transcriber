@@ -88,7 +88,7 @@ function wordMatcher(q) {
     };
 }
 
-export function createPlayer(root, onTools, onEdit) {
+export function createPlayer(root, onTools, onEdit, standaloneReader) {
     root.classList.add('episode-player');
     // A long hidden transcript can retain 75 MiB. Without a memory hint, be
     // conservative on touch devices while keeping narrow desktop windows fast.
@@ -176,6 +176,8 @@ export function createPlayer(root, onTools, onEdit) {
     const search = $('.find input'), matches = $('.matches');
     let entries = [], chapters = [], show = '', duration = 0, resumeFollow = false;
     let active = -1, chapter = -1, follow = true, hits = [], hit = -1, frame;
+    let compact;
+    const activeTarget = () => compact ? compact.active : entries[active]?.el;
     let dark = false;
     function theme() {
         root.classList.toggle('dark', dark);
@@ -201,7 +203,7 @@ export function createPlayer(root, onTools, onEdit) {
         root.classList.toggle('browsing', browse);
         btn('read').setAttribute('aria-pressed', !browse);
         btn('browse').setAttribute('aria-pressed', browse);
-        if (!browse && follow) reveal(entries[active]?.el);
+        if (!browse && follow) reveal(activeTarget());
         if (browse) reveal(chapters[chapter]?.el, list);
     }
     btn('read').onclick = () => tab(false);
@@ -292,17 +294,21 @@ export function createPlayer(root, onTools, onEdit) {
         hover.style.left = Math.max(0, Math.min(seek.clientWidth - hover.offsetWidth, frac * seek.clientWidth - hover.offsetWidth/2)) + 'px';
     };
     seek.onpointerleave = () => { hover.hidden = true; };
-    function reveal(el, pane = reader, center = false) {
-        // Measuring descendants of a skipped transcript would force layout during playback.
+    function reveal(el, pane = reader, center = false, retries = 2) {
         if (!el || pane.checkVisibility?.() === false || !pane.clientHeight) return;
-        const top = el.getBoundingClientRect().top - pane.getBoundingClientRect().top;
-        if (center || top < 18 || top + el.offsetHeight > pane.clientHeight - 30)
+        if (pane === reader) compact?.prepare(el);
+        const rect = el.getBoundingClientRect();
+        const top = rect.top - pane.getBoundingClientRect().top;
+        if (center || top < 18 || top + rect.height > pane.clientHeight - 30) {
             pane.scrollTop += top - pane.clientHeight * .32;
+            if (pane === reader && retries)
+                compact?.recheck(() => reveal(el, reader, false, retries - 1));
+        }
     }
     function following(value) {
         follow = value;
         btn('follow').setAttribute('aria-pressed', follow);
-        if (follow) reveal(entries[active]?.el, reader, true);
+        if (follow) reveal(activeTarget(), reader, true);
     }
     btn('follow').onclick = () => following(!follow);
     for (const event of ['wheel','touchmove']) reader.addEventListener(event, () => following(false), { passive: true });
@@ -330,14 +336,17 @@ export function createPlayer(root, onTools, onEdit) {
         }
         const idx = findTime(entries, time);
         if (idx !== active || force) {
-            entries[active]?.el.classList.remove('now');
-            entries[active]?.sentence.classList.remove('current');
-            active = idx;
             const entry = entries[idx];
-            entry?.el.classList.add('now');
-            entry?.sentence.classList.add('current');
+            if (compact) compact.activate(entry);
+            else {
+                entries[active]?.el.classList.remove('now');
+                entries[active]?.sentence.classList.remove('current');
+                entry?.el.classList.add('now');
+                entry?.sentence.classList.add('current');
+            }
+            active = idx;
             if ((follow || force) && !document.activeElement?.matches('.reader input, .reader textarea'))
-                reveal(entry?.el, reader, force);
+                reveal(activeTarget(), reader, force);
             if (force && idx < 0) reader.scrollTop = 0;
         }
     }
@@ -409,10 +418,12 @@ export function createPlayer(root, onTools, onEdit) {
     }
     function showHit(step) {
         if (hits.length) {
-            hits[hit]?.classList.remove('selected');
+            hits[hit]?.classList?.remove('selected');
             hit = (hit + step + hits.length) % hits.length;
-            hits[hit].classList.add('selected');
-            reveal(hits[hit], reader, true);
+            const target = hits[hit];
+            const selected = compact?.select(target.el ? target : null);
+            target.classList?.add('selected');
+            reveal(selected || target, reader, true);
         }
         showCount();
     }
@@ -426,10 +437,10 @@ export function createPlayer(root, onTools, onEdit) {
         let text = '';
         const starts = new Uint32Array(entries.length);
         for (let i = 0; i < entries.length; i++) {
-            const { before, el } = entries[i];
+            const { before, el, from, to } = entries[i];
             if (text && before) text += ' ';
             starts[i] = text.length;
-            text += el.textContent.toLowerCase().replace(/\s+/g, ' ');
+            text += (compact ? el.firstChild.substringData(from, to-from) : el.textContent).toLowerCase().replace(/\s+/g, ' ');
         }
         return { text, starts };
     }
@@ -470,17 +481,18 @@ export function createPlayer(root, onTools, onEdit) {
                     if (starts[mid] <= pos) i = mid;
                     else hi = mid;
                 }
-                added.push(entries[i].el);
+                added.push(compact ? entries[i] : entries[i].el);
                 end = pos + q.length;
                 for (let j = i; j < starts.length && starts[j] < end; j++) {
-                    mark(entries[j].el);
+                    if (compact) compact.match(entries[j]);
+                    else mark(entries[j].el);
                 }
             }
             // Only an unmatched suffix shorter than q can start a future hit.
             // Keep its word offsets, even if the suffix begins mid-word.
             const cut = Math.max(end, text.length - q.length + 1);
             // Seed the live matcher from only the unmatched end of the indexed scan.
-            if (cut < text.length) {
+            if (!compact && cut < text.length) {
                 let suffix = starts.length - 1;
                 while (suffix > 0 && starts[suffix] > cut) suffix--;
                 for (let j = suffix; j < starts.length; j++)
@@ -517,6 +529,7 @@ export function createPlayer(root, onTools, onEdit) {
         else showCount();
     }
     function find(preserveSelection = false) {
+        compact?.clear();
         for (const el of marked) el.classList.remove('match','selected');
         marked.length = 0;
         const q = query();
@@ -554,6 +567,12 @@ export function createPlayer(root, onTools, onEdit) {
         label.title = name?.trim() || label.textContent;
     }
     function appendWord(paragraph, sentence, w, destination) {
+        const append = compact?.appendWord ?? appendSpan;
+        sentence = append(paragraph, sentence, w, destination);
+        return endsSentence(w.text) ? null : sentence;
+    }
+
+    function appendSpan(paragraph, sentence, w, destination) {
         if (!sentence) {
             sentence = document.createElement('span');
             paragraph.append(sentence);
@@ -567,7 +586,7 @@ export function createPlayer(root, onTools, onEdit) {
         else paragraph.dataset.before = before;
         sentence.append(el);
         destination.push({ start: w.start, before, el, sentence });
-        return endsSentence(w.text) ? null : sentence;
+        return sentence;
     }
 
     // Keep playback and search attached to the words when a passage changes.
@@ -600,7 +619,7 @@ export function createPlayer(root, onTools, onEdit) {
             for (const w of t.words) {
                 if (!row || startsPassage(count, !sentence)) {
                     row = document.createElement('article');
-                    row.dataset.turn = index;
+                    if (!compact) row.dataset.turn = index;
                     const ts = document.createElement('button');
                     ts.disabled = deck.hidden;
                     ts.textContent = clock(w.start);
@@ -609,7 +628,7 @@ export function createPlayer(root, onTools, onEdit) {
                     const body = document.createElement('div');
                     const speaker = document.createElement('strong');
                     labelVoice(speaker, t.speaker, t.speaker_name);
-                    speaker.dataset.speaker = t.speaker;
+                    if (!compact) speaker.dataset.speaker = t.speaker;
                     speaker.className = 'voice v' + (Number(t.speaker) % 4);
                     if (speaker.textContent) body.append(speaker);
                     if (t.is_ad) {
@@ -621,7 +640,8 @@ export function createPlayer(root, onTools, onEdit) {
                     paragraph = document.createElement('p');
                     body.append(paragraph);
                     row.append(ts, body);
-                    frag.append(row);
+                    if (compact) compact.appendRow(frag, row);
+                    else frag.append(row);
                     count = 0;
                     sentence = null;
                 }
@@ -641,9 +661,10 @@ export function createPlayer(root, onTools, onEdit) {
     reader.onclick = e => {
         if (!audio.hasAttribute('src')) return;
         const word = e.target.closest(root.classList.contains('editing') ? 'button[data-at]' : '[data-at]');
-        if (word && !window.getSelection()?.toString()) {
+        const time = word ? Number(word.dataset.at) : compact?.wordAt(e)?.start;
+        if (time != null && !window.getSelection()?.toString()) {
             following(true);
-            jump(Number(word.dataset.at));
+            jump(time);
         }
     };
     function transcript(turns = [], empty = 'Waiting for transcript…') {
@@ -764,6 +785,10 @@ export function createPlayer(root, onTools, onEdit) {
         }
         btn('notes').hidden = !data.notes;
         $('.notes p').textContent = data.notes || '';
+        compact = standaloneReader?.(reader, data.turns || [], clock, () => {
+            if (follow) reveal(activeTarget());
+            else if (hits[hit]) reveal(compact.selected || hits[hit]);
+        });
         transcript(data.turns);
         chapters = []; // Even identical chapter objects need new pins for a new duration.
         setChapters(data.chapters || []);

@@ -182,6 +182,7 @@ def build(source, output, inline_audio=False):
                                    "-map_metadata", "-1", str(output / "cover.jpg")], capture_output=True)
     payload.update(src=src, art="cover.jpg" if not art.returncode else "")
     css = (WEB / "player.css").read_text()
+    css += (WEB / "compact_reader.css").read_text()
     # Keep the standalone reader offline, including the same fonts as the local app.
     for font in (WEB / "assets/fonts").glob("*.woff2"):
         url = "data:font/woff2;base64," + base64.b64encode(font.read_bytes()).decode("ascii")
@@ -197,9 +198,10 @@ def build(source, output, inline_audio=False):
 <body><main id="player" tabindex="-1"></main>
 <script type="module">
 {(WEB / 'player.js').read_text()}
+{(WEB / 'compact_reader.js').read_text()}
 const episode = {encoded};
 const root = document.getElementById('player');
-const player = createPlayer(root);
+const player = createPlayer(root, null, null, compactReader);
 // Keep the initial playback buffer unless the listener opts into saving data.
 if (episode.src === 'episode.mp3' && /^https?:$/.test(location.protocol) && navigator.connection?.saveData) {{
     root.querySelector('audio').preload = 'metadata';
