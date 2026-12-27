@@ -201,8 +201,12 @@ fn assign_word_speaker(
     }
     let s = finite_or(start, 0.0);
     let e = finite_or(end, s);
-    let i0 = ((s / frame_sec).floor().max(0.0) as usize).min(num_frames);
-    let mut i1 = ((e / frame_sec).ceil().max(0.0) as usize).min(num_frames);
+    // Round on the original timeline. Rebasing seconds first changes which
+    // side of a 10 ms boundary some words land on.
+    let offset = req.window.as_ref().map_or(0, |w| w.frame_offset);
+    let local = |frame: f64| (frame as usize).saturating_sub(offset).min(num_frames);
+    let i0 = local((s / frame_sec).floor());
+    let mut i1 = local((e / frame_sec).ceil());
     if i1 <= i0 {
         i1 = (i0 + 1).min(num_frames);
     }
@@ -293,6 +297,22 @@ pub struct CombineRequest {
     pub measure_leads: Option<bool>,
     #[serde(default)]
     pub unresolved: Option<Vec<[f64; 2]>>,
+    #[serde(default)]
+    pub window: Option<PrefixWindow>,
+}
+
+/// Only used for speculative joins with immutable scores and no recovery.
+#[derive(Debug, Clone, Deserialize)]
+pub struct PrefixWindow {
+    pub frame_offset: usize,
+    pub skip_words: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Resume {
+    pub keep_turns: usize,
+    pub from_word: usize,
+    pub skip_words: usize,
 }
 
 fn default_smoothing() -> String {
@@ -338,6 +358,55 @@ pub struct CombineResponse {
     #[serde(rename = "lowConfCount")]
     pub low_conf_count: usize,
     pub smoothed: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resume: Option<Resume>,
+}
+
+fn resume_at(
+    req: &CombineRequest,
+    window: &PrefixWindow,
+    turns: &[CombinedTurn],
+    probs: &[f64],
+) -> Resume {
+    let covered = window.frame_offset.saturating_add(req.frames) as f64;
+    // Even a sentence terminator can have a clipped or zero-length word
+    // at the current edge of the diarizer's committed scores.
+    let safe = req
+        .words
+        .iter()
+        .position(|w| {
+            (w.start / req.frame_sec).floor() >= covered || (w.end / req.frame_sec).ceil() > covered
+        })
+        .unwrap_or(req.words.len());
+    let sentence_start = |end| {
+        req.words[..end]
+            .iter()
+            .rposition(|w| ends_sentence(&w.text, req.strip_closing_quotes))
+            .map_or(0, |i| i + 1)
+    };
+    let stable = sentence_start(safe);
+    // The turn touching the open sentence may still grow or merge.
+    let mut start = window.skip_words.min(req.words.len());
+    let mut keep_turns = 0;
+    for t in turns {
+        if start + t.words.len() >= stable {
+            break;
+        }
+        start += t.words.len();
+        keep_turns += 1;
+    }
+    // Replay the complete sentence containing the first retained word,
+    // including the last confident assignment for low-confidence carry.
+    let sentence = sentence_start(start);
+    let from_word = probs[..sentence]
+        .iter()
+        .rposition(|&p| p >= req.min_prob)
+        .unwrap_or(sentence);
+    Resume {
+        keep_turns,
+        from_word,
+        skip_words: start - from_word,
+    }
 }
 
 pub fn combine_transcript(req: &CombineRequest, probs: &[f32]) -> CombineResponse {
@@ -391,7 +460,7 @@ pub fn combine_transcript(req: &CombineRequest, probs: &[f32]) -> CombineRespons
         };
         speakers.push(sp);
         leads.push(lead);
-        word_probs.push((prob * 1000.0).round() / 1000.0);
+        word_probs.push(prob);
     }
 
     let mut smoothed = 0usize;
@@ -440,14 +509,15 @@ pub fn combine_transcript(req: &CombineRequest, probs: &[f32]) -> CombineRespons
     }
 
     let mut turns: Vec<CombinedTurn> = Vec::new();
-    for (idx, w) in req.words.iter().enumerate() {
+    let skip = req.window.as_ref().map_or(0, |w| w.skip_words.min(n));
+    for (idx, w) in req.words.iter().enumerate().skip(skip) {
         let cw = CombinedWord {
             text: w.text.clone(),
             start: w.start,
             end: w.end,
             before: w.before.clone(),
             speaker: speakers[idx],
-            speaker_prob: word_probs[idx],
+            speaker_prob: (word_probs[idx] * 1000.0).round() / 1000.0,
             extra: w.extra.clone(),
         };
         let can_merge = match (turns.last(), req.max_turn_gap) {
@@ -484,7 +554,12 @@ pub fn combine_transcript(req: &CombineRequest, probs: &[f32]) -> CombineRespons
         t.text = words_text(&toks);
     }
 
+    let resume = req
+        .window
+        .as_ref()
+        .map(|window| resume_at(req, window, &turns, &word_probs));
     CombineResponse {
+        resume,
         turns,
         speakers,
         leads,

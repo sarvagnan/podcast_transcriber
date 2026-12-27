@@ -1,34 +1,15 @@
-import { wordsText } from "./transcript.js";
+import { loadCore } from "./core_instance.js";
 import { showHint, languageHint } from "./language.js";
-import { setupExports, exportMarkdown, exportChaptersJson } from "./exports.js";
 import { readEpisode, saveEpisode } from "./library.js";
 import { setupRecent } from "./recent.js";
 import { errorDetails } from "./error_details.js";
-import { runSpeechTasks } from "./speech.js";
 import { prepareAudio, prepareSelectedModel, sameOpening } from "./startup.js";
 import { setupFeed, dateLabel } from "./feed.js";
-import { createPlayer, speakerLabel } from "./player.js";
-import { applyEdits, draftEpisode, editHistory } from "./edits.js";
-import { editEpisode } from "./editor.js";
-import { embeddedMetadata } from "./artwork.js";
 import { canOverlapSpeech, desktopWithoutHints } from "./asr/desktop.js";
 import { playFileClip } from "./audio.js";
-import { SAMPLE_RATE } from "./asr/features.js";
-import { LANGUAGES } from "./asr/modelstore.js";
-import { combineTranscript, speakerStalls, speechPrefix, UNKNOWN } from "./combine.js";
-import { profileAsr, profileSpeechOverlap } from "./asr/profile.js";
 import { benchmarkReadback, DEFAULT_BATCH, SLOW_BATCH } from "./asr/readback.js";
+import { LANGUAGES } from "./asr/languages.js";
 import { fmtTime, parseRssXml } from "./rss.js";
-import { runLlmTasksInBrowser } from "./speaker_id.js";
-import { buildChapterTitlePrompts, chaptersFromNotes, embedBeatsInBrowser, segmentChaptersFromBeats, startChapterEmbeddings } from "./chapters.js";
-import { classifyAdsFromBeats, maskDaiTurnsForSpeakerId } from "./ad_classifier.js";
-import {
-    adsFromPublishedChapters,
-    extractShowNotesSponsors,
-    tagTurnsAndChaptersWithAds,
-} from "./ads.js";
-
-const COLORS = ["#2563eb", "#059669", "#d97706", "#9333ea", "#dc2626", "#0891b2", "#4f46e5", "#be185d"];
 
 const DEFAULT_HF_ASR_DIR = "https://huggingface.co/rjwittams/cohere-transcribe-2-nano-onnx-q4/resolve/main/";
 const DEFAULT_HF_DIAR_DIR = "https://huggingface.co/NealCaren/Nemotron-3-Diarization-ONNX/resolve/main/";
@@ -107,12 +88,56 @@ function episodePath(slug) {
     history.replaceState(null, "", url);
 }
 
-async function episodeMedia(file) {
-    const { cover, chapters } = await embeddedMetadata(file).catch(() => ({ chapters: [] }));
+// ES module loads cannot be cancelled. Stop waiting and ignore a late result.
+// Retry a failed entry URL once under a fresh key. Nested module failures may
+// still need a reload because the browser caches the whole dependency graph.
+const failedImports = new Set();
+async function loadModule(path) {
+    let timer;
+    try {
+        return await Promise.race([
+            import(failedImports.has(path) ? path + "?retry" : path),
+            new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("Module timeout")), 30000); }),
+        ]);
+    } catch (cause) {
+        failedImports.add(path);
+        throw new Error("Could not load episode tools. Try again or reload the page for the latest version.", { cause });
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+let tools, panel;
+async function loadEpisodeTools(core) {
+    if (tools) return tools;
+    try {
+        await (core ?? loadCore());
+    } catch (cause) {
+        throw new Error("Could not load episode processing. Check your connection and try again or reload the page.", { cause });
+    }
+    // WebKit can cache a failed dependency even when its parent URL changes.
+    // Give the editor its own retry URL alongside the processing tools.
+    const [module, editor] = await Promise.all([loadModule("./episode_tools.js"), loadModule("./editor.js")]);
+    if (module.apiVersion !== 2) {
+        failedImports.add("./episode_tools.js");
+        throw new Error("Episode tools have changed. Try again or reload the page for the latest version.");
+    }
+    panel ??= module.setupDetails({ state, player, quickEdit, playClipAt, showTranscript, getAudio: () => recording });
+    tools = { ...module, editEpisode: editor.editEpisode };
+    return tools;
+}
+
+async function episodeMedia(file, signal) {
+    const [{ cover, chapters, id3Bytes }] = await Promise.all([
+        loadModule("./artwork.js")
+            .then(({ embeddedMetadata }) => embeddedMetadata(file)).catch(() => ({ chapters: [] })),
+        preparePlayer(),
+    ]);
+    signal?.throwIfAborted();
     artworkUrl = cover ? URL.createObjectURL(cover) : null;
     recording = file;
     episodeUrl = URL.createObjectURL(file);
-    return { src: episodeUrl, art: artworkUrl, cover, ...(chapters.length ? { chapters } : {}) };
+    return { src: episodeUrl, art: artworkUrl, cover, id3Bytes, ...(chapters.length ? { chapters } : {}) };
 }
 
 function inputMessage(message) {
@@ -120,72 +145,136 @@ function inputMessage(message) {
     $("input-message").textContent = message;
 }
 
-async function openSaved(slug) {
+function prepareSaved(data) {
+    resetEpisode();
+    state.audioFile = null;
+    state.context = null;
+    $("audio-file").value = "";
+    $("rss-file").value = "";
+    $("audio-label").textContent = "Choose audio";
+    $("rss-label").textContent = "none";
+    showHint(null);
+    state.audioSeconds = data.duration;
+    state.context = { show: { title: data.show }, episode: { title: data.title, show_notes: data.notes } };
+    state.combined = { turns: data.turns };
+    state.speakerMap = new Map(Object.entries(data.speakers || {}).map(([id, info]) => [Number(id), info]));
+    state.ads = data.adReport?.ads || [];
+    state.llmResult = { nativeAdReport: data.adReport };
+    const talkTime = {};
+    for (const turn of data.turns) {
+        if (turn.speaker_name && !state.speakerMap.has(turn.speaker)) {
+            state.speakerMap.set(turn.speaker, { name: turn.speaker_name });
+        }
+        talkTime[turn.speaker] = (talkTime[turn.speaker] || 0) + turn.end - turn.start;
+    }
+    state.diarResult = { talkTime };
+    return { title: data.title, show: data.show, notes: data.notes,
+        date: data.date, number: data.number, duration: data.duration };
+}
+
+let readingWhileLoading;
+function openSaved(slug) {
+    const controller = new AbortController();
+    // A resumed native job releases the studio controls when this returns.
+    // Let it finish on leave, even if a Blob read is still parsing ID3 tags.
+    const cancelled = new Promise(resolve =>
+        controller.signal.addEventListener("abort", () => resolve(), { once: true }));
+    return Promise.race([loadSaved(slug, controller), cancelled]);
+}
+
+async function loadSaved(slug, controller) {
+    const { signal } = controller;
     setBusy(true);
     inputMessage("Opening episode…");
     try {
         const id = encodeURIComponent(slug);
-        const [meta, audio] = await Promise.all([
-            fetch(`/api/episodes/${id}`), fetch(`/samples/${id}/episode.mp3`),
-        ]);
-        if (!meta.ok || !audio.ok) throw new Error("Saved episode unavailable. Try generating a transcript.");
-        const [data, file] = await Promise.all([meta.json(), audio.blob()]);
-        resetEpisode();
-        state.audioFile = null;
-        state.context = null;
-        $("audio-file").value = "";
-        $("rss-file").value = "";
-        $("audio-label").textContent = "Choose audio";
-        $("rss-label").textContent = "none";
-        showHint(null);
-        const media = await episodeMedia(file);
-        state.audioSeconds = data.duration;
-        state.context = { show: { title: data.show }, episode: { title: data.title, show_notes: data.notes } };
-        state.combined = { turns: data.turns };
-        state.speakerMap = new Map(Object.entries(data.speakers || {}).map(([id, info]) => [Number(id), info]));
-        state.ads = data.adReport?.ads || [];
-        state.llmResult = { nativeAdReport: data.adReport };
-        const published = data.native ? [] : media.chapters ?? chaptersFromNotes(data.notes, data.duration);
-        state.chapters = published.length ? published : data.chapters;
-        state.chapterSource = published.length ? (media.chapters ? "embedded" : "show-notes")
-            : data.method === "local-dp" ? "native" : data.method || "local";
-        const talkTime = {};
-        for (const turn of data.turns) {
-            turn.text ??= wordsText(turn.words);
-            if (turn.speaker_name && !state.speakerMap.has(turn.speaker)) {
-                state.speakerMap.set(turn.speaker, { name: turn.speaker_name });
-            }
-            talkTime[turn.speaker] = (talkTime[turn.speaker] || 0) + turn.end - turn.start;
+        async function request(path) {
+            const response = await fetch(path, { signal });
+            if (!response.ok) throw new Error("Saved episode unavailable. Try generating a transcript.");
+            return response;
         }
-        state.diarResult = { talkTime };
-        player.load({ ...media, title: data.title, show: data.show, notes: data.notes,
-            date: data.date, number: data.number, duration: data.duration });
-        enableEditing(data.edits, id);
-        renderEpisode();
+        // Preserve an existing session on download failure. Saved corrections
+        // also need the final chapter base before we show any transcript.
+        const canPreview = !recording && !state.audioFile && !state.context;
+        let editVersion;
+        const transcript = Promise.all([request(`/api/episodes/${id}`), preparePlayer()]).then(async ([response]) => {
+            editVersion = response.headers.get("X-Edit-Version");
+            const data = await response.json();
+            if (canPreview && player.attachMedia && !signal.aborted && !data.edits) {
+                const info = prepareSaved(data);
+                player.load({ ...info, chapters: data.native ? data.chapters : [] });
+                showTranscript();
+                player.status(["Downloading audio for playback…", ...(data.warnings || [])].join(" "));
+                readingWhileLoading = controller;
+                episodePath(slug);
+                openPlayer();
+            }
+            return data;
+        });
+        const audio = request(`/samples/${id}/episode.mp3`).then(response => response.blob());
+        const [data, file] = await Promise.all([transcript, audio]);
+        signal.throwIfAborted();
+        const preview = readingWhileLoading === controller;
+        const info = preview ? null : prepareSaved(data);
+        const media = await episodeMedia(file, signal);
+        const published = data.native ? [] : media.chapters ?? [];
+        state.chapters = published.length ? published : data.chapters;
+        state.chapterSource = published.length ? "embedded"
+            : data.method === "local-dp" ? "native" : data.method || "local";
+        if (preview) player.attachMedia(media);
+        else player.load({ ...media, ...info });
+        finishSaved({ edits: data.edits, localId: id, warning: (data.warnings || []).join(" "),
+            parseNotes: !data.native && !media.chapters, version: editVersion, keepTranscript: preview });
         player.status((data.warnings || []).join(" "));
-        episodePath(slug);
-        openPlayer();
+        readingWhileLoading = null;
+        if (!preview) {
+            episodePath(slug);
+            openPlayer();
+        }
     } catch (error) {
-        inputMessage(error.message);
-    } finally {
-        setBusy(false);
+        if (signal.aborted) return;
+        controller.abort();
+        if (readingWhileLoading === controller) {
+            player.status("Audio download failed. Use Open episode to try again.");
+        } else inputMessage(error.message);
     }
+    setBusy(false);
 }
 $("open-saved").onclick = () => openSaved($("sample-select").value);
 
-const player = createPlayer($("player"), () => {
+function leavePlayer() {
     player.pause();
     recent.leavePlayer();
     $("player").hidden = true;
     $("studio").hidden = false;
     document.title = "Podcast Transcriber · Open episode";
+    if (readingWhileLoading) {
+        readingWhileLoading.abort();
+        readingWhileLoading = null;
+        resetEpisode();
+        state.context = null;
+        setBusy(false);
+        $("sample-controls").open = true;
+        // An on-demand library may still be fetching the selected episode.
+        const open = $("open-saved");
+        (open.hidden ? $("sample-controls").querySelector("summary") : open).focus();
+        return;
+    }
     $("return-player").focus();
-}, openEditor);
+}
 
-const audio = $("player").querySelector("audio");
-const recent = setupRecent({ audio, play: playRecent, message: inputMessage });
+let player, audio;
+async function preparePlayer() {
+    if (player) return;
+    const { createPlayer } = await loadModule("./player.js");
+    // History and a direct link may both request the same player.
+    if (player) return;
+    player = createPlayer($("player"), leavePlayer, openEditor);
+    audio = $("player").querySelector("audio");
+    recent.watchAudio(audio);
+}
 
-const exportButton = setupExports($("player"), state, () => recording);
+const recent = setupRecent({ preparePlayer, play: playRecent, message: inputMessage });
 let editSession;
 // Processing details can be edited while another model is still running.
 const beforeQuickEdit = new WeakMap();
@@ -203,40 +292,50 @@ function episodeBase() {
     return { combined: state.combined, ads: state.ads, speakerMap, chapters };
 }
 
-function enableEditing(edits, localId, base = episodeBase()) {
-    editSession = { base, localId, history: edits?.history };
-    if (edits) Object.assign(state, applyEdits(base, edits, state.audioSeconds));
-    editSession.saved = draftEpisode(state);
+function enableEditing(edits, localId, base = episodeBase(), version) {
+    editSession = { base, localId, history: edits?.history, version };
+    if (edits) Object.assign(state, tools.applyEdits(base, edits, state.audioSeconds));
+    editSession.saved = tools.draftEpisode(state);
     player.enableEditing();
-    exportButton.hidden = false;
+    panel.exportButton.hidden = false;
 }
 
-function renderEpisode() {
-    renderSpeakersAndTranscript();
+function renderEpisode(options) {
+    panel.renderSpeakersAndTranscript(options);
     renderChapters("No chapters yet. Add one in Edit episode.");
-    renderAds();
+    panel.renderAds();
 }
+
+const conflictMessage = "This episode changed elsewhere. Your draft is still here. Copy your changes before reloading.";
 
 async function persistEdits(changes) {
-    if (!editSession.localId) return recent.save(changes);
-    const response = await fetch(`/api/episodes/${editSession.localId}/edits`, {
-        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(changes),
+    const session = editSession;
+    if (!session.localId) return recent.save(changes);
+    // Quick edits can arrive before a previous save has returned its version.
+    const body = JSON.stringify(changes);
+    session.pending = (session.pending ?? Promise.resolve()).catch(() => {}).then(async () => {
+        const headers = { "Content-Type": "application/json" };
+        if (session.version) headers["X-Edit-Version"] = session.version;
+        const response = await fetch(`/api/episodes/${session.localId}/edits`, { method: "POST", headers, body });
+        if (response.status === 409) throw new Error(conflictMessage);
+        if (!response.ok) throw new Error("Unable to save local edits. Check the local server and try again.");
+        session.version = response.headers.get("X-Edit-Version") || session.version;
     });
-    if (!response.ok) throw new Error("Unable to save local edits. Check the local server and try again.");
+    return session.pending;
 }
 
 function openEditor() {
     const { base, localId, history } = editSession;
-    editEpisode($("player"), player, state, {
+    tools.editEpisode($("player"), player, state, {
         base, history,
         storage: localId ? "Saved with this local episode" : recent.saved ? "Saved in this browser"
             : "Session only. Export before leaving.",
         async save(changes) {
-            const updated = applyEdits(base, changes, state.audioSeconds);
+            const updated = tools.applyEdits(base, changes, state.audioSeconds);
             await persistEdits(changes);
             Object.assign(state, updated);
             editSession.history = changes.history;
-            editSession.saved = draftEpisode(state);
+            editSession.saved = tools.draftEpisode(state);
         },
         close: renderEpisode,
     });
@@ -246,21 +345,54 @@ function openEditor() {
 $("studio").addEventListener("change", event => {
     if (!editSession || !event.target.matches(".sp-input, .ch-title")) return;
     const { base, history, saved } = editSession;
-    const current = draftEpisode(state);
-    const next = editHistory(base, saved, history);
+    const current = tools.draftEpisode(state);
+    const next = tools.editHistory(base, saved, history);
     next.replace(current);
     const changes = next.serialize();
     editSession.saved = current;
     editSession.history = changes.history;
-    persistEdits(changes).catch(() =>
-        inputMessage("Could not update this saved episode. Export changes before leaving."));
+    persistEdits(changes).catch(error => inputMessage(error.message === conflictMessage
+        ? conflictMessage : "Could not update this saved episode. Export changes before leaving."));
 });
+
+// Audio can open without the editor. A late import must never change a newer
+// episode or resume playback after the listener has returned to the studio.
+async function finishSaved({ edits, localId, warning, parseNotes, version, keepTranscript }) {
+    const src = episodeUrl;
+    player.status("Loading transcript tools…");
+    try {
+        const loaded = await loadEpisodeTools();
+        if (src !== episodeUrl) return;
+        if (parseNotes) {
+            const published = loaded.chaptersFromNotes(state.context.episode.show_notes, state.audioSeconds);
+            if (published.length) {
+                state.chapters = published;
+                state.chapterSource = "show-notes";
+            }
+        }
+        for (const turn of state.combined.turns) turn.text ??= loaded.wordsText(turn.words);
+        enableEditing(edits, localId, undefined, version);
+        renderEpisode({ keepTranscript });
+        player.status(warning);
+    } catch (error) {
+        if (src !== episodeUrl) return;
+        // Never present the unedited transcript as the saved version.
+        if (!edits) {
+            showTranscript();
+            player.setChapters(state.chapters, "No chapters available.");
+        } else {
+            player.transcript([], "Saved transcript edits unavailable.");
+            player.setChapters([], "Saved chapter edits unavailable.");
+        }
+        player.status((edits ? "Audio only. " : "Editing unavailable. ") + error.message);
+    }
+}
 
 async function playRecent(id) {
     setBusy(true);
     inputMessage("Opening saved episode…");
     try {
-        const [row, data, file, edits] = await readEpisode(id);
+        const [[row, data, file, edits]] = await Promise.all([readEpisode(id), preparePlayer()]);
         if (!row || !data || !file) {
             await recent.refresh();
             throw new Error("This recording is no longer saved. Choose the episode again to transcribe it.");
@@ -275,13 +407,15 @@ async function playRecent(id) {
         const ep = data.context?.episode;
         player.load({ src: episodeUrl, art: artworkUrl, title: row.title, show: row.show,
             duration: row.duration, date: dateLabel(ep?.pub_date), notes: ep?.show_notes });
-        enableEditing(edits);
-        renderEpisode();
-        player.status(row.warning);
         if (row.position) audio.currentTime = row.position;
         recent.track(row);
         openPlayer();
-        audio.play().catch(() => player.status("Press Play to start the saved audio."));
+        finishSaved({ edits, warning: row.warning });
+        const src = episodeUrl;
+        audio.play().catch(error => {
+            if (error.name !== "AbortError" && src === episodeUrl && !$("player").hidden)
+                player.status("Press Play to start the saved audio.");
+        });
     } catch (error) {
         inputMessage(error.message);
     } finally {
@@ -315,13 +449,13 @@ $("return-player").onclick = openPlayer;
 function resetEpisode() {
     editSession = null;
     recent.reset();
-    player.pause();
+    player?.pause();
     inputMessage("");
     episodePath(null);
     if (artworkUrl) URL.revokeObjectURL(artworkUrl);
     if (episodeUrl) URL.revokeObjectURL(episodeUrl);
     episodeUrl = recording = null;
-    exportButton.hidden = true;
+    if (panel) panel.exportButton.hidden = true;
     if (state.playSrc) state.playSrc.stop();
     Object.assign(state, { combined: null, audioBuffer16k: null, audioSeconds: 0,
         asrResult: null, diarResult: null, speakerMap: new Map(), chapters: [], chapterSource: null, ads: [], llmResult: null });
@@ -419,6 +553,7 @@ function playClipAt(startSec, maxDur = 5.0) {
             () => inputMessage("Could not play this preview. Open the episode to listen."));
         return;
     }
+    const { SAMPLE_RATE } = tools;
     const i0 = Math.max(0, Math.floor(startSec * SAMPLE_RATE));
     const i1 = Math.min(state.audioBuffer16k.length, Math.floor((startSec + maxDur) * SAMPLE_RATE));
     if (i1 <= i0) return;
@@ -432,14 +567,12 @@ function playClipAt(startSec, maxDur = 5.0) {
     state.playSrc = src;
 }
 
-function playSpeakerClip(speakerId) {
-    if (!state.combined) return;
-    // Find longest turn for this speaker to give a clear 5-second preview
-    const spTurns = state.combined.turns.filter((t) => t.speaker === speakerId);
-    if (!spTurns.length) return;
-    const best = [...spTurns].sort((a, b) => (b.end - b.start) - (a.end - a.start))[0];
-    const durSec = Math.min(5.0, Math.max(1.5, best.end - best.start));
-    playClipAt(best.start, durSec);
+function applyChapterTitle(chapter, result) {
+    if (!chapter || typeof result?.title !== "string" || !result.title) return;
+    // Keep a quick edit visible and use the generated title as its undo target.
+    if (beforeQuickEdit.has(chapter)) beforeQuickEdit.set(chapter, result.title);
+    else chapter.title = result.title;
+    chapter.summary = typeof result.summary === "string" ? result.summary : "";
 }
 
 function renderChapters(emptyMessage) {
@@ -492,45 +625,6 @@ function renderChapters(emptyMessage) {
     card.hidden = false;
 }
 
-function renderAds() {
-    const card = $("ads-card");
-    const list = $("ads-list");
-    if (!state.ads || !state.ads.length) {
-        card.hidden = true;
-        list.innerHTML = "";
-        return;
-    }
-    list.innerHTML = "";
-    for (const ad of state.ads) {
-        const row = document.createElement("div");
-        row.className = "ad-row";
-        row.innerHTML = `
-            <button type="button" class="ch-ts" data-ad-jump="${ad.start}">${fmtTime(ad.start)}–${fmtTime(ad.end)}</button>
-            <span class="ad-badge">${ad.ad_type === "manual" ? "AD" : ad.ad_type === "dai_ad" ? "DAI AD" : "SPONSOR"}${ad.sponsor ? " · " + ad.sponsor.replace(/</g, "&lt;") : ""}</span>
-            <span class="muted">(${Math.round(ad.duration)}s)</span>
-            <button type="button" class="btn-mini" data-ad-play="${ad.start}">▶ 5s</button>
-            <span class="ch-sum">${(ad.reason || "").replace(/</g, "&lt;")}</span>
-        `;
-        list.appendChild(row);
-    }
-    list.querySelectorAll("[data-ad-play]").forEach((btn) => {
-        btn.addEventListener("click", () => playClipAt(Number(btn.dataset.adPlay), 5.0));
-    });
-    list.querySelectorAll("[data-ad-jump]").forEach((btn) => {
-        btn.addEventListener("click", () => {
-            const t = Number(btn.dataset.adJump);
-            const turns = $("transcript-list").querySelectorAll(".turn");
-            for (const el of turns) {
-                if (Number(el.dataset.end) >= t + 0.5) {
-                    el.scrollIntoView({ behavior: "smooth", block: "start" });
-                    break;
-                }
-            }
-        });
-    });
-    card.hidden = false;
-}
-
 function exportAdsJson() {
     const adSec = Math.round((state.ads || []).reduce((a, x) => a + (x.duration || 0), 0) * 100) / 100;
     const original = state.llmResult?.nativeAdReport;
@@ -551,89 +645,6 @@ function exportAdsJson() {
     a.href = URL.createObjectURL(blob);
     a.download = "ads.json";
     a.click();
-}
-
-function renderSpeakersAndTranscript({ namesOnly = false } = {}) {
-    if (!state.combined) return;
-    $("diagnostics").hidden = false;
-    if (namesOnly) player.setSpeakerNames(state.speakerMap);
-    else showTranscript();
-    const spIds = [...new Set(state.combined.turns.map((t) => t.speaker))].sort((a, b) => a - b);
-    const spContainer = $("speakers-list");
-    spContainer.innerHTML = "";
-
-    for (const sp of spIds) {
-        if (sp === UNKNOWN) continue;
-        const entry = state.speakerMap.get(sp) || { name: `Speaker ${sp}`, role: "unknown", evidence: "" };
-        const talkSec = state.diarResult?.talkTime?.[sp] ?? 0;
-        const row = document.createElement("div");
-        row.className = "speaker-row";
-        row.innerHTML = `
-            <span class="dot" style="background:${COLORS[sp % COLORS.length]}"></span>
-            <span class="sp-id">S${sp}</span>
-            <input type="text" class="sp-input" data-sp="${sp}" />
-            <span class="sp-role"></span>
-            <span class="sp-time">${talkSec.toFixed(1)}s</span>
-            <button type="button" class="btn-mini" data-play="${sp}">▶ 5s</button>
-            <span class="sp-ev"></span>
-        `;
-        row.querySelector(".sp-input").value = entry.name;
-        row.querySelector(".sp-role").textContent = entry.role || "unknown";
-        row.querySelector(".sp-ev").textContent = entry.evidence || "";
-        spContainer.appendChild(row);
-    }
-
-    spContainer.querySelectorAll(".sp-input").forEach((inp) => {
-        inp.addEventListener("input", (e) => {
-            const sp = Number(e.target.dataset.sp);
-            const cur = state.speakerMap.get(sp) || { name: "", role: "unknown", evidence: "" };
-            quickEdit(cur, "name", e.target.value);
-            state.speakerMap.set(sp, cur);
-            player.setSpeakerNames(state.speakerMap);
-            renderTranscriptOnly();
-        });
-    });
-    spContainer.querySelectorAll("[data-play]").forEach((btn) => {
-        btn.addEventListener("click", () => playSpeakerClip(Number(btn.dataset.play)));
-    });
-
-    renderTranscriptOnly();
-    $("results-card").hidden = false;
-}
-
-function renderTranscriptOnly() {
-    if (!state.combined) return;
-    const q = ($("search-box").value || "").trim().toLowerCase();
-    const hideAds = $("hide-ads")?.checked ?? false;
-    const out = $("transcript-list");
-    const html = [];
-    const seen = new Set();
-    for (const t of state.combined.turns) {
-        const name = state.speakerMap.get(t.speaker)?.name || `Speaker ${t.speaker}`;
-        const label = speakerLabel(seen, t.speaker, name);
-        if (hideAds && t.is_ad) continue;
-        if (q && !t.text.toLowerCase().includes(q) && !name.toLowerCase().includes(q)) continue;
-        const color = t.speaker === UNKNOWN ? "inherit" : COLORS[t.speaker % COLORS.length];
-        let adBadges = "";
-        if (t.is_ad && t.ad) {
-            adBadges = `<span class="ad-badge">AD · ${(t.ad.sponsor || "Sponsor").replace(/</g, "&lt;")}</span>`;
-        } else if (t.ad_spans?.length) {
-            adBadges = t.ad_spans
-                .map((s) => `<span class="ad-badge">AD ${fmtTime(s.start)}–${fmtTime(s.end)} · ${(s.sponsor || "Sponsor").replace(/</g, "&lt;")}</span>`)
-                .join(" ");
-        }
-        html.push(
-            `<div class="turn${t.is_ad ? " turn-ad" : ""}" data-start="${t.start}" data-end="${t.end}">
-                <div class="turn-head">
-                    <span class="ts">${fmtTime(t.start)}</span>
-                    <span class="spk" style="color:${color}">${label.replaceAll("&", "&amp;").replaceAll("<", "&lt;")}</span>
-                    ${adBadges}
-                </div>
-                <div class="turn-text">${t.text.replaceAll("&", "&amp;").replaceAll("<", "&lt;")}</div>
-            </div>`,
-        );
-    }
-    out.innerHTML = html.join("");
 }
 
 async function loadSample(slug) {
@@ -661,7 +672,7 @@ async function loadSample(slug) {
 async function loadNano(asrDir, { autoQ4 = true }, bench, signal) {
     if (!signal) setStage("asr", 0.05, "Loading transcription model…");
     const tAsrLoad0 = performance.now();
-    const { Transcriber } = await import("./asr/asr.js");
+    const { Transcriber } = await loadModule("./asr/asr.js");
     const initialQ4 = q4Choice;
     const transcriber = await Transcriber.load({
         base: "./",
@@ -683,7 +694,7 @@ async function loadNano(asrDir, { autoQ4 = true }, bench, signal) {
     return { transcriber, asrLoadMs: performance.now() - tAsrLoad0 };
 }
 
-async function transcribeAudio(dec, loaded, bench, tTotal0, deferGpu, { prefetch, decoderSlots }, onPartial, language) {
+async function transcribeAudio(dec, loaded, bench, tTotal0, deferGpu, { prefetch, decoderSlots }, onPartial, language, profileAsr) {
     const { transcriber, asrLoadMs, opening } = await loaded;
     try {
         log(`ASR loaded: device=${transcriber.device}, decoder=${transcriber.decoderDevice}, encoder=${transcriber.encoderFile}, source=${transcriber.source} (fetch ${(transcriber.loadMs / 1000).toFixed(1)}s, init ${(transcriber.initMs / 1000).toFixed(1)}s)`);
@@ -838,11 +849,16 @@ async function runPipeline(cover = "", { id = null, optimizeStep = false, autoDi
         let dirs = selection?.dirs;
         const modelDirs = () => dirs ??= resolveModelDirs();
         const language = $("speech-language").value;
-        const prepared = await prepareAudio(state.audioFile, {
+        const core = selection?.core ?? loadCore();
+        const [prepared] = await Promise.all([prepareAudio(state.audioFile, {
+            id3Bytes: media.id3Bytes,
             language: language === "auto" ? null : language,
             prefetch: asrOptions.prefetch,
             decoderSlots: asrOptions.decoderSlots,
-            load: async () => selection?.take() ?? loadNano((await modelDirs()).asrDir, asrOptions, bench),
+            load: async () => {
+                await core;
+                return selection?.take() ?? loadNano((await modelDirs()).asrDir, asrOptions, bench);
+            },
             show: result => {
                 const ms = performance.now() - tTotal0;
                 const preview = bench.stages.preview ??= { firstWordsMs: ms, words: 0 };
@@ -851,7 +867,7 @@ async function runPipeline(cover = "", { id = null, optimizeStep = false, autoDi
                 player.append(result);
                 player.status("Opening transcript · Decoding the rest of the episode…");
             },
-        });
+        }), loadEpisodeTools(core)]);
         pendingNano = prepared.early;
         const dec = prepared.dec;
         state.audioBuffer16k = dec.pcm;
@@ -861,6 +877,12 @@ async function runPipeline(cover = "", { id = null, optimizeStep = false, autoDi
         bench.stages.decode = { ms: Math.round(dec.ms) };
         log(`Decoded ${fmtTime(dec.duration)} (${dec.pcm.length.toLocaleString()} samples) in ${(dec.ms / 1000).toFixed(2)}s`);
 
+        const {
+            chaptersFromNotes, combineTranscript, prefixTranscript, speechPrefix, speakerStalls, UNKNOWN, runSpeechTasks,
+            buildChapterTitlePrompts, embedBeatsInBrowser, segmentChaptersFromBeats, startChapterEmbeddings,
+            classifyAdsFromBeats, maskDaiTurnsForSpeakerId, adsFromPublishedChapters,
+            extractShowNotesSponsors, tagTurnsAndChaptersWithAds, runLlmTasksInBrowser, editHistory, draftEpisode,
+        } = tools;
         if (!media.chapters) {
             const chapters = chaptersFromNotes(ep?.show_notes, dec.duration);
             if (chapters.length) usePublishedChapters(chapters, "show-notes");
@@ -872,6 +894,7 @@ async function runPipeline(cover = "", { id = null, optimizeStep = false, autoDi
         const chapterAds = !!state.chapterSource;
         const wantEmbeddings = wantChapters || wantSpeakerId || (wantAds && !chapterAds);
         const modelId = $("llm-model").value;
+        let dpRes = null;
         const llmOptions = {
             context: state.context || { show: {}, episode: {} },
             publishedChapters: state.chapterSource ? state.chapters : [],
@@ -909,15 +932,17 @@ async function runPipeline(cover = "", { id = null, optimizeStep = false, autoDi
                     speakers: llmRes.speakers,
                 };
                 log(`Speaker ID complete: ${llmRes.speakers.map((s) => `S${s.id}=${s.name} (${s.role})`).join(", ")}`);
-                renderSpeakersAndTranscript({ namesOnly: true });
+                panel.renderSpeakersAndTranscript({ namesOnly: true });
                 post.namesReadyMs = elapsedPost();
                 bench.stages.speakerId.visibleMs = Math.round(performance.now() - tTotal0);
             },
             onChapterProgress: (msg, frac) => setStage("chapters", frac, msg),
             onChapterTitle: (i, title) => {
+                if (controller.signal.aborted || dpRes?.chapters !== state.chapters ||
+                    !Number.isInteger(i) || !state.chapters[i]) return;
                 post.firstTitleMs ??= elapsedPost();
                 post.lastTitleMs = elapsedPost();
-                Object.assign(state.chapters[i], title);
+                applyChapterTitle(state.chapters[i], title);
                 player.setChapters(state.chapters);
             },
             onLog: log,
@@ -925,20 +950,20 @@ async function runPipeline(cover = "", { id = null, optimizeStep = false, autoDi
 
         const webLLM = modelId.startsWith("webllm:");
         let stalled = false, namingReady;
+        const joinPrefix = prefixTranscript();
         const prefix = speechPrefix((segments, seconds, separated) => {
             const canName = wantSpeakerId && !naming && webLLM;
             const remaining = dec.duration - seconds;
             if (stalled || dec.duration < 900 || seconds >= dec.duration ||
                 (!embeddings && remaining < 90) || !(wantEmbeddings || canName)) return;
             try {
-                const words = segments.flatMap(s => s.words || []);
-                if (!bench.stages.overlap && speakerStalls(words, separated).length) {
+                if (!bench.stages.overlap && speakerStalls(segments.flatMap(s => s.words || []), separated).length) {
                     stalled = true;
                     return;
                 }
-                const { turns } = combineTranscript(words, { ...separated, unresolved: [] });
+                const { turns, unchanged } = joinPrefix(segments, separated);
                 bench.stages.overlap ??= { startMs: Math.round(performance.now() - tTotal0), seconds };
-                if (embeddings) embeddings.update(turns);
+                if (embeddings) embeddings.update(turns, unchanged);
                 else if (wantEmbeddings) embeddings = startChapterEmbeddings(turns, log, new Map([[UNKNOWN, { name: "Unknown speaker" }]]));
                 const startNaming = canName && turns.length > 20 && remaining >= 90;
                 if (startNaming) {
@@ -964,6 +989,7 @@ async function runPipeline(cover = "", { id = null, optimizeStep = false, autoDi
         });
 
         // Speaker separation needs the full recording. Nano may already have the opening.
+        const { profileAsr, profileSpeechOverlap } = tools;
         const { asrDir, diarDir } = await modelDirs();
         log(`Model sources: ASR=${asrDir} | Diarize=${diarDir}`);
         const diarMode = $("diar-backend")?.value || "webgpu";
@@ -979,7 +1005,7 @@ async function runPipeline(cover = "", { id = null, optimizeStep = false, autoDi
                 speakers.then(result => prefix.speakers(result.diarRes));
                 const loaded = pendingNano ?? selection?.take() ?? loadNano(asrDir, asrOptions, bench);
                 pendingNano = null; // transcribeAudio owns disposal from here
-                const transcription = transcribeAudio(dec, loaded, bench, tTotal0, deferGpu, asrOptions, prefix.transcript, language);
+                const transcription = transcribeAudio(dec, loaded, bench, tTotal0, deferGpu, asrOptions, prefix.transcript, language, profileAsr);
                 // BGE uses the CPU. Wait for a GPU slot before adding WebLLM
                 // to the two speech models, which can exhaust device memory.
                 namingReady = Promise.race([speakers, transcription]).catch(() => null);
@@ -1042,12 +1068,11 @@ async function runPipeline(cover = "", { id = null, optimizeStep = false, autoDi
         }
         bench.stages.combine = { ms: Math.round(combMs), turns: combined.turns.length, smoothed: combined.smoothed };
         log(`Combined into ${combined.turns.length} turns in ${combMs.toFixed(0)} ms (${combined.smoothed} smoothed)`);
-        renderSpeakersAndTranscript();
+        panel.renderSpeakersAndTranscript();
 
         // 4a. Shared BGE-small beat embeddings (reused by chapters, DAI speaker masking, and opt-in external ads)
-        let dpRes = null;
         if (!state.chapterSource) renderChapters();
-        renderAds();
+        panel.renderAds();
 
         const postStart = performance.now();
         const post = bench.stages.postprocess = {};
@@ -1097,13 +1122,12 @@ async function runPipeline(cover = "", { id = null, optimizeStep = false, autoDi
             })
             : Promise.resolve(null);
 
-        // The local classifier uses the full PCM. Release it only after that
-        // consumer finishes and the media element is ready to play clips.
+        // The classifier is the last PCM consumer. Keep the Web Audio fallback
+        // only if the local recording isn't available for review clips.
         adClassifierPromise.then(result => {
             if (result) post.adScanMs = result.ms;
             const audio = $("player").querySelector("audio");
-            if (navigator.deviceMemory == null && episodeUrl && audio?.readyState >= 1 &&
-                !audio.error && state.audioBuffer16k === dec.pcm) {
+            if (episodeUrl && audio?.readyState >= 1 && !audio.error && state.audioBuffer16k === dec.pcm) {
                 bench.stages.decode.releasedPcmBytes = dec.pcm.byteLength;
                 state.audioBuffer16k = dec.pcm = null;
             }
@@ -1126,9 +1150,9 @@ async function runPipeline(cover = "", { id = null, optimizeStep = false, autoDi
                 ads: state.ads,
             };
             log(`Using ${state.ads.length} ad(s) from ${sourceLabel} chapters (${adSec.toFixed(0)}s total).`);
-            renderAds();
+            panel.renderAds();
             renderChapters();
-            renderTranscriptOnly();
+            panel.renderTranscriptOnly();
         } else if (wantAds) {
             setStage("ads", 0.15, "Classifying external ads...");
             adsTask = adClassifierPromise.then(clsRes => {
@@ -1152,9 +1176,9 @@ async function runPipeline(cover = "", { id = null, optimizeStep = false, autoDi
                     ads: state.ads,
                 };
                 log(`External ads classified in ${clsRes.ms}ms: ${state.ads.length} ad(s) (${adSec.toFixed(0)}s total)`);
-                renderAds();
+                panel.renderAds();
                 renderChapters();
-                renderTranscriptOnly();
+                panel.renderTranscriptOnly();
             });
         } else {
             setStage("ads", 1, "Skipped");
@@ -1229,13 +1253,9 @@ async function runPipeline(cover = "", { id = null, optimizeStep = false, autoDi
             state.llmResult = llmRes;
             Object.assign(post, llmRes.generation, { modelLoadMs: Math.round(llmRes.loadMs) });
 
-            if (wantChapters && dpRes) {
+            if (wantChapters && dpRes && state.chapters === dpRes.chapters) {
                 for (let i = 0; i < state.chapters.length; i++) {
-                    const titled = llmRes.chapterTitles?.[i];
-                    if (titled) {
-                        state.chapters[i].title = titled.title || state.chapters[i].title;
-                        state.chapters[i].summary = titled.summary || "";
-                    }
+                    applyChapterTitle(state.chapters[i], llmRes.chapterTitles?.[i]);
                 }
                 if (state.ads.length) tagTurnsAndChaptersWithAds(combined.turns, state.chapters, state.ads, dec.duration);
                 const chTotalMs = dpRes.embedLoadMs + dpRes.embedRunMs + dpRes.dpMs + (llmRes.chapterGenMs || 0);
@@ -1317,8 +1337,11 @@ async function runPipeline(cover = "", { id = null, optimizeStep = false, autoDi
         log(`ALL DONE in ${(totalMs / 1000).toFixed(1)}s!`);
     } catch (err) {
         if (bench.stages.preview && !bench.stages.preview.verified) player.transcript();
-        player.status(`Processing stopped. ${err.message || err} Use Open episode to try again.`);
-        if (!state.chapters.length) player.setChapters([], "Chapters unavailable.");
+        if (!player) inputMessage(err.message);
+        else {
+            player.status(`Processing stopped. ${err.message || err} Use Open episode to try again.`);
+            if (!state.chapters.length) player.setChapters([], "Chapters unavailable.");
+        }
         bench.error = errorDetails(err);
         log(`ERROR: ${err?.message || err}`);
         console.error(err);
@@ -1350,6 +1373,7 @@ $("rss-file").addEventListener("change", async (e) => {
     const f = e.target.files?.[0];
     if (!f) return;
     const xml = await f.text();
+    if (f !== $("rss-file").files[0] || $("run-btn").disabled) return;
     const epQuery = $("rss-episode")?.value || "";
     let context;
     try { context = parseRssXml(xml, epQuery); }
@@ -1381,14 +1405,17 @@ setupFeed({
         if (native?.enabled()) return;
         const bench = { env: window.__podcastBench?.env };
         const dirs = resolveModelDirs();
+        // Share the retryable core request with early recognition. Importing
+        // the transcriber before this resolves can cache a failed WASM import.
+        const core = loadCore();
         const model = prepareSelectedModel(async () => {
-            const { asrDir } = await dirs;
+            const [{ asrDir }] = await Promise.all([dirs, core]);
             signal.throwIfAborted();
             const loaded = await loadNano(asrDir, {}, bench, signal);
             if (!signal.aborted) onReady();
             return loaded;
         }, signal);
-        return { ...model, dirs, bench };
+        return { ...model, dirs, bench, core };
     },
     transcribe(file, context, cover, id, selection) {
         state.audioFile = file;
@@ -1413,10 +1440,6 @@ $("load-sample-btn").addEventListener("click", async () => {
 });
 
 $("run-btn").addEventListener("click", () => startProcessing());
-$("search-box").addEventListener("input", renderTranscriptOnly);
-$("hide-ads")?.addEventListener("change", renderTranscriptOnly);
-$("export-md-btn").addEventListener("click", () => exportMarkdown(state));
-$("export-chapters-btn").addEventListener("click", () => exportChaptersJson(state));
 $("export-ads-btn")?.addEventListener("click", exportAdsJson);
 
 // Expose helper for automated browser testing
@@ -1435,47 +1458,130 @@ if (localServer) window.__runSample = async (slug, {
     return window.__podcastBench;
 };
 
-async function loadAvailableSamples(openId) {
-    try {
-        const resp = await fetch("/api/samples");
-        if (!resp.ok) throw new Error("Could not load the local library.");
-        const samples = await resp.json();
-        if (!Array.isArray(samples)) throw new Error("Invalid library response.");
-        if (openId && !samples.some(s => s.slug === openId && s.ready)) throw new Error("Episode unavailable.");
-        if (!samples.length) return;
-        const sel = $("sample-select");
-        sel.replaceChildren();
-        for (const s of samples) {
-            const opt = document.createElement("option");
-            opt.value = s.slug;
-            opt.textContent = s.label;
-            opt.dataset.ready = String(s.ready);
-            sel.appendChild(opt);
+// A slow local catalog must not replace a recording or feed the listener
+// has selected since navigation. Native completion still opens its own job.
+let choseSource = false;
+$("studio").addEventListener("input", () => { choseSource = true; }, { once: true });
+$("studio").addEventListener("submit", () => { choseSource = true; }, { once: true });
+
+function setupLocalLibrary() {
+    const controls = $("sample-controls"), select = $("sample-select");
+    const status = $("sample-status"), retry = $("retry-samples");
+    const urlEpisode = () => new URLSearchParams(location.search).get("episode");
+    let selected, summaryRequest, listRequest;
+
+    async function fetchSamples(query, signal) {
+        const timeout = AbortSignal.timeout(query ? 15000 : 60000);
+        const response = await fetch("/api/samples" + query, {
+            signal: AbortSignal.any?.([signal, timeout]) ?? signal,
+        });
+        if (!response.ok) throw new Error();
+        return response.json();
+    }
+
+    select.onchange = () => {
+        selected = select.value;
+        $("open-saved").hidden = select.selectedOptions[0]?.dataset.ready !== "true";
+    };
+
+    function listState(message, failed = false) {
+        status.hidden = !message;
+        status.textContent = message;
+        retry.hidden = !failed;
+        select.hidden = $("load-sample-btn").hidden = !!message;
+        if (message) {
+            select.replaceChildren();
+            $("open-saved").hidden = true;
         }
-        $("sample-controls").hidden = false;
-        sel.onchange = () => {
-            $("open-saved").hidden = sel.selectedOptions[0]?.dataset.ready !== "true";
-        };
-        const selected = openId || new URLSearchParams(location.search).get("episode");
-        if ((openId || !$("run-btn").disabled) && selected && samples.some(s => s.slug === selected && s.ready)) {
-            sel.value = selected;
-            await openSaved(selected);
+    }
+
+    async function loadList() {
+        listRequest?.abort();
+        listState("Loading local episodes…");
+        if (!controls.open) return;
+        listRequest = new AbortController();
+        const { signal } = listRequest;
+        try {
+            const samples = await fetchSamples("", signal);
+            if (signal.aborted || !controls.open) return;
+            if (!Array.isArray(samples)) throw new Error();
+            if (!samples.length) return listState("No local episodes found.", true);
+
+            const options = document.createDocumentFragment();
+            for (const sample of samples) {
+                if (!sample.slug || typeof sample.slug !== "string") throw new Error();
+                const option = new Option(sample.label, sample.slug);
+                option.dataset.ready = String(sample.ready);
+                option.selected = sample.slug === selected;
+                options.append(option);
+            }
+            select.replaceChildren(options);
+            listState("");
+            select.onchange();
+        } catch {
+            if (!signal.aborted) listState("Could not load the local library.", true);
         }
-        sel.onchange();
-    } catch {
-        if (openId) inputMessage("Episode saved. Reload the local player to open it.");
+    }
+    controls.ontoggle = retry.onclick = loadList;
+
+    return async function refresh(openId) {
+        // Native completion supersedes both startup and any pre-save listing.
+        summaryRequest?.abort();
+        listRequest?.abort();
+        summaryRequest = new AbortController();
+        const { signal } = summaryRequest;
+        const requested = openId || urlEpisode() || "";
+        if (openId) selected = openId;
+        if (controls.open) listState("Loading local episodes…");
+        try {
+            const data = await fetchSamples("?summary=" + encodeURIComponent(requested), signal);
+            if (signal.aborted) return;
+            // Older servers ignore the query and return the full array.
+            const { available, ready } = Array.isArray(data)
+                ? { available: !!data.length, ready: data.some(s => s.slug === requested && s.ready) }
+                : data;
+            if (typeof available !== "boolean" || typeof ready !== "boolean" || (openId && !ready)) {
+                throw new Error();
+            }
+            controls.hidden = !available;
+            const autoOpen = requested && ready && (openId || (!choseSource && !$("run-btn").disabled && requested === urlEpisode()));
+            if (autoOpen) selected = requested;
+            if (controls.open && available) loadList();
+            if (autoOpen) await openSaved(requested);
+        } catch {
+            if (signal.aborted || !openId) return;
+            inputMessage("Episode saved. Reload the local player to open it.");
+            controls.hidden = false;
+            if (controls.open) loadList();
+        }
+    };
+}
+
+// A selection can precede the module script, especially on a cold connection.
+$("run-btn").disabled = false;
+for (const id of ["audio-file", "rss-file"]) {
+    if ($(id).files.length) {
+        choseSource = true;
+        $(id).dispatchEvent(new Event("change"));
     }
 }
+window.finishStartup?.();
 
 detectEnv();
 if (localServer) {
+    const loadAvailableSamples = setupLocalLibrary();
     try {
-        const response = await fetch("/api/native", { cache: "no-store" });
+        const response = await fetch("/api/native", { cache: "no-store", signal: AbortSignal.timeout(15000) });
         const config = response.ok && await response.json();
         if (config.enabled) {
-            const { setupNative } = await import("./native.js");
+            const { setupNative } = await loadModule("./native.js");
+            const alreadyProcessing = $("run-btn").disabled || episodeUrl;
             native = setupNative({ setBusy, message: inputMessage, open: loadAvailableSamples,
                 current: config.job, catalog: config.catalog });
+            if (alreadyProcessing && config.job?.state !== "running") {
+                $("processor").value = "browser";
+                $("processor").dispatchEvent(new Event("change"));
+            }
         }
     } catch (error) {
         console.warn("Native processing unavailable", error);

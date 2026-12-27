@@ -1,7 +1,7 @@
 // Adapted for Podcast Transcriber from rjwittams/earshot (Apache-2.0). See LICENSE.
 // Model files on this device: which files a model needs here, where they are stored, and fetching them.
 // No ONNX Runtime here, so the page can ask what's stored without loading it.
-export const LANGUAGES = ["ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh"];
+export { LANGUAGES } from "./languages.js";
 export const CACHE_NAME = "cohere-transcribe-web-v1";
 /** The key the voice model is stored under on this device (a new file needs a new key). */
 export const VOICE_KEY = "wespeaker-resnet34-LM";
@@ -163,6 +163,51 @@ async function opfsWrite(dir, name, buf) {
         return false;
     }
 }
+// The nano encoder fits under this limit. Larger files still work without
+// reserving an arbitrary amount of memory on the strength of a header.
+const MAX_PREALLOCATE = 256 * 1024 * 1024;
+async function readModelBytes(res, onProgress, signal) {
+    const length = res.headers.get("content-length");
+    const total = Number(length) || 0;
+    const encoding = res.headers.get("content-encoding")?.toLowerCase();
+    let buf;
+    if ((!encoding || encoding === "identity") && /^\d+$/.test(length) && total > 0 && total <= MAX_PREALLOCATE) {
+        try { buf = new Uint8Array(total); }
+        catch { /* try collecting chunks under memory pressure */ }
+    }
+    const reader = res.body.getReader();
+    const parts = [];
+    let got = 0;
+    // Read through EOF even when the buffer is full. A read error must
+    // propagate before any bytes or completion marker reach storage.
+    for (;;) {
+        const { done, value } = await reader.read();
+        signal?.throwIfAborted();
+        if (done)
+            break;
+        if (buf && got + value.length <= total) {
+            buf.set(value, got);
+        } else {
+            if (buf) { // underestimated length: keep only the filled prefix
+                parts.push(buf.subarray(0, got));
+                buf = null;
+            }
+            parts.push(value);
+        }
+        got += value.length;
+        onProgress?.(got, total);
+    }
+    // The WebGPU decoder consumes the entire backing ArrayBuffer.
+    if (buf)
+        return got === total ? buf : buf.slice(0, got);
+    buf = new Uint8Array(got);
+    let offset = 0;
+    for (const part of parts) {
+        buf.set(part, offset);
+        offset += part.length;
+    }
+    return buf;
+}
 /** Returns { buf, source: "opfs" | "cache" | "network" }. */
 export async function fetchCached(url, hash, onProgress, signal) {
     signal?.throwIfAborted();
@@ -203,24 +248,7 @@ export async function fetchCached(url, hash, onProgress, signal) {
     }
     if (!res.ok)
         throw new Error(`${host} answered ${res.status} ${res.statusText || "(an error)"}`.trim());
-    const total = Number(res.headers.get("content-length")) || 0;
-    const reader = res.body.getReader();
-    const parts = [];
-    let got = 0;
-    for (;;) {
-        const { done, value } = await reader.read();
-        if (done)
-            break;
-        parts.push(value);
-        got += value.length;
-        onProgress?.(got, total);
-    }
-    const buf = new Uint8Array(got);
-    let o = 0;
-    for (const p of parts) {
-        buf.set(p, o);
-        o += p.length;
-    }
+    const buf = await readModelBytes(res, onProgress, signal);
     if (!(dir && (await opfsWrite(dir, name, buf)))) {
         try {
             await cache?.put(cacheKey, new Response(buf));
