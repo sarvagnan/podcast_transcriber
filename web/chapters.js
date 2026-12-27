@@ -106,10 +106,17 @@ function beatTexts(beats) {
 // Start only complete batches. Rebatching can change padding and quantized
 // embeddings, so keep batch boundaries identical to a single full run.
 export function startChapterEmbeddings(turns, onLog, speakerMap) {
-    function completeBatches(partial) {
-        const texts = beatTexts(buildBeats(partial.slice(0, -1), speakerMap));
-        texts.length -= texts.length % batchSize;
-        return texts;
+    const beats = [];
+    let sent = 0;
+    function completeBatches(partial, unchanged = 0) {
+        // Beat splitting is local to a turn. Keep even the unsent fraction
+        // of a batch, replacing only beats from the recomputed suffix.
+        while (beats.length && beats.at(-1).turn >= unchanged) beats.pop();
+        for (const beat of buildBeats(partial.slice(unchanged, -1), speakerMap)) {
+            beat.turn += unchanged;
+            beats.push(beat);
+        }
+        return beatTexts(beats.slice(sent, beats.length - beats.length % batchSize));
     }
     const texts = completeBatches(turns);
     if (!texts.length) return null;
@@ -123,15 +130,15 @@ export function startChapterEmbeddings(turns, onLog, speakerMap) {
     };
     worker.postMessage({ texts, batchSize, early: true });
     onLog?.(`Starting chapter embeddings for ${texts.length} beats during transcription.`);
-    let sent = texts.length;
-    function update(partial) {
+    sent = texts.length;
+    function update(partial, unchanged) {
         if (failed) return;
-        const next = completeBatches(partial);
-        if (next.length <= sent) return;
+        const append = completeBatches(partial, unchanged);
+        if (!append.length) return;
         // Earlier turns may have changed. The worker validates the entire
         // submitted prefix against the final transcript before accepting it.
-        worker.postMessage({ append: next.slice(sent) });
-        sent = next.length;
+        worker.postMessage({ append });
+        sent += append.length;
         onLog?.(`Queued chapter embeddings through beat ${sent}.`);
     }
     return { update, cancel, take: () => failed ? null : worker };

@@ -49,8 +49,57 @@ export function speakerLabel(seen, id, name) {
     return name;
 }
 
+const endsSentence = text => /[.!?。！？؟]["'”’)]?$/.test(text);
+const startsPassage = (count, sentenceEnded) => count >= 85 || (count >= 46 && sentenceEnded);
+
+// A paragraph-only update must preserve the row's seek button and every
+// passage boundary that a fresh render would create.
+export function fitsPassage(row, words) {
+    return words.length > 0 && row.querySelector('button[data-at]')?.dataset.at === String(words[0].start) &&
+        !words.some((w, i) => i + 1 < words.length && startsPassage(i + 1, endsSentence(w.text)));
+}
+
+// Carry the matched prefix across turns (Knuth–Morris–Pratt). Grow the
+// fallback table only as far as the transcript actually matches a paste.
+function wordMatcher(q) {
+    const first = q[0], fallback = [0], owners = [];
+    let matched = 0, next = 0;
+    function advance(length, c) {
+        while (length && q[length] !== c) length = fallback[length - 1];
+        return q[length] === c ? length + 1 : 0;
+    }
+    return (text, word, found) => {
+        if (!matched && !text.includes(first)) return;
+        // Use UTF-16 offsets just like String.indexOf, including case expansions.
+        for (let i = 0; i < text.length; i++) {
+            matched = advance(matched, text[i]);
+            if (!matched) { next = 0; continue; }
+            // A ring of word indices maps the last q.length units to the DOM,
+            // even after falling back to a shorter overlapping prefix.
+            owners[next++] = word;
+            if (next === q.length) next = 0;
+            if (matched === q.length) {
+                found(owners[next], word);
+                matched = next = 0; // Non-overlapping results.
+            } else if (matched > fallback.length) {
+                fallback.push(advance(fallback[matched - 2], text[i]));
+            }
+        }
+    };
+}
+
 export function createPlayer(root, onTools, onEdit) {
     root.classList.add('episode-player');
+    // A long hidden transcript can retain 75 MiB. Without a memory hint, be
+    // conservative on touch devices while keeping narrow desktop windows fast.
+    const memory = navigator.deviceMemory;
+    const enoughMemory = memory == null
+        ? matchMedia('(pointer: fine) and (hover: hover)').matches
+        : memory >= 8;
+    // WebKit and Firefox currently rebuild skipped content at a cost to opening
+    // Chapters. Interactivity support distinguishes engines that reuse layout.
+    const retainLayout = enoughMemory && CSS.supports('interactivity: inert') && CSS.supports('content-visibility: hidden');
+    root.classList.toggle('retain-transcript', retainLayout);
     root.innerHTML = `
     <audio preload="auto"></audio>
     <header class="mast">
@@ -140,7 +189,15 @@ export function createPlayer(root, onTools, onEdit) {
     btn('close').onclick = () => $('.notes').close();
     $('.notes').onclick = e => { if (e.target === $('.notes')) $('.notes').close(); };
 
+    let releaseTimer;
     function tab(browse) {
+        // Retain layout only for short visits. Let the browser apply the change
+        // on its next render, including when a background tab resumes.
+        if (retainLayout) {
+            clearTimeout(releaseTimer);
+            if (browse) releaseTimer = setTimeout(() => root.classList.remove('retain-transcript'), 15000);
+            else root.classList.add('retain-transcript');
+        }
         root.classList.toggle('browsing', browse);
         btn('read').setAttribute('aria-pressed', !browse);
         btn('browse').setAttribute('aria-pressed', browse);
@@ -212,10 +269,12 @@ export function createPlayer(root, onTools, onEdit) {
         }
         position(preview ?? audio.currentTime);
     }
+    let keepReadingPosition = false;
     audio.onloadedmetadata = () => {
         if (Number.isFinite(audio.duration)) duration = audio.duration;
         timeline();
-        sync(true);
+        sync(!keepReadingPosition);
+        keepReadingPosition = false;
     };
     seek.oninput = () => { preview = Number(seek.value); position(preview); };
     seek.onchange = () => {
@@ -234,7 +293,8 @@ export function createPlayer(root, onTools, onEdit) {
     };
     seek.onpointerleave = () => { hover.hidden = true; };
     function reveal(el, pane = reader, center = false) {
-        if (!el || !pane.clientHeight) return;
+        // Measuring descendants of a skipped transcript would force layout during playback.
+        if (!el || pane.checkVisibility?.() === false || !pane.clientHeight) return;
         const top = el.getBoundingClientRect().top - pane.getBoundingClientRect().top;
         if (center || top < 18 || top + el.offsetHeight > pane.clientHeight - 30)
             pane.scrollTop += top - pane.clientHeight * .32;
@@ -249,6 +309,9 @@ export function createPlayer(root, onTools, onEdit) {
     reader.onkeydown = e => {
         if (['PageUp','PageDown','ArrowUp','ArrowDown','Home','End'].includes(e.key)) following(false);
     };
+    function showChapter(item) {
+        $('.track-text small').textContent = [item?.ad && 'Ad', item?.title, show].filter(Boolean).join(' · ');
+    }
     function sync(force = false) {
         const time = audio.currentTime;
         if (preview === null) {
@@ -259,7 +322,7 @@ export function createPlayer(root, onTools, onEdit) {
         if (ci !== chapter || force) {
             chapters[chapter]?.el.removeAttribute('aria-current');
             chapter = ci;
-            $('.track-text small').textContent = [chapters[ci]?.ad && 'Ad', chapters[ci]?.title, show].filter(Boolean).join(' · ');
+            showChapter(chapters[ci]);
             chapters[ci]?.el.setAttribute('aria-current','true');
             reveal(chapters[ci]?.el, list);
             btn('prev').hidden = btn('next').hidden = !chapters.length;
@@ -340,6 +403,10 @@ export function createPlayer(root, onTools, onEdit) {
         if (e.key === ' ') { e.preventDefault(); btn('play').click(); }
     });
 
+    function showCount() {
+        $('.matches span').textContent = hits.length ? (hit+1) + '/' + hits.length : 'No matches';
+        btn('up').disabled = btn('down').disabled = !hits.length;
+    }
     function showHit(step) {
         if (hits.length) {
             hits[hit]?.classList.remove('selected');
@@ -347,47 +414,132 @@ export function createPlayer(root, onTools, onEdit) {
             hits[hit].classList.add('selected');
             reveal(hits[hit], reader, true);
         }
-        $('.matches span').textContent = hits.length ? (hit+1) + '/' + hits.length : 'No matches';
-        btn('up').disabled = btn('down').disabled = !hits.length;
+        showCount();
     }
-    function find(keep = null) {
-        for (const el of reader.querySelectorAll('.match')) el.classList.remove('match','selected');
-        const q = search.value.trim().toLowerCase().replace(/\s+/g, ' ');
+
+    const precedes = (a, b) => a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING;
+    const query = () => search.value.trim().toLowerCase().replace(/\s+/g, ' ');
+    // Retain the index only while a search is open.
+    // Offsets are in the normalized string (lowercasing can change length).
+    let searchIndex = null, voices = null;
+    function indexWords() {
+        let text = '';
+        const starts = new Uint32Array(entries.length);
+        for (let i = 0; i < entries.length; i++) {
+            const { before, el } = entries[i];
+            if (text && before) text += ' ';
+            starts[i] = text.length;
+            text += el.textContent.toLowerCase().replace(/\s+/g, ' ');
+        }
+        return { text, starts };
+    }
+    function indexLabels(node) {
+        return Array.from(node.querySelectorAll('.voice'), label => [label, label.title.toLowerCase()]);
+    }
+    const marked = [];
+    function mark(el) {
+        // Multiple occurrences in one word count separately but share a highlight.
+        if (el === marked[marked.length - 1]) return;
+        el.classList.add('match');
+        marked.push(el);
+    }
+    let searchState = null;
+    function scan(first, labels) {
+        const { q, consume } = searchState;
+        const added = [];
+        function found(start, end) {
+            added.push(entries[start].el);
+            for (let i = Math.max(start, searchState.markedUntil); i <= end; i++)
+                mark(entries[i].el);
+            searchState.markedUntil = end + 1;
+        }
+        if (first) {
+            for (let i = first; i < entries.length; i++) {
+                const { before, el } = entries[i];
+                if (i && before) consume(' ', i, found);
+                consume(el.textContent.toLowerCase().replace(/\s+/g, ' '), i, found);
+            }
+        } else {
+            const { text, starts } = searchIndex ??= indexWords();
+            let i = 0, end = 0;
+            for (let pos = text.indexOf(q); pos >= 0; pos = text.indexOf(q, pos+q.length)) {
+                // Jump directly to sparse hits even near the end of a long episode.
+                let hi = starts.length;
+                while (i + 1 < hi) {
+                    const mid = (i + hi) >>> 1;
+                    if (starts[mid] <= pos) i = mid;
+                    else hi = mid;
+                }
+                added.push(entries[i].el);
+                end = pos + q.length;
+                for (let j = i; j < starts.length && starts[j] < end; j++) {
+                    mark(entries[j].el);
+                }
+            }
+            // Only an unmatched suffix shorter than q can start a future hit.
+            // Keep its word offsets, even if the suffix begins mid-word.
+            const cut = Math.max(end, text.length - q.length + 1);
+            // Seed the live matcher from only the unmatched end of the indexed scan.
+            if (cut < text.length) {
+                let suffix = starts.length - 1;
+                while (suffix > 0 && starts[suffix] > cut) suffix--;
+                for (let j = suffix; j < starts.length; j++)
+                    consume(text.slice(Math.max(cut, starts[j]), starts[j + 1]), j, found);
+            }
+        }
+
+        const wordHits = added.length;
+        for (const [label, title] of labels) {
+            if (title.includes(q)) {
+                mark(label);
+                added.push(label);
+            }
+        }
+        if (wordHits && added.length > wordHits)
+            added.sort((a, b) => {
+                const first = a.el ?? a, second = b.el ?? b;
+                return first === second ? 0 : precedes(first, second) ? -1 : 1;
+            });
+        return added;
+    }
+    function extendSearch(first, labels) {
+        const added = scan(first, labels);
+        if (!added.length) return;
+        // Only the first hit can span the boundary and precede old speaker hits.
+        let at = hits.length;
+        while (at && precedes(added[0], hits[at-1])) at--;
+        if (at < hits.length) {
+            hits.splice(at, 0, added.shift());
+            if (at <= hit) hit++;
+        }
+        for (const el of added) hits.push(el);
+        if (hit < 0) showHit(1);
+        else showCount();
+    }
+    function find(preserveSelection = false) {
+        for (const el of marked) el.classList.remove('match','selected');
+        marked.length = 0;
+        const q = query();
+        // A rename can insert speaker hits before a word with several matches.
+        const keep = preserveSelection && q === searchState?.q ? hits[hit] : null;
+        const occurrence = keep ? hit - hits.indexOf(keep) : 0;
         hits = [];
         hit = -1;
+        searchState = q ? { q, value: search.value, consume: wordMatcher(q), markedUntil: 0 } : null;
         if (q && matches.hidden) resumeFollow = follow;
         if (!q && !matches.hidden && resumeFollow) following(true);
         matches.hidden = !q;
-        if (!q) return;
+        if (!q) {
+            searchIndex = voices = null;
+            return;
+        }
         following(false);
-        let text = '';
-        const starts = entries.map(({ before, el }) => {
-            if (text && before) text += ' ';
-            const start = text.length;
-            text += el.textContent.toLowerCase().replace(/\s+/g, ' ');
-            return start;
-        });
-        let i = 0;
-        for (let pos = text.indexOf(q); pos >= 0; pos = text.indexOf(q, pos+q.length)) {
-            while (i + 1 < entries.length && starts[i + 1] <= pos) i++;
-            hits.push(entries[i].el);
-            for (let j = i; j < entries.length && starts[j] < pos + q.length; j++)
-                entries[j].el.classList.add('match');
-        }
-        for (const label of reader.querySelectorAll(".voice")) {
-            if (label.title.toLowerCase().includes(q)) {
-                label.classList.add("match");
-                hits.push(label);
-            }
-        }
-        if (hits.some(el => el.classList.contains("voice"))) {
-            hits.sort((a, b) => a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1);
-        }
-        const previous = hits.indexOf(keep);
-        if (previous >= 0) hit = previous - 1;
+        hits = scan(0, voices ??= indexLabels(reader));
+        const previous = keep ? hits.indexOf(keep) : -1;
+        if (previous >= 0) hit = previous + occurrence - 1;
         showHit(1);
     }
-    search.oninput = find;
+    search.oninput = () => find();
     search.onkeydown = e => {
         if (e.key === 'Enter') showHit(e.shiftKey ? -1 : 1);
         if (e.key === 'Escape') btn('clear').click();
@@ -415,13 +567,16 @@ export function createPlayer(root, onTools, onEdit) {
         else paragraph.dataset.before = before;
         sentence.append(el);
         destination.push({ start: w.start, before, el, sentence });
-        return /[.!?。！？؟]["'”’)]?$/.test(w.text) ? null : sentence;
+        return endsSentence(w.text) ? null : sentence;
     }
 
     // Keep playback and search attached to the words when a passage changes.
     function replacePassage(paragraph, words) {
         const first = entries.findIndex(entry => paragraph.contains(entry.el));
         const count = paragraph.querySelectorAll('[data-at]').length;
+        // A detached or rebuilt paragraph no longer identifies an entry
+        // range. Never splice at -1 or replace unrelated playback entries.
+        if (first < 0 || !count || !paragraph.contains(entries[first + count - 1]?.el)) return false;
         const updated = [];
         let sentence = null;
         paragraph.replaceChildren();
@@ -429,21 +584,25 @@ export function createPlayer(root, onTools, onEdit) {
         entries[active]?.el.classList.remove('now');
         entries[active]?.sentence.classList.remove('current');
         entries = entries.slice(0, first).concat(updated, entries.slice(first + count));
+        searchIndex = null;
         active = -1;
         sync();
-        if (search.value) find();
+        if (searchState || search.value) find();
+        return true;
     }
 
     function appendTurns(turns) {
+        const first = entries.length;
         const frag = document.createDocumentFragment();
         for (const [index, t] of turns.entries()) {
             if (!t.words?.length) continue;
             let row, paragraph, sentence, count = 0;
             for (const w of t.words) {
-                if (!row || count >= 85 || (count >= 46 && !sentence)) {
+                if (!row || startsPassage(count, !sentence)) {
                     row = document.createElement('article');
                     row.dataset.turn = index;
                     const ts = document.createElement('button');
+                    ts.disabled = deck.hidden;
                     ts.textContent = clock(w.start);
                     ts.dataset.at = w.start;
                     ts.title = 'Play from ' + ts.textContent;
@@ -470,11 +629,17 @@ export function createPlayer(root, onTools, onEdit) {
                 count++;
             }
         }
+        // A restored input value may have changed without an input event.
+        const value = search.value;
+        const labels = first && value === searchState?.value ? indexLabels(frag) : null;
         reader.append(frag);
-        if (search.value) find();
+        searchIndex = voices = null;
+        if (labels) extendSearch(first, labels);
+        else if (searchState || value.trim()) find();
         sync();
     }
     reader.onclick = e => {
+        if (!audio.hasAttribute('src')) return;
         const word = e.target.closest(root.classList.contains('editing') ? 'button[data-at]' : '[data-at]');
         if (word && !window.getSelection()?.toString()) {
             following(true);
@@ -484,6 +649,7 @@ export function createPlayer(root, onTools, onEdit) {
     function transcript(turns = [], empty = 'Waiting for transcript…') {
         seen.clear();
         entries = [];
+        marked.length = 0;
         active = -1;
         reader.replaceChildren();
         if (!turns.length) {
@@ -494,7 +660,32 @@ export function createPlayer(root, onTools, onEdit) {
         }
         appendTurns(turns);
     }
+    function chapterText(row, item) {
+        if (row.title !== item.title) {
+            row.title = item.title;
+            row.label.textContent = item.title;
+            if (row === chapters[chapter]) showChapter(row);
+        }
+        if (row.summary !== item.summary) {
+            row.summary = item.summary;
+            const summary = row.label.nextElementSibling;
+            if (item.summary) {
+                const el = summary || document.createElement('small');
+                el.textContent = item.summary;
+                if (!summary) row.label.after(el);
+            } else summary?.remove();
+        }
+    }
     function setChapters(items, empty = 'Waiting for chapters…', editRow) {
+        // Titles stream into existing objects. Only reuse ordinary rows with
+        // unchanged seek targets and badges. Editor rows own their own inputs.
+        if (!editRow && items.length && items.length === chapters.length &&
+            list.children.length === items.length && chapters.every((row, i) =>
+                row.item === items[i] && row.start === items[i].startTime && row.ad === items[i].is_ad &&
+                row.el === list.children[i] && row.el.contains(row.label))) {
+            chapters.forEach((row, i) => chapterText(row, items[i]));
+            return;
+        }
         chapter = -1;
         list.replaceChildren();
         $('.count').textContent = items.length || '';
@@ -506,26 +697,22 @@ export function createPlayer(root, onTools, onEdit) {
             }
             const el = document.createElement('button');
             const body = document.createElement('div');
-            const title = document.createElement('b');
-            title.textContent = item.title;
+            const label = document.createElement('b');
             if (item.is_ad) {
                 const badge = document.createElement('span');
                 badge.className = 'ad-label';
                 badge.textContent = 'Ad';
                 body.append(badge);
             }
-            body.append(title);
-            if (item.summary) {
-                const summary = document.createElement('small');
-                summary.textContent = item.summary;
-                body.append(summary);
-            }
+            body.append(label);
+            const row = { item, start: item.startTime, ad: item.is_ad, el, label };
+            chapterText(row, item);
             const time = document.createElement('time');
             time.textContent = clock(Math.round(item.startTime));
             el.append(time, body);
             el.onclick = () => { tab(false); following(true); jump(item.startTime); };
             list.append(el);
-            return { start: item.startTime, title: item.title, ad: item.is_ad, el };
+            return row;
         });
         if (!items.length) {
             const msg = document.createElement('p');
@@ -536,6 +723,24 @@ export function createPlayer(root, onTools, onEdit) {
         timeline();
         sync();
     }
+    function attachMedia({ src, art }, preservePosition = true) {
+        keepReadingPosition = preservePosition;
+        deck.hidden = btn('play').disabled = list.inert = !src;
+        if (preservePosition) {
+            for (const ts of reader.querySelectorAll('button[data-at]')) ts.disabled = false;
+        }
+        if (src) audio.src = src;
+        else {
+            audio.removeAttribute('src');
+            audio.load();
+        }
+        for (const image of root.querySelectorAll('.art img')) {
+            image.hidden = !art;
+            image.onerror = () => { image.hidden = true; };
+            if (art) image.src = art;
+            else image.removeAttribute('src');
+        }
+    }
     function load(data) {
         if (onEdit) btn('edit').hidden = true;
         audio.pause();
@@ -545,15 +750,10 @@ export function createPlayer(root, onTools, onEdit) {
         $('.track-text b').textContent = data.title;
         status();
         search.value = '';
+        searchState = null;
         matches.hidden = true;
         hits = [];
-        audio.src = data.src;
-        for (const image of root.querySelectorAll('.art img')) {
-            image.hidden = !data.art;
-            image.onerror = () => { image.hidden = true; };
-            if (data.art) image.src = data.art;
-            else image.removeAttribute('src');
-        }
+        attachMedia(data, false);
         $('h1').textContent = data.title;
         document.title = data.title + ' · Podcast Transcriber';
         $('.meta').replaceChildren();
@@ -565,6 +765,7 @@ export function createPlayer(root, onTools, onEdit) {
         btn('notes').hidden = !data.notes;
         $('.notes p').textContent = data.notes || '';
         transcript(data.turns);
+        chapters = []; // Even identical chapter objects need new pins for a new duration.
         setChapters(data.chapters || []);
         following(true);
         reader.scrollTop = list.scrollTop = 0;
@@ -572,13 +773,12 @@ export function createPlayer(root, onTools, onEdit) {
         sync(true);
     }
     return {
-        load, transcript, setChapters, status, replacePassage,
+        load, attachMedia, transcript, setChapters, status, replacePassage,
         renameChapter(start, title) {
             const item = chapters.find(c => c.start === start);
             if (!item) return;
             item.title = title;
-            if (chapters[chapter] === item)
-                $('.track-text small').textContent = [item.ad && 'Ad', title, show].filter(Boolean).join(' · ');
+            if (chapters[chapter] === item) showChapter(item);
         },
         enableEditing() { if (onEdit) btn('edit').hidden = false; },
         setSpeakerNames(speakers) {
@@ -588,9 +788,13 @@ export function createPlayer(root, onTools, onEdit) {
                 const id = Number(label.dataset.speaker);
                 labelVoice(label, id, speakers.get(id)?.name ?? label.title);
             }
-            if (search.value) find(hits[hit]);
+            voices = null;
+            if (searchState || search.value) find(true);
         },
-        append(turn) { reader.querySelector('.empty')?.remove(); appendTurns([turn]); },
+        append(turn) {
+            if (reader.firstElementChild?.classList.contains('empty')) reader.firstElementChild.remove();
+            appendTurns([turn]);
+        },
         pause() { audio.pause(); },
         refresh() { sync(true); }
     };

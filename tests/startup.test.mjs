@@ -78,14 +78,16 @@ test("all samples and cuts must match, including a cut changed by later audio", 
     assert.equal(sameOpening(opening, pcm), false);
 });
 
-function scenario({ short = false, browser = desktop, infer, model, language, size = mp3.size } = {}) {
+function scenario({ short = false, browser = desktop, infer, model, language, size = mp3.size, id3Bytes } = {}) {
     const events = [], prefix = Promise.withResolvers(), full = Promise.withResolvers();
+    const slices = [];
     const extended = Promise.withResolvers();
     const file = {
         ...mp3, size,
         slice(start, end) {
             assert.equal(start, 0);
-            if (end !== 2 * 1024 ** 2) {
+            slices.push(end);
+            if (end > 4 * 1024 ** 2) {
                 assert.equal(end, Math.min((browser === noHints ? 12 : 20) * 1024 ** 2, Math.floor(size / 6)));
                 return { arrayBuffer: async () => "extended" };
             }
@@ -112,7 +114,7 @@ function scenario({ short = false, browser = desktop, infer, model, language, si
         },
     };
     const pending = prepareAudio(file, {
-        browser, language,
+        browser, language, id3Bytes,
         decode(which) {
             events.push(which);
             if (which === "extended") return extended.promise;
@@ -125,8 +127,51 @@ function scenario({ short = false, browser = desktop, infer, model, language, si
         },
         show() { events.push("show"); },
     });
-    return { pending, prefix, full, events, first, extended };
+    return { pending, prefix, full, events, first, extended, slices };
 }
+
+test("the first read grows to 4 MiB only for ID3 tags from 2 MiB up to 4 MiB", async () => {
+    const mib = 1024 ** 2;
+    for (const [id3Bytes, expected] of [
+        [undefined, 2], [2 * mib - 1, 2], [2 * mib, 4], [4 * mib - 1, 4], [4 * mib, 2],
+    ]) {
+        const { pending, prefix, full, slices } = scenario({ id3Bytes });
+        prefix.resolve();
+        await setImmediate();
+        full.resolve("all");
+        const { opening } = await (await pending).early;
+        assert.equal(opening.shown, 1);
+        assert.deepEqual(slices, [expected * mib]);
+    }
+});
+
+test("failed or cancelled large-tag previews never retry or start a model", async () => {
+    for (const name of ["EncodingError", "AbortError"]) {
+        const { pending, prefix, full, events, slices } = scenario({ id3Bytes: 3 * 1024 ** 2 });
+        prefix.reject(new DOMException("opening failed", name));
+        await setImmediate();
+        full.resolve("all");
+        assert.deepEqual(await pending, { dec: "all" });
+        assert.deepEqual(slices, [4 * 1024 ** 2]);
+        assert.deepEqual(events, ["prefix", "full"]);
+    }
+});
+
+test("full decode success or failure wins over a late large-tag opening", async () => {
+    for (const failed of [false, true]) {
+        const { pending, prefix, full, events } = scenario({ id3Bytes: 3 * 1024 ** 2, size: 48 * 1024 ** 2 });
+        if (failed) {
+            full.reject(Error("invalid audio"));
+            await assert.rejects(pending, /invalid audio/);
+        } else {
+            full.resolve("all");
+            assert.deepEqual(await pending, { dec: "all" });
+        }
+        prefix.resolve();
+        await setImmediate();
+        assert.deepEqual(events, ["prefix", "full"]);
+    }
+});
 
 test("starts recognition before full decode and returns the completed first chunk", async () => {
     const { pending, full, prefix, events, first } = scenario();
@@ -173,7 +218,7 @@ test("a failed or late prefix never delays or replaces the full decode", async (
 });
 
 test("small devices read only the full file", async () => {
-    const { pending, full, events } = scenario({ browser: {} });
+    const { pending, full, events } = scenario({ browser: {}, id3Bytes: 3 * 1024 ** 2 });
     full.resolve("all");
     assert.deepEqual(await pending, { dec: "all" });
     assert.deepEqual(events, ["full"]);
