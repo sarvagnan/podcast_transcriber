@@ -50,11 +50,14 @@ test("v2.2 artwork, encoder, comments and audio survive conversion to chaptered 
 
 test("v2.2 unsynchronisation is removed before reading frame lengths, invalid tags fail safely", async () => {
     const audio = Buffer.from([255,251,144,100]);
-    const frame = legacyFrame("PIC", "\0PNG", [3,0,255,226,1]);
-    const synced = Buffer.concat([frame.subarray(0,-2),Buffer.of(0),frame.subarray(-2)]);
-    const exported = await chapteredMP3(legacyMP3(synced,audio,128),chapters,3);
-    const {cover} = await embeddedMetadata(exported);
-    assert.deepEqual(Buffer.from(await cover.arrayBuffer()),Buffer.of(255,226,1));
+    const image = Buffer.of(255,0,0,255,226,1);
+    const frame = legacyFrame("PIC", "\0PNG", [3,0], image);
+    const synced = Buffer.concat([frame.subarray(0,-image.length),Buffer.of(255,0,0,0,255,0,226,1)]);
+    const input = legacyMP3(synced,audio,128);
+    for (const file of [input, await chapteredMP3(input,chapters,3)]) {
+        const {cover} = await embeddedMetadata(file);
+        assert.deepEqual(Buffer.from(await cover.arrayBuffer()),image);
+    }
     await assert.rejects(chapteredMP3(legacyMP3(frame,audio,64),chapters,3),/compressed/i);
     await assert.rejects(chapteredMP3(legacyMP3(frame.subarray(0,-1),audio),chapters,3),/invalid|truncated/i);
 });
