@@ -1097,13 +1097,12 @@ async function runPipeline(cover = "", { id = null, optimizeStep = false, autoDi
             })
             : Promise.resolve(null);
 
-        // The local classifier uses the full PCM. Release it only after that
-        // consumer finishes and the media element is ready to play clips.
+        // The classifier is the last PCM consumer. Keep the Web Audio fallback
+        // only if the local recording isn't available for review clips.
         adClassifierPromise.then(result => {
             if (result) post.adScanMs = result.ms;
             const audio = $("player").querySelector("audio");
-            if (navigator.deviceMemory == null && episodeUrl && audio?.readyState >= 1 &&
-                !audio.error && state.audioBuffer16k === dec.pcm) {
+            if (episodeUrl && audio?.readyState >= 1 && !audio.error && state.audioBuffer16k === dec.pcm) {
                 bench.stages.decode.releasedPcmBytes = dec.pcm.byteLength;
                 state.audioBuffer16k = dec.pcm = null;
             }

@@ -58,6 +58,10 @@ function wav() {
             if (path === "speech.js") return route.fulfill({ contentType: "text/javascript", body: `
                 export async function runSpeechTasks(pcm, options, transcribe) {
                     window.runs = (window.runs || 0) + 1;
+                    // The mock can finish before the player has read the WAV metadata.
+                    const audio = document.querySelector("#player audio");
+                    if (!audio.readyState) await new Promise(resolve =>
+                        audio.addEventListener("loadedmetadata", resolve, { once: true }));
                     return { words: await transcribe(Promise.resolve({})),
                         diarRes:{ frames:2000, probs:new Float32Array(16000).fill(1), talkTime:{0:10}, segments:[] },
                         loadMs:1, runMs:1 };
@@ -86,6 +90,8 @@ function wav() {
         await selectFeed();
         await processEpisode();
         assert.equal(await page.evaluate(() => window.requestedLanguage), null);
+        assert.equal(await page.evaluate(() => window.__podcastBench.stages.decode.releasedPcmBytes),
+            20 * 16000 * Float32Array.BYTES_PER_ELEMENT);
         assert.deepEqual(await page.evaluate(() => window.__podcastBench.stages.asr.languages), ["en"]);
         await page.locator('.reader span[data-at="8"]').click();
         await page.waitForFunction(() => document.querySelector("audio").currentTime >= 8);
@@ -132,7 +138,11 @@ function wav() {
         assert.ok(!await page.isChecked("#save-episode"));
         await page.selectOption("#speech-language", "fr");
         await selectFeed();
+        // A player error must leave Web Audio previews available.
+        await page.locator("#player audio").evaluate(audio =>
+            Object.defineProperty(audio, "error", { value: { code: MediaError.MEDIA_ERR_DECODE } }));
         await processEpisode();
+        assert.equal(await page.evaluate(() => window.__podcastBench.stages.decode.releasedPcmBytes), undefined);
         assert.equal(await page.evaluate(() => window.requestedLanguage), "fr");
         assert.ok(await page.isHidden("#recent"));
         assert.ok(await page.isHidden(".notice"));
