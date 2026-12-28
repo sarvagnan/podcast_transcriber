@@ -17,3 +17,9 @@ run_worker_first = true
 name = "DOWNLOADS"
 namespace_id = "18765"
 simple = { limit = 20, period = 60 }
+
+# Keep preview downloads separate from the production rate limit.
+[[previews.ratelimits]]
+name = "DOWNLOADS"
+namespace_id = "18766"
+simple = { limit = 20, period = 60 }
