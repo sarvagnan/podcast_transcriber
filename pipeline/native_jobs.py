@@ -41,17 +41,27 @@ def read_context(raw):
         raise NativeError(str(exc)) from exc
 
 
-def native_episode(source):
+def native_episode_files(source):
+    """All inputs to native_episode, also used to invalidate cached edit limits."""
     base = source / "base"
-    context = json.loads((base / "context.json").read_text())
-    meta = json.loads((source / "episode_meta.json").read_text())
-    corrected = (base / "corrected.json").is_file()
-    transcript = json.loads((base / ("corrected.json" if corrected else "combined.json")).read_text())
+    return {
+        "context": base / "context.json", "meta": source / "episode_meta.json",
+        "corrected": base / "corrected.json", "combined": base / "combined.json",
+        "ads": base / "ads.json", "chapters": base / "chapters.json",
+    }
+
+
+def native_episode(source):
+    files = native_episode_files(source)
+    context = json.loads(files["context"].read_text())
+    meta = json.loads(files["meta"].read_text())
+    corrected = files["corrected"].is_file()
+    transcript = json.loads(files["corrected" if corrected else "combined"].read_text())
     if corrected:
         for turn in transcript["turns"]:
             turn["words"] = timed_words(turn)
-    ads = json.loads((base / "ads.json").read_text()) if (base / "ads.json").is_file() else {}
-    chapters = json.loads((base / "chapters.json").read_text())
+    ads = json.loads(files["ads"].read_text()) if files["ads"].is_file() else {}
+    chapters = json.loads(files["chapters"].read_text())
     return {"native": True, "title": context["episode"]["title"], "show": context["show"]["title"],
             "notes": context["episode"]["show_notes"], "turns": transcript["turns"],
             "speakers": transcript.get("speakers", {}), "adReport": ads or None,

@@ -8,6 +8,18 @@
 <link rel="stylesheet" href="./player.css">
 <style>
   [hidden] { display:none!important }
+  /* Keep the transcript layout for a quick trip to the studio. Only defer
+     display:none on exit, so startup stays hidden and longer visits release it. */
+  @supports (content-visibility: hidden) and (interactivity: inert) {
+    #player[hidden] {
+      transition: display 0s 15s allow-discrete;
+      position: fixed;
+      inset: 0;
+      visibility: hidden;
+      interactivity: inert;
+      content-visibility: hidden;
+    }
+  }
   body { font:15px/1.5 var(--body-font); color:var(--ink); }
   .wrap {
   --bg:var(--paper); --border:var(--line); --text:var(--ink); --accent:var(--primary); --bar-bg:var(--soft); --bar-fill:var(--primary);
@@ -73,6 +85,41 @@
   }
 </style>
 <link rel="stylesheet" href="./feed.css">
+<script>
+  // Remember the last submit or paste while the module graph is still loading.
+  // A newer edit cancels it so we never submit a replacement URL by mistake.
+  (() => {
+    const startup = new AbortController();
+    let form;
+    document.addEventListener("submit", event => {
+      event.preventDefault();
+      form = event.target;
+    }, { signal: startup.signal });
+    document.addEventListener("input", event => {
+      form = event.target.id === "rss-url" && event.inputType === "insertFromPaste"
+        ? event.target.form : null;
+      if (event.target.id === "country") event.target.dataset.edited = "true";
+    }, { signal: startup.signal });
+    document.addEventListener("DOMContentLoaded", () => {
+      const message = document.getElementById("input-message");
+      message.hidden = false;
+      message.textContent = "Could not start the player. Check your connection and reload the page.";
+    }, { signal: startup.signal });
+    window.finishStartup = () => {
+      startup.abort();
+      delete window.finishStartup;
+      form?.requestSubmit();
+    };
+  })();
+</script>
+<script type="module" src="./app.js"></script>
+<link rel="modulepreload" fetchpriority="low" href="./core_instance.js">
+<link rel="modulepreload" fetchpriority="low" href="./feed.js">
+<link rel="modulepreload" fetchpriority="low" href="./language.js">
+<link rel="modulepreload" fetchpriority="low" href="./library.js">
+<link rel="modulepreload" fetchpriority="low" href="./recent.js">
+<link rel="modulepreload" fetchpriority="low" href="./rss.js">
+<link rel="modulepreload" fetchpriority="low" href="./asr/languages.js">
 </head>
 <body>
 <main id="player" hidden tabindex="-1"></main>
@@ -115,8 +162,10 @@
 
   <details class="card" id="generation-settings"><summary>Generation settings</summary>
     <div class="row">
-      <select id="diar-backend">
+      <select id="diar-backend" aria-label="Speaker separation">
         <option value="webgpu">Diarize: Nemotron-3 FP32 (WebGPU, 396 MB)</option>
+        <option value="fused">Fused speaker separation · Experimental (WebGPU, 396 MB)</option>
+        <option value="transcript-first">Transcript first · Speaker labels later (WebGPU, 396 MB)</option>
         <option value="wasm">Diarize: Nemotron-3 INT8 (WASM, 103 MB)</option>
       </select>
       <label style="display:flex;align-items:center;gap:6px;">
@@ -153,7 +202,7 @@
     <button type="button" id="more-episodes" class="quiet" hidden>Show more episodes</button>
   </section>
   <div id="download-panel" hidden>
-    <div><strong id="download-title"></strong><span id="download-message" role="status"></span></div>
+    <div><strong id="download-title"></strong><span id="download-message" role="status"></span><span id="download-model"></span></div>
     <button type="button" id="cancel-download">Cancel</button>
   </div>
   <p id="input-message" role="status" hidden></p>
@@ -166,11 +215,13 @@
 
   <details class="card" id="sample-controls" hidden>
     <summary>Saved local episodes</summary>
+    <span id="sample-status" class="muted" role="status"></span>
+    <button type="button" class="quiet" id="retry-samples" hidden>Retry</button>
     <div class="row">
-      <select id="sample-select" aria-label="Local episode"></select>
-      <button type="button" class="primary" id="open-saved">Open episode</button>
+      <select id="sample-select" aria-label="Local episode" hidden></select>
+      <button type="button" class="primary" id="open-saved" hidden>Open episode</button>
     </div>
-    <button type="button" class="quiet" id="load-sample-btn">Use this audio for a new transcript</button>
+    <button type="button" class="quiet" id="load-sample-btn" hidden>Use this audio for a new transcript</button>
   </details>
 
   <details class="card" id="new-episode">
@@ -192,7 +243,7 @@
       <div class="muted" id="rss-label">none</div>
     </details>
     <div class="row">
-      <button type="button" class="primary" id="run-btn">Open player &amp; transcribe</button>
+      <button type="button" class="primary" id="run-btn" disabled>Open player &amp; transcribe</button>
       <span class="muted">Audio stays on this device. Models download on first use.</span>
     </div>
   </details>
@@ -268,6 +319,5 @@
   </section>
   </details>
 </div>
-<script type="module" src="./app.js"></script>
 </body>
 </html>

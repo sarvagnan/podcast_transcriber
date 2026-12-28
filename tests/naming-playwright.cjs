@@ -14,12 +14,15 @@ const { chromium } = require(process.env.PW || "playwright");
                 export function loadTransformers() {}
                 export async function loadWebLLM() {
                     return { CreateMLCEngine: async () => ({
+                        interruptGenerate() {},
                         tokenize: text => ({ length: text.includes("Representative Turns") &&
                             text.includes("large") ? 4000 : 500 }),
                         chat: { completions: { create: async ({messages}) => {
                             if (messages[0].content.includes("EXTERNAL ADVERTISEMENT")) {
                                 self.postMessage({type:"log", msg:"ad call"});
-                                return {choices:[{message:{content:JSON.stringify({verdict:"editorial_content",ads:[]})}}]};
+                                return (async function* () {
+                                    yield {choices:[{delta:{content:JSON.stringify({verdict:"editorial_content",ads:[]})}}]};
+                                })();
                             }
                             const full = messages[1].content.includes("Representative Turns");
                             self.postMessage({type: "log", msg: full ? "full call" : "compact call"});

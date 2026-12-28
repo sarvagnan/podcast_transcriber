@@ -98,6 +98,58 @@ test("speaker separation starts alongside transcription and the join waits for b
     assert.ok(closed);
 });
 
+test("transcript first prepares speakers immediately and releases the GPU after the last word", async t => {
+    const { runSpeechTasks } = await import("../web/speech.js");
+    const transcript = Promise.withResolvers();
+    const events = [];
+    t.after(() => { delete globalThis.Worker; });
+    globalThis.Worker = class {
+        postMessage(message) {
+            if (message.transcriptReady) {
+                events.push("release");
+                this.onmessage({ data: { result: { diarRes: "labels" } } });
+            } else {
+                assert.equal(message.deferGpu, true);
+                events.push("prepare");
+            }
+        }
+        terminate() { events.push("stop"); }
+    };
+    const job = runSpeechTasks(new Float32Array(), { backend: "webgpu", deferGpu: true }, async () => {
+        events.push("transcribe");
+        const words = await transcript.promise;
+        events.push("complete");
+        return words;
+    }, assert.fail, assert.fail);
+    assert.deepEqual(events, ["prepare", "transcribe"]);
+    transcript.resolve(["hello"]);
+    assert.deepEqual(await job, { words: ["hello"], diarRes: "labels" });
+    assert.deepEqual(events, ["prepare", "transcribe", "complete", "release", "stop"]);
+});
+
+test("a failed speaker worker can fall back after transcript-first processing", async t => {
+    const { runSpeechTasks } = await import("../web/speech.js");
+    const transcript = Promise.withResolvers();
+    const stopped = Promise.withResolvers();
+    t.after(() => { delete globalThis.Worker; });
+    globalThis.Worker = class {
+        postMessage(message) {
+            assert.ok(!message.transcriptReady);
+            this.onerror({ message: "unavailable" });
+        }
+        terminate() { stopped.resolve(); }
+    };
+    const job = runSpeechTasks([], { backend: "webgpu", deferGpu: true }, () => transcript.promise,
+        assert.fail, err => assert.equal(err.message, "unavailable"),
+        async (_, options) => {
+            assert.equal(options.gpuReady, undefined);
+            return { diarRes: "fallback" };
+        });
+    await stopped.promise;
+    transcript.resolve([]);
+    assert.deepEqual(await job, { words: [], diarRes: "fallback" });
+});
+
 test("transcription failure stops the speaker worker", async t => {
     const { runSpeechTasks } = await import("../web/speech.js");
     let stopped = false;
@@ -212,7 +264,13 @@ test("late worker messages cannot publish names after cancellation or replace fi
     assert.deepEqual(names, ["Alex Lee"]);
 });
 
-test("dedicated module workers do not transitively import top-level-await core_wasm.js", async () => {
+test("model storage still exports the same language list as the feed", async () => {
+    const { LANGUAGES } = await import("../web/asr/languages.js");
+    const store = await import("../web/asr/modelstore.js");
+    assert.equal(store.LANGUAGES, LANGUAGES);
+});
+
+test("feed startup stays within budget and workers avoid top-level-await core_wasm.js", async () => {
     const { readFileSync } = await import("node:fs");
     const { fileURLToPath } = await import("node:url");
     const importRe = /(?:^|\n)\s*(?:import|export)\s+(?:[^'"]*?\s+from\s+)?["'](\.[^"']+)["']/g;
@@ -226,6 +284,23 @@ test("dedicated module workers do not transitively import top-level-await core_w
         }
         return seen;
     }
+    const entry = new URL("../web/app.js", import.meta.url);
+    const html = readFileSync(new URL("./index.html", entry), "utf8");
+    const modules = collectImports(entry);
+    for (const [, href] of html.matchAll(/<link rel="modulepreload"[^>]*href="([^"]+)"/g)) {
+        collectImports(new URL(href, entry), modules);
+    }
+    const startup = [...modules];
+    assert.ok(!startup.some(url => url.endsWith("/core_wasm.js")), "feed setup must work without the processing core");
+    assert.ok(!startup.some(url => url.endsWith("/asr/modelstore.js")), "language selection must not load model storage");
+    for (const module of ["player.js", "details.js", "exports.js"]) {
+        assert.ok(!startup.some(url => url.endsWith("/" + module)), `cold feed must not fetch ${module}`);
+    }
+    const inline = [...html.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/g)]
+        .reduce((sum, match) => sum + Buffer.byteLength(match[1]), 0);
+    const bytes = startup.reduce((sum, url) => sum + readFileSync(new URL(url)).length, inline);
+    assert.ok(bytes < 149_240, `startup JS (${bytes} bytes) must stay below 10% of the original 1,492,398 bytes`);
+
     for (const workerFile of ["../web/llm_worker.js", "../web/diar_worker.js", "../web/embed_worker.js"]) {
         const graph = [...collectImports(new URL(workerFile, import.meta.url))];
         assert.equal(
@@ -234,4 +309,74 @@ test("dedicated module workers do not transitively import top-level-await core_w
             `${workerFile} must not statically import core_wasm.js (top-level await drops initial Worker postMessage)`,
         );
     }
+});
+
+
+test("a failed fused speaker step retries on the original graph", async t => {
+    const { runSpeechTasks } = await import("../web/speech.js");
+    const options = { backend: "webgpu", optimizeStep: "fused" };
+    t.after(() => { delete globalThis.Worker; });
+    globalThis.Worker = class {
+        postMessage(request) {
+            assert.equal(request.optimizeStep, "fused");
+            this.onmessage({ data: { error: "unsupported rotation" } });
+        }
+        terminate() {}
+    };
+    const result = await runSpeechTasks([], options, async () => [], assert.fail,
+        error => assert.match(error.message, /unsupported rotation/),
+        async (_, retry) => {
+            assert.deepEqual(retry, { backend: "webgpu", optimizeStep: false });
+            return { diarRes: "original" };
+        });
+    assert.equal(options.optimizeStep, "fused");
+    assert.equal(result.diarRes, "original");
+});
+
+test("work on long episodes follows the shorter of speech and completed speaker frames", async () => {
+    const { speechPrefix } = await import("../web/combine.js");
+    for (const first of ["transcript", "speakers"]) {
+        const calls = [];
+        const prefix = speechPrefix((segments, end, scores) => {
+            assert.ok(segments.every(s => s.end <= scores.frames * 0.01));
+            calls.push([segments.length, end]);
+        });
+        const transcript = Array.from({ length: 32 }, (_, i) => ({ end: 30 * (i + 1) }));
+        const speakers = { frames: 50500 };
+        const methods = { transcript, speakers };
+        prefix[first](methods[first]);
+        assert.deepEqual(calls, []);
+        const other = first === "transcript" ? "speakers" : "transcript";
+        prefix[other](methods[other]);
+        assert.deepEqual(calls, [[16, 480]]);
+        prefix.speakers({ frames: 56000 });
+        prefix.speakers({ frames: 57000 });
+        prefix.speakers({ frames: 110000 });
+        prefix.speakers(undefined); // Worker failure disables any stale scores.
+        prefix.transcript([...transcript, { end: 1080 }]);
+        assert.deepEqual(calls, [[16, 480], [19, 570], [32, 960]]);
+    }
+});
+
+test("speaker previews do not resolve the final result or continue on page fallback", async t => {
+    const { runSpeechTasks } = await import("../web/speech.js");
+    const scores = { frames: 2, probs: new Float32Array(16) };
+    let preview;
+    t.after(() => { delete globalThis.Worker; });
+    globalThis.Worker = class {
+        postMessage(options) {
+            assert.equal(options.streamScores, true);
+            this.onmessage({ data: { label: "partial", progress: 0.6, scores } });
+            this.onmessage({ data: { error: "failed step" } });
+        }
+        terminate() {}
+    };
+    const result = await runSpeechTasks([], { streamScores: true }, async () => [],
+        (label, fraction, partial) => { preview = [label, fraction, partial]; },
+        () => {}, async (_, options) => {
+            assert.ok(!options.streamScores);
+            return { diarRes: "fresh" };
+        });
+    assert.deepEqual(preview, ["partial", 0.6, scores]);
+    assert.equal(result.diarRes, "fresh");
 });

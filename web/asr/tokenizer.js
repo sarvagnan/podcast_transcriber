@@ -9,8 +9,8 @@ export class Tokenizer {
         this.special = new Set(special);
         this.ids = ids;
     }
-    static async load(url) {
-        return new Tokenizer((await (await fetch(url)).json()));
+    static async load(url, signal) {
+        return new Tokenizer((await (await fetch(url, { signal })).json()));
     }
     id(token) {
         const i = this.ids[token];

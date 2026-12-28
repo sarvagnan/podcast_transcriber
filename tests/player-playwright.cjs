@@ -38,6 +38,10 @@ const assert = require("node:assert/strict");
         });
         await page.goto(base.href);
         assert.equal(await page.evaluate(() => window.crossOriginIsolated), true);
+        const eagerAsr = await page.evaluate(() => performance.getEntriesByType("resource")
+            .map(entry => new URL(entry.name).pathname)
+            .filter(path => /\/asr\/(features|profile)\.js$/.test(path)));
+        assert.deepEqual(eagerAsr, [], "feed startup should skip feature extraction and profiling");
         // Exercise the speech import and WASM bytes with every external request blocked.
         const runtime = await page.evaluate(async () => {
             const { Transcriber } = await import("./asr/asr.js");
@@ -46,6 +50,19 @@ const assert = require("node:assert/strict");
             const { env } = await loadTransformers();
             const modelId = document.querySelector("#llm-model").value.slice("webllm:".length);
             const { appConfig } = await loadWebLLM(modelId);
+            // Exercise the integrity check and adaptations against the actual
+            // bundled WebLLM module without downloading Qwen or running a GPU.
+            let compatible;
+            const gpu = Object.getOwnPropertyDescriptor(navigator, "gpu");
+            Object.defineProperty(navigator, "gpu", { configurable: true, value: {
+                requestAdapter: async () => ({ limits: { maxStorageBuffersPerShaderStage: 9 } }),
+            } });
+            try {
+                compatible = await loadWebLLM(modelId);
+            } finally {
+                if (gpu) Object.defineProperty(navigator, "gpu", gpu);
+                else delete navigator.gpu;
+            }
             const wasm = await fetch(appConfig.model_list[0].model_lib);
             // ONNX Identity, opset 13, one float input and output.
             const graph = atob("CAg6OgoQCgF4EgF5IghJZGVudGl0eRIEdGVzdFoPCgF4EgoKCAgBEgQKAggBYg8KAXkSCgoICAESBAoCCAFCAhAN");
@@ -57,11 +74,13 @@ const assert = require("node:assert/strict");
             return {
                 transcriber: typeof Transcriber,
                 sharedRuntime: env.backends.onnx.wasm === ort.env.wasm,
+                compatible: typeof compatible.CreateMLCEngine === "function" &&
+                    compatible.appConfig.model_list[0].model_lib === appConfig.model_list[0].model_lib,
                 webLLM: wasm.ok && WebAssembly.validate(await wasm.arrayBuffer()),
                 output,
             };
         });
-        assert.deepEqual(runtime, { transcriber: "function", sharedRuntime: true, webLLM: true, output: 42 });
+        assert.deepEqual(runtime, { transcriber: "function", sharedRuntime: true, webLLM: true, compatible: true, output: 42 });
         console.log("Offline runtime loading and ONNX inference passed at " + base.pathname);
         await page.fill("#rss-url", "https://show.example/rss");
         await page.press("#rss-url", "Enter");

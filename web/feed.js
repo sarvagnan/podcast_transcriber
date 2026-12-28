@@ -60,7 +60,7 @@ export function dateLabel(date) {
     }) : "";
 }
 
-export function setupFeed({ setBusy, transcribe, recent, play }) {
+export function setupFeed({ setBusy, prepare, transcribe, recent, play }) {
     const input = $("rss-url"), search = $("episode-search"), results = $("feed-results");
     const list = $("episode-list"), more = $("more-episodes"), message = $("feed-message");
     let feed, matches, shown;
@@ -80,9 +80,15 @@ export function setupFeed({ setBusy, transcribe, recent, play }) {
         panel.hidden = false;
         setBusy(true);
         $("cancel-download").focus({ preventScroll: true });
-        let file;
+        let file, selection;
         try {
+            $("download-model").textContent = "Preparing transcription model…";
+            selection = prepare?.(controller.signal, () => {
+                $("download-model").textContent = "Transcription model ready";
+            });
+            if (!selection) $("download-model").textContent = "";
             file = await download(item, controller.signal);
+            selection?.downloaded();
         } catch (err) {
             if (!controller.signal.aborted) {
                 const error = document.createElement("p");
@@ -98,8 +104,12 @@ export function setupFeed({ setBusy, transcribe, recent, play }) {
             setBusy(false);
             row.focus({ preventScroll: true });
         }
-        if (file && !controller.signal.aborted) {
-            await transcribe(file, item.context(), item.art || feed.art, item.id);
+        try {
+            if (file && !controller.signal.aborted)
+                await transcribe(file, item.context(), item.art || feed.art, item.id, selection);
+        } finally {
+            // Includes failed downloads and early exits before model handoff.
+            controller.abort();
         }
     }
 
@@ -118,7 +128,8 @@ export function setupFeed({ setBusy, transcribe, recent, play }) {
             row.querySelector("small").textContent = [dateLabel(ep.pub_date), duration(ep.duration), language].filter(Boolean).join(" · ");
             row.disabled = true;
             ep.key ??= episodeId(feed.url, ep).catch(() => null);
-            Promise.all([recent.ready, ep.key]).then(([, id]) => {
+            Promise.all([recent.ready, ep.key]).then(async ([, id]) => {
+                if (recent.has(id)) await recent.playable;
                 ep.id = id;
                 if (id) row.dataset.id = id;
                 if (recent.has(id)) row.querySelector(".transcribe").firstChild.data = "Play";
@@ -189,7 +200,7 @@ export function setupFeed({ setBusy, transcribe, recent, play }) {
 
     const shows = $("show-results"), term = $("show-search"), country = $("country");
     const region = new Intl.Locale(navigator.language).region;
-    if (/^[A-Z]{2}$/.test(region)) country.value = region;
+    if (!country.dataset.edited && /^[A-Z]{2}$/.test(region)) country.value = region;
     $("directory").onsubmit = async event => {
         event.preventDefault();
         const query = term.value.trim();

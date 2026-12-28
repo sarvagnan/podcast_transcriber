@@ -13,37 +13,83 @@ alongside Hugging Face model downloads.
 """
 
 import argparse
+import hashlib
 import http.client
 import ipaddress
 import json
 import mimetypes
+import os
 import posixpath
 import re
+import secrets
 import socket
 import sys
 import tempfile
 import urllib.parse
 import ssl
-from contextlib import contextmanager
+import zlib
+from contextlib import ExitStack, contextmanager, suppress
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from functools import lru_cache
+from stat import S_ISREG
+from threading import Lock
 from urllib.parse import parse_qs, unquote, urlsplit
+from xml.parsers import expat
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 from pipeline.build_player import episode_data
 from pipeline.model_choices import catalog
-from pipeline.native_jobs import NativeError, NativeJobs, native_episode, read_context
+from pipeline.native_jobs import NativeError, NativeJobs, native_episode, native_episode_files, read_context
 
 WEB_DIR = REPO_ROOT / "web"
 SAMPLES_DIR = REPO_ROOT / "runs" / "podcasts"
 NATIVE_ID = re.compile(r"native-[0-9a-f]{32}")
+_EDIT_COMMIT_LOCK = Lock()
 
 
-def saved_episode(slug):
+class EditConflict(Exception):
+    pass
+
+
+class EpisodeChanged(ValueError):
+    pass
+
+
+def sample_ready(directory):
+    transcript = "combined.json" if NATIVE_ID.fullmatch(directory.name) else "corrected.json"
+    return all((directory / "base" / file).is_file() for file in (transcript, "chapters.json"))
+
+
+def sample_summary(slug):
+    available = ready = False
+    if SAMPLES_DIR.is_dir():
+        # Match actual entry names, never build a filesystem path from the query.
+        with os.scandir(SAMPLES_DIR) as entries:
+            for entry in entries:
+                if available and entry.name != slug:
+                    continue
+                directory = Path(entry.path)
+                if not directory.is_dir() or not (directory / "episode.mp3").is_file():
+                    continue
+                available = True
+                if not slug or entry.name == slug:
+                    # Linked audio folders are listed, but saved_episode rejects aliases.
+                    ready = bool(slug) and not entry.is_symlink() and sample_ready(directory)
+                    break
+    return {"available": available, "ready": ready}
+
+
+def episode_source(slug):
     source = (SAMPLES_DIR / slug).resolve()
     if not slug or source.parent != SAMPLES_DIR.resolve() or source.name != slug:
         raise ValueError("Unknown episode")
+    return source
+
+
+def saved_episode(slug):
+    source = episode_source(slug)
     if NATIVE_ID.fullmatch(slug):
         data = native_episode(source)
     else:
@@ -54,12 +100,87 @@ def saved_episode(slug):
     return source, data
 
 
+def _edit_limits(data):
+    turns = data["turns"]
+    return frozenset(t["speaker"] for t in turns), range(len(turns)), data["duration"]
+
+
+def _file_signature(path, *, follow_symlinks=True):
+    try:
+        stat = path.stat(follow_symlinks=follow_symlinks)
+    except FileNotFoundError:
+        return None
+    # Windows ctime can mean creation time. Coarse change clocks can miss
+    # same-size rewrites. Always fingerprint edits for the client's version.
+    digest = None
+    if S_ISREG(stat.st_mode) and (not follow_symlinks or os.name == "nt" or stat.st_ctime_ns % 1000 == 0):
+        with path.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").digest()
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, digest
+
+
+def _edit_version(slug, signature, digest):
+    # Derive the response from the exact bytes read or written, never a later
+    # reread that could silently adopt a concurrent writer's changes.
+    return hashlib.sha256(repr((slug, signature, digest)).encode()).hexdigest()
+
+
+def _native_signature(source):
+    # Saving player-edits.json changes the source directory times, but not its identity.
+    directory = source.stat()
+    # Include base itself in case a correction appears and disappears during a load.
+    inputs = (source / "base", *native_episode_files(source).values())
+    return directory.st_dev, directory.st_ino, tuple(map(_file_signature, inputs))
+
+
+@lru_cache(maxsize=16)
+def _native_edit_limits(source, signature):
+    limits = _edit_limits(native_episode(source))
+    if signature != _native_signature(source):
+        raise EpisodeChanged()
+    return limits
+
+
+def _commit_native_edits(source, signature, previous, raw):
+    # Pin the episode directory on POSIX. Both names stay on the same volume
+    # and cleanup still works if another process renames the directory.
+    directory = None
+    root = source
+    if os.name == "posix":
+        directory = os.open(source, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        root = Path(".")
+    try:
+        if directory is not None:
+            info = os.fstat(directory)
+            if (info.st_dev, info.st_ino) != signature[:2]:
+                raise EpisodeChanged()
+        pending = root / (".player-edits-" + secrets.token_hex(16))
+        fd = os.open(pending, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(raw)
+            with _EDIT_COMMIT_LOCK:
+                if episode_source(source.name) != source or _native_signature(source) != signature:
+                    raise EpisodeChanged()
+                if _file_signature(source / "player-edits.json", follow_symlinks=False) != previous:
+                    raise EditConflict()
+                os.replace(pending, root / "player-edits.json", src_dir_fd=directory, dst_dir_fd=directory)
+        except BaseException:
+            os.unlink(pending, dir_fd=directory)
+            raise
+    finally:
+        if directory is not None:
+            os.close(directory)
+
+
 def valid_edits(edits, data):
+    return _valid_edits(edits, *_edit_limits(data))
+
+
+def _valid_edits(edits, speakers, turn_ids, duration):
     if not isinstance(edits, dict) or edits.keys() - {"history"} != {"names", "texts", "chapters"}:
         return False
-    turns = data["turns"]
-    speakers = {t["speaker"] for t in turns}
-    for key, ids in (("names", speakers), ("texts", range(len(turns)))):
+    for key, ids in (("names", speakers), ("texts", turn_ids)):
         if not isinstance(edits[key], list) or len(edits[key]) > len(ids):
             return False
         for pair in edits[key]:
@@ -73,7 +194,7 @@ def valid_edits(edits, data):
 
     def valid_chapter(ch):
         return (isinstance(ch, dict) and ch.keys() == {"startTime", "title", "is_ad"}
-                and type(ch["startTime"]) in (int, float) and 0 <= ch["startTime"] < data["duration"]
+                and type(ch["startTime"]) in (int, float) and 0 <= ch["startTime"] < duration
                 and isinstance(ch["title"], str) and ch["title"].strip() and type(ch["is_ad"]) is bool)
 
     previous = -1
@@ -105,7 +226,7 @@ def valid_edits(edits, data):
             else:
                 if kind not in ("name", "text") or type(key) is not int:
                     return False
-                if key not in (speakers if kind == "name" else range(len(turns))):
+                if key not in (speakers if kind == "name" else turn_ids):
                     return False
                 if not all(isinstance(v, str) and v.strip() for v in (before, after)):
                     return False
@@ -133,6 +254,7 @@ mimetypes.add_type("application/octet-stream", ".data")
 mimetypes.add_type("application/octet-stream", ".bin")
 
 
+MAX_GZIP_MEMBERS = 1024
 MAX_FEED = 64 * 1024 * 1024
 MAX_AUDIO = 512 * 1024 * 1024
 
@@ -144,7 +266,7 @@ class PodcastError(Exception):
 
 
 @contextmanager
-def _connect(url):
+def _connect(url, *, audio):
     """Resolve once per hop and connect only to a checked public address."""
     parsed = urlsplit(url)
     host = parsed.hostname
@@ -178,7 +300,7 @@ def _connect(url):
             path += "?" + parsed.query
         conn.request("GET", urllib.parse.quote(path, safe="/?%&=+;:@!$'()*,~-[]"), headers={
             "User-Agent": "PodcastTranscriber/1.0",
-            "Accept-Encoding": "identity",
+            "Accept-Encoding": "identity" if audio else "gzip",
         })
         with conn.getresponse() as response:
             yield response
@@ -187,9 +309,9 @@ def _connect(url):
 
 
 @contextmanager
-def _fetch(url):
+def _fetch(url, *, audio):
     for _ in range(9):
-        with _connect(url) as response:
+        with _connect(url, audio=audio) as response:
             if response.status == 200:
                 yield response, url
                 return
@@ -198,6 +320,97 @@ def _fetch(url):
             else:
                 raise PodcastError(502, f"Podcast host returned HTTP {response.status}.")
     raise PodcastError(502, "Too many redirects from the podcast host.")
+
+
+def _wire_chunks(response, limit, too_large):
+    """Bound even unknown-length responses and detect premature sized reads."""
+    while data := response.read(min(65536, limit + 1)):
+        limit -= len(data)
+        if limit < 0:
+            raise PodcastError(413, too_large)
+        yield data
+    # HTTPResponse.read(size) can silently return EOF before Content-Length.
+    if response.length:
+        raise EOFError("Incomplete podcast response")
+
+
+def _gzip_chunks(chunks):
+    """Validate each gzip header and trailer in zlib, limiting output per call."""
+    decoder = None
+    members = 0
+    remaining = MAX_FEED
+    pending = bytearray()
+    for data in chunks:
+        while data:
+            if decoder is None:
+                if members:
+                    # Skip gzip padding in blocks rather than reading a byte at a time.
+                    data = data.lstrip(b"\0")
+                    if not data:
+                        break
+                members += 1
+                if members > MAX_GZIP_MEMBERS:
+                    raise PodcastError(502, "Too many gzip members in feed.")
+                decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
+            # Probe at most one decoded byte past the limit, even for a very
+            # compressible member or one starting exactly at the limit.
+            pending.extend(decoder.decompress(data, min(65536, remaining + 1) - len(pending)))
+            if len(pending) > remaining:
+                raise PodcastError(413, "Feed exceeds 64 MiB.")
+            if decoder.eof:
+                data = decoder.unused_data
+                decoder = None
+            else:
+                data = decoder.unconsumed_tail
+            # Coalesce small members so RSS sniffing sees the full prefix.
+            if len(pending) == 65536:
+                remaining -= len(pending)
+                yield bytes(pending)
+                pending.clear()
+    if decoder is not None or not members:
+        raise EOFError("Incomplete gzip feed")
+    if pending:
+        yield bytes(pending)
+
+
+def _rss_chunks(chunks):
+    """Check XML completeness without building a tree or resolving entities."""
+    parser = expat.ParserCreate("UTF-8", intern=None)
+    depth = 0
+
+    def start(name, attrs):
+        nonlocal depth
+        if not depth and name.lower() != "rss":
+            raise PodcastError(422, "This link did not return RSS. Paste the podcast’s feed URL.")
+        depth += 1
+        if depth > 256:
+            raise PodcastError(422, "Feed XML is too deeply nested.")
+
+    def end(name):
+        nonlocal depth
+        depth -= 1
+
+    def doctype(name, system, public, internal):
+        if internal:
+            raise PodcastError(422, "Feed XML contains an unsupported internal DTD.")
+
+    parser.StartElementHandler = start
+    parser.EndElementHandler = end
+    parser.StartDoctypeDeclHandler = doctype
+    size = 0
+    try:
+        for chunk in chunks:
+            parser.Parse(chunk, False)
+            size += len(chunk)
+            # Bound the unfinished token Expat can retain across reads.
+            if size - parser.CurrentByteIndex > 1024 * 1024:
+                raise PodcastError(422, "Feed XML token is too large.")
+            yield chunk
+        # A close-delimited response may end cleanly in the middle of the XML,
+        # including exactly at the boundary of a valid gzip member.
+        parser.Parse(b"", True)
+    except expat.ExpatError as exc:
+        raise PodcastError(422, "The podcast feed contains incomplete or invalid XML.") from exc
 
 
 class Handler(SimpleHTTPRequestHandler):
@@ -230,9 +443,11 @@ class Handler(SimpleHTTPRequestHandler):
         self.send_header("Cache-Control", "no-cache")
         super().end_headers()
 
-    def _send_json(self, status: int, obj: dict) -> None:
+    def _send_json(self, status: int, obj: dict, *, edit_version=None) -> None:
         body = json.dumps(obj).encode("utf-8")
         self.send_response(status)
+        if edit_version is not None:
+            self.send_header("X-Edit-Version", edit_version)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -241,13 +456,43 @@ class Handler(SimpleHTTPRequestHandler):
     def _podcast(self, url, *, audio=False):
         started = False
         try:
-            with _fetch(url) as (response, final_url):
+            with _fetch(url, audio=audio) as (response, final_url), ExitStack() as stack:
                 kind = response.headers.get_content_type()
                 limit = MAX_AUDIO if audio else MAX_FEED
+                too_large = "Audio exceeds 512 MiB." if audio else "Feed exceeds 64 MiB."
                 length = response.length
                 if length is not None and length > limit:
-                    raise PodcastError(413, "Audio exceeds 512 MiB." if audio else "Feed exceeds 64 MiB.")
-                chunk = response.read(65536)
+                    raise PodcastError(413, too_large)
+                encoding = response.getheader("Content-Encoding", "identity").strip().lower()
+                chunks = _wire_chunks(response, limit, too_large)
+                if audio:
+                    if encoding != "identity":
+                        raise PodcastError(502, "Unsupported audio encoding.")
+                else:
+                    transfer = response.getheader("Transfer-Encoding")
+                    declared = response.getheader("Content-Length")
+                    if ((transfer is not None and transfer.lower() != "chunked")
+                            or (declared is not None and (not re.fullmatch(r"[0-9]+", declared) or length is None))):
+                        raise PodcastError(502, "Invalid feed response framing.")
+                    if encoding in ("gzip", "x-gzip"):
+                        chunks = _gzip_chunks(chunks)
+                    elif encoding != "identity":
+                        raise PodcastError(502, "Unsupported feed encoding.")
+                    chunks = _rss_chunks(chunks)
+                    if self.request_version == "HTTP/1.0":
+                        # Legacy clients cannot decode chunks. Validate first so a
+                        # failed upstream read never looks like a complete feed.
+                        spool = stack.enter_context(tempfile.SpooledTemporaryFile(max_size=65536))
+                        for part in chunks:
+                            spool.write(part)
+                        length = spool.tell()
+                        spool.seek(0)
+                        chunks = iter(lambda: spool.read(65536), b"")
+                    else:
+                        # Firefox can accept a short Content-Length body. Require
+                        # the final chunk for both identity and gzip responses.
+                        length = None
+                chunk = next(chunks, b"")
                 if audio:
                     if (response.getheader("Content-Type") and kind.startswith("text/")) or kind in ("application/json", "application/xml", "application/rss+xml"):
                         raise PodcastError(422, "The episode link did not return audio.")
@@ -256,11 +501,9 @@ class Handler(SimpleHTTPRequestHandler):
                     if not kind.startswith("audio/"):
                         kind = "application/octet-stream"
                 else:
-                    if not re.search(rb"<rss\b", chunk[:4096], re.I):
-                        raise PodcastError(422, "This link did not return RSS. Paste the podcast’s feed URL.")
                     kind = "application/xml; charset=utf-8"
-                # Frame streams without a size so an interrupted download isn't mistaken
-                # for a complete episode by the browser.
+                # Only terminate the chunked response after a clean EOF, including
+                # gzip trailer validation. A partial download must fail in the browser.
                 if length is None:
                     self.protocol_version = "HTTP/1.1"
                 self.send_response(200)
@@ -273,28 +516,25 @@ class Handler(SimpleHTTPRequestHandler):
                 else:
                     self.send_header("Content-Length", str(length))
                 self.send_header("Cache-Control", "no-store")
-                self.end_headers()
                 started = True
-                sent = 0
+                self.end_headers()
                 while chunk:
-                    sent += len(chunk)
-                    if sent > limit:
-                        self.close_connection = True
-                        return
                     if length is None:
                         self.wfile.write(f"{len(chunk):X}\r\n".encode() + chunk + b"\r\n")
                     else:
                         self.wfile.write(chunk)
-                    chunk = response.read(65536)
+                    chunk = next(chunks, b"")
                 if length is None:
                     self.wfile.write(b"0\r\n\r\n")
-        except PodcastError as exc:
-            self._send_json(exc.status, {"error": str(exc)})
-        except (OSError, ValueError, http.client.HTTPException):
+        except (PodcastError, OSError, EOFError, zlib.error, ValueError, http.client.HTTPException) as exc:
+            self.close_connection = True
             if started:
-                self.close_connection = True
-            else:
-                self._send_json(502, {"error": "Could not fetch the podcast. Check the link and try again."})
+                return
+            with suppress(OSError):  # The client can also disconnect before headers.
+                if isinstance(exc, PodcastError):
+                    self._send_json(exc.status, {"error": str(exc)})
+                else:
+                    self._send_json(502, {"error": "Could not fetch the podcast. Check the link and try again."})
 
     def _native_post(self, path, jobs):
         client = path == "/api/v1/jobs" and "Origin" not in self.headers and "Sec-Fetch-Site" not in self.headers
@@ -333,20 +573,51 @@ class Handler(SimpleHTTPRequestHandler):
             length = int(self.headers.get("Content-Length", 0))
             if self.headers.get("Transfer-Encoding") or not 0 < length <= 4 * 1024 * 1024:
                 return self._send_json(413, {"error": "Edits must be under 4 MiB."})
-            source, data = saved_episode(slug)
+            # An older request can stall on the body while a later one commits.
+            signature = None
+            if NATIVE_ID.fullmatch(slug):
+                source = episode_source(slug)
+                destination = source / "player-edits.json"
+                previous = _file_signature(destination, follow_symlinks=False)
+                signature = _native_signature(source)
             self.connection.settimeout(30)
-            edits = json.loads(self.rfile.read(length))
-            if not valid_edits(edits, data):
+            body = self.rfile.read(length)
+            if len(body) != length:
                 raise ValueError()
-            with tempfile.TemporaryDirectory(dir=source) as temp:
-                pending = Path(temp) / "player-edits.json"
-                pending.write_text(json.dumps(edits))
-                pending.replace(source / pending.name)
+            edits = json.loads(body)
+            version = None
+            if signature is not None:
+                expected = self.headers.get("X-Edit-Version")
+                if expected is not None and expected != _edit_version(slug, signature, previous and previous[-1]):
+                    raise EditConflict()
+                if episode_source(slug) != source or _native_signature(source) != signature:
+                    raise EpisodeChanged()
+                limits = _native_edit_limits(source, signature)
+            else:
+                # CLI duration can depend on a fresh audio probe.
+                source, data = saved_episode(slug)
+                limits = _edit_limits(data)
+            if not _valid_edits(edits, *limits):
+                raise ValueError()
+            if signature is not None:
+                raw = json.dumps(edits).encode()
+                _commit_native_edits(source, signature, previous, raw)
+                version = _edit_version(slug, signature, hashlib.sha256(raw).digest())
+            else:
+                with tempfile.TemporaryDirectory(dir=source) as temp:
+                    pending = Path(temp) / "player-edits.json"
+                    pending.write_text(json.dumps(edits))
+                    pending.replace(source / pending.name)
+        except (EditConflict, EpisodeChanged) as exc:
+            # Keep the original invalid-source status for unversioned callers.
+            if isinstance(exc, EpisodeChanged) and "X-Edit-Version" not in self.headers:
+                return self._send_json(400, {"error": "Invalid episode or edits."})
+            return self._send_json(409, {"error": "Episode changed elsewhere. Copy your draft before reloading."})
         except (ValueError, TypeError, KeyError, RecursionError):
             return self._send_json(400, {"error": "Invalid episode or edits."})
         except OSError:
             return self._send_json(500, {"error": "Could not save edits."})
-        self._send_json(200, {"saved": True})
+        self._send_json(200, {"saved": True}, edit_version=version)
 
     def do_POST(self):
         path = urlsplit(self.path).path
@@ -391,20 +662,30 @@ class Handler(SimpleHTTPRequestHandler):
         if clean.startswith("/api/episodes/"):
             slug = clean.removeprefix("/api/episodes/")
             try:
+                signature = _native_signature(episode_source(slug)) if NATIVE_ID.fullmatch(slug) else None
                 source, data = saved_episode(slug)
+                if signature is not None and signature != _native_signature(source):
+                    return self._send_json(409, {"error": "Episode changed while opening. Try again."})
             except (OSError, KeyError, TypeError, ValueError):
                 return self._send_json(404, {"error": "No saved transcript for this episode"})
             path = source / "player-edits.json"
+            digest = None
             if path.is_file() and not path.is_symlink():
                 try:
-                    edits = json.loads(path.read_text())
+                    raw = path.read_bytes()
+                    digest = hashlib.sha256(raw).digest()
+                    edits = json.loads(raw)
                     if not valid_edits(edits, data):
                         raise ValueError()
                     data["edits"] = edits
                 except (OSError, ValueError, RecursionError):
                     data.setdefault("warnings", []).append("Could not load edits. Showing the original episode.")
-            return self._send_json(200, data)
+            version = _edit_version(slug, signature, digest) if signature is not None else None
+            return self._send_json(200, data, edit_version=version)
         if clean == "/api/samples":
+            query = parse_qs(parts.query, keep_blank_values=True)
+            if "summary" in query:
+                return self._send_json(200, sample_summary(query["summary"][0]))
             samples = []
             if SAMPLES_DIR.is_dir():
                 for d in sorted(SAMPLES_DIR.iterdir()):
@@ -424,8 +705,7 @@ class Handler(SimpleHTTPRequestHandler):
                             label = f"{title} ({dur_str})" if dur > 0 else title
                         except Exception:
                             pass
-                    transcript = "combined.json" if NATIVE_ID.fullmatch(d.name) else "corrected.json"
-                    ready = all((d / "base" / file).is_file() for file in (transcript, "chapters.json"))
+                    ready = sample_ready(d)
                     samples.append({"slug": d.name, "label": label, "duration": dur, "ready": ready})
                 samples.sort(key=lambda x: x["duration"])
             body = json.dumps(samples).encode("utf-8")

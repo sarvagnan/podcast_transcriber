@@ -1,8 +1,9 @@
 // Nemotron-3-Diarization in the browser via ONNX Runtime Web (embed.onnx + step_int8.onnx).
 // 1:1 port of the offline chunking + Arrival-Order Speaker Cache (AOSC) from diarize_c/diarize.c.
+import { prepareSpeakerFiles } from "./diar_startup.js";
 import * as ort from "./asr/ort.js";
 import { SAMPLE_RATE } from "./asr/features.js";
-import { HOP_SAMPLES, logMelWindow } from "./diar_features.js";
+import { embeddingWindow, HOP_SAMPLES, logMelWindow } from "./diar_features.js";
 import { exclusive } from "./asr/ortlock.js";
 import { fetchCached } from "./asr/modelstore.js";
 
@@ -191,13 +192,33 @@ class SpeakerCache {
 }
 
 export class Diarizer {
-    static async load({ dir = "/models/nemotron-diar/", backend = "webgpu", onProgress } = {}) {
+    static async load({
+        dir = "/models/nemotron-diar/", backend = "webgpu", optimizeStep = false,
+        tuneKernels = false, sharedRotations = false, onProgress,
+    } = {}) {
         const d = new Diarizer();
         const t0 = performance.now();
-        const hasGpu = backend !== "wasm" && "gpu" in navigator && !!(await navigator.gpu.requestAdapter().catch(() => null));
-        d.backend = hasGpu ? "webgpu" : "wasm";
+        const adapter = backend !== "wasm" && navigator.gpu
+            ? await navigator.gpu.requestAdapter().catch(() => null) : null;
+        d.backend = adapter ? "webgpu" : "wasm";
         const stepFile = d.backend === "webgpu" ? "step.onnx" : "step_int8.onnx";
         onProgress?.(`Loading Nemotron-3 (${stepFile})...`, 0.02);
+
+        // Never wait on a late benchmark. Only the independent WebGPU worker
+        // opts in, keeping retries and the experimental graph on stock ORT.
+        d.stepKernels = [];
+        let prepareKernels, probe;
+        if (tuneKernels && !optimizeStep && adapter && !adapter.features.has("subgroups") &&
+            adapter.features.has("timestamp-query")) {
+            const started = performance.now();
+            probe = { status: "late" };
+            import("./diar_kernels.js").then(async ({ probeSpeakerKernels, prepareSpeakerKernels }) => {
+                const choice = await probeSpeakerKernels(adapter);
+                probe = { status: "complete", ms: performance.now() - started, ...choice.results };
+                if (choice.dense || choice.heads)
+                    prepareKernels = device => prepareSpeakerKernels(device, choice, d.stepKernels);
+            }).catch(() => { probe = { status: "unavailable" }; });
+        }
 
         const files = ["mel_filters.bin", "silence_embeds.bin", "embed.onnx", stepFile];
         const loadedBytes = new Map();
@@ -228,60 +249,122 @@ export class Diarizer {
             return res.buf;
         };
 
-        const [melU8, silU8, embedU8, stepU8] = await Promise.all(files.map(fetchOne));
+        const compact = adapter && !adapter.features.has("subgroups") && navigator.deviceMemory == null;
+        const timing = {};
+        d.startup = timing;
+        const { mel: melU8, silence: silU8, step: stepU8, session } = await prepareSpeakerFiles(
+            fetchOne, files, bytes => exclusive(() => ort.InferenceSession.create(bytes, {
+                executionProviders: ["wasm"], graphOptimizationLevel: "all", logSeverityLevel: 3,
+            })), compact && sharedRotations && !optimizeStep, timing);
+        d.embedSess = session;
+        try {
+            await d.initializeStep(stepU8, { compact, sharedRotations, optimizeStep, onProgress });
+        } catch (error) {
+            await d.dispose();
+            throw error;
+        }
 
         d.melFilters = new Float32Array(melU8.buffer, melU8.byteOffset, Math.floor(melU8.byteLength / 4));
         d.silenceEmbeds = new Float32Array(silU8.buffer, silU8.byteOffset, Math.floor(silU8.byteLength / 4));
         d.stepFile = stepFile;
         d.source = [...sources].join("+");
-        d.loadMs = performance.now() - t0;
-
-        const t1 = performance.now();
-        onProgress?.(`Initializing Nemotron-3 (${d.backend})...`, 0.85);
-        const wasmOpts = {
-            executionProviders: ["wasm"],
-            graphOptimizationLevel: "all",
-            logSeverityLevel: 3,
-        };
-        const stepOpts = {
-            executionProviders: [d.backend],
-            graphOptimizationLevel: "all",
-            logSeverityLevel: 3,
-        };
-        d.embedSess = await exclusive(() => ort.InferenceSession.create(embedU8, wasmOpts));
-        d.stepSess = await exclusive(() => ort.InferenceSession.create(stepU8, stepOpts));
-        d.initMs = performance.now() - t1;
+        d.loadMs = timing.filesMs;
+        // Snapshot the decision at session start, even if a late probe later finishes.
+        d.kernelProbe = probe;
+        if (prepareKernels) {
+            try { d.runStep = await prepareKernels(await ort.env.webgpu.device); }
+            catch { /* Use the original ORT pipelines. */ }
+        }
+        d.initMs = performance.now() - t0 - d.loadMs;
         return d;
     }
 
-    async diarize(audio, { threshold = 0.5, onProgress } = {}) {
+    async initializeStep(stepU8, { compact, sharedRotations, optimizeStep, onProgress }) {
+        onProgress?.(`Initializing Nemotron-3 (${this.backend})...`, 0.85);
+        const stepOpts = {
+            executionProviders: [this.backend],
+            graphOptimizationLevel: "all",
+            logSeverityLevel: 3,
+        };
+        const start = performance.now();
+        const create = async (bytes, externalData) => {
+            const before = performance.now();
+            this.startup.graphMs = before - start;
+            const session = await exclusive(() => ort.InferenceSession.create(
+                bytes, externalData ? { ...stepOpts, externalData } : stepOpts));
+            this.startup.stepMs = performance.now() - before;
+            return session;
+        };
+        // Only the independent worker opts into shared rotations. A retry
+        // on the page can still use external weights with the original graph.
+        if (this.backend === "webgpu" && (optimizeStep === true || optimizeStep === "fused")) {
+            const { createStepSession } = await import("./nemotron_graph.js");
+            const step = await createStepSession(stepU8, create, optimizeStep === "fused");
+            this.stepSess = step.session;
+            this.stepGraph = step.graph;
+        } else {
+            this.stepGraph = "original";
+            if (compact) {
+                const { createExternalStepSession } = await import("./nemotron_graph.js");
+                this.stepSess = await createExternalStepSession(stepU8, (bytes, externalData) => {
+                    this.stepGraph = sharedRotations && externalData ? "shared-rotation" : "original";
+                    return create(bytes, externalData);
+                }, sharedRotations);
+            } else {
+                this.stepSess = await create(stepU8);
+            }
+        }
+    }
+
+    async diarize(audio, { threshold = 0.5, onProgress, gpuReady, streamScores } = {}) {
         const t0 = performance.now();
         // Compute features one embedding window at a time, including context at the edges.
         const validMelFrames = Math.floor(audio.length / HOP_SAMPLES);
         if (validMelFrames < 2) throw new Error("audio too short");
         const numEmbeds = Math.ceil(validMelFrames / SUBSAMPLING);
-        const allEmbeds = new Float32Array(numEmbeds * D_MODEL);
-
-        const EMBED_WIN_MEL = 8000;
-        let embedCursor = 0;
-        for (let m0 = 0; m0 < validMelFrames; m0 += EMBED_WIN_MEL) {
-            const m1 = Math.min(validMelFrames, m0 + EMBED_WIN_MEL);
-            const sliceFrames = m1 - m0;
-            onProgress?.(`Analyzing voices · ${Math.floor(100 * m0 / validMelFrames)}%`, 0.3 * m0 / validMelFrames);
+        // Keep short recordings on their existing schedule. At the 15-minute
+        // speech overlap threshold, bound embedding storage on all browsers.
+        // Transcript-first still prepares every block while Nano owns the GPU.
+        const noHints = navigator.deviceMemory == null && navigator.userAgentData?.mobile == null;
+        const stream = !gpuReady && (noHints || audio.length >= 900 * SAMPLE_RATE);
+        const embedBlock = 8000 / SUBSAMPLING;
+        const span = stream ? CHUNK_LENGTH + CHUNK_RIGHT_CTX : numEmbeds;
+        const readEmbeds = embeddingWindow(numEmbeds, D_MODEL, embedBlock, span, async (first, target) => {
+            const m0 = first * SUBSAMPLING;
+            const m1 = Math.min(validMelFrames, m0 + embedBlock * SUBSAMPLING);
+            if (!stream) onProgress?.(`Analyzing voices · ${Math.floor(100 * m0 / validMelFrames)}%`, 0.3 * m0 / validMelFrames);
             const mel = logMelWindow(audio, this.melFilters, m0, m1);
-            const featTensor = new ort.Tensor("float32", mel, [1, sliceFrames, 128]);
-            const out = await exclusive(() => this.embedSess.run({ features: featTensor }));
-            const emb = out.embeds.data instanceof Float32Array ? out.embeds.data : await out.embeds.getData();
-            const nEmb = out.embeds.dims[1];
-            allEmbeds.set(emb, embedCursor * D_MODEL);
-            embedCursor += nEmb;
-            featTensor.dispose?.();
-            out.embeds.dispose?.();
+            const feat = new ort.Tensor("float32", mel, [1, m1 - m0, 128]);
+            let out;
+            try {
+                out = await exclusive(() => this.embedSess.run({ features: feat }));
+                const emb = out.embeds.data instanceof Float32Array ? out.embeds.data : await out.embeds.getData();
+                target.set(emb);
+            } finally {
+                feat.dispose?.();
+                out?.embeds.dispose?.();
+            }
+        });
+        if (!stream) await readEmbeds(0, numEmbeds);
+        const prepared = performance.now();
+        let gpuWaitMs = 0;
+        if (this.backend === "webgpu" && gpuReady) {
+            onProgress?.("Voices analyzed · Waiting for transcription…", 0.3);
+            await gpuReady;
+            gpuWaitMs = performance.now() - prepared;
         }
-
+        const stepIntervals = [];
+        let stepMs = 0;
         // Chunked encoding with AOSC speaker cache
         const totalChunks = Math.ceil(numEmbeds / CHUNK_LENGTH);
-        const allProbs = new Float32Array(validMelFrames * NUM_SPEAKERS);
+        const shared = streamScores && globalThis.crossOriginIsolated && typeof SharedArrayBuffer !== "undefined";
+        // A worker retry can renumber speakers. Identify the pass across
+        // structured clones of its shared score buffer, including the final result.
+        const scoreStream = shared ? globalThis.crypto?.randomUUID?.() : undefined;
+        const count = validMelFrames * NUM_SPEAKERS;
+        const allProbs = shared
+            ? new Float32Array(new SharedArrayBuffer(count * Float32Array.BYTES_PER_ELEMENT))
+            : new Float32Array(count);
         const cache = new SpeakerCache(this.silenceEmbeds);
 
         for (let ci = 0; ci < totalChunks; ci++) {
@@ -291,6 +374,8 @@ export class Diarizer {
             const numChunkFrames = endIdx - startIdx;
             const numStepNew = ctxEnd - startIdx;
 
+            const chunk = await readEmbeds(startIdx, ctxEnd);
+            const stepStart = performance.now();
             const S = cache.numCache + cache.numFifo + numStepNew;
             const stepEmbeds = new Float32Array(S * D_MODEL);
             let off = 0;
@@ -302,10 +387,11 @@ export class Diarizer {
                 stepEmbeds.set(cache.fifo.subarray(0, cache.numFifo * D_MODEL), off);
                 off += cache.numFifo * D_MODEL;
             }
-            stepEmbeds.set(allEmbeds.subarray(startIdx * D_MODEL, ctxEnd * D_MODEL), off);
+            stepEmbeds.set(chunk, off);
 
             const embTensor = new ort.Tensor("float32", stepEmbeds, [1, S, D_MODEL]);
-            const res = await exclusive(() => this.stepSess.run({ embeds: embTensor }));
+            const run = () => this.stepSess.run({ embeds: embTensor });
+            const res = await exclusive(() => this.runStep ? this.runStep(run) : run());
             const logits = res.logits.data instanceof Float32Array ? res.logits.data : await res.logits.getData();
 
             // Write chunk's 10ms probabilities into global timeline
@@ -325,9 +411,19 @@ export class Diarizer {
             }
             embTensor.dispose?.();
             res.logits.dispose?.();
-            onProgress?.(`Separating speakers · ${ci + 1}/${totalChunks}`, 0.3 + 0.7 * ((ci + 1) / totalChunks));
+            const end = performance.now();
+            stepMs += end - stepStart;
+            stepIntervals.push([stepStart - t0, end - t0]);
+            const progress = (ci + 1) / totalChunks;
+            // Only the committed frames are immutable. Never publish right
+            // context or copy an increasingly long recording on each step.
+            const frames = outBase + copyFrames;
+            const scores = shared && ci + 1 < totalChunks
+                ? { frames, probs: allProbs.subarray(0, frames * NUM_SPEAKERS), scoreStream } : undefined;
+            onProgress?.(`Separating speakers · ${ci + 1}/${totalChunks}`, stream ? progress : 0.3 + 0.7 * progress, scores);
         }
 
+        const preparationMs = performance.now() - t0 - stepMs - gpuWaitMs;
         // Extract speaker segments and talk time
         const segments = [];
         const talkTime = {};
@@ -359,8 +455,13 @@ export class Diarizer {
         return {
             audioSeconds: audio.length / SAMPLE_RATE,
             wallSeconds: (performance.now() - t0) / 1000,
+            profile: {
+                preparationMs, gpuWaitMs, stepMs, stepIntervals, stepGraph: this.stepGraph,
+                kernelProbe: this.kernelProbe, stepKernels: this.stepKernels,
+            },
             frames: validMelFrames,
             probs: allProbs,
+            scoreStream,
             segments,
             talkTime,
         };
@@ -369,7 +470,7 @@ export class Diarizer {
     async dispose() {
         await this.embedSess?.release?.().catch(() => {});
         await this.stepSess?.release?.().catch(() => {});
-        this.embedSess = this.stepSess = null;
+        this.embedSess = this.stepSess = this.runStep = null;
     }
 }
 
@@ -381,10 +482,12 @@ export async function runDiarization(pcm, options, onProgress) {
     try {
         const loaded = performance.now();
         const diarRes = await model.diarize(pcm, {
-            onProgress: (msg, frac) => onProgress(msg, 0.2 + 0.8 * frac),
+            gpuReady: options.gpuReady,
+            streamScores: options.streamScores,
+            onProgress: (msg, frac, scores) => onProgress(msg, 0.2 + 0.8 * frac, scores),
         });
         return {
-            diarRes, backend: model.backend, stepFile: model.stepFile,
+            diarRes, backend: model.backend, stepFile: model.stepFile, startup: model.startup,
             loadMs: loaded - start, runMs: performance.now() - loaded,
             runStart: performance.timeOrigin + loaded,
         };

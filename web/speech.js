@@ -7,7 +7,7 @@ async function runOnPage(...args) {
 
 // The transcript can stream to the player immediately. Only assigning speakers
 // to the individual words needs the results of both jobs.
-export async function runSpeechTasks(pcm, options, transcribe, onProgress, onFallback, runAgain = runOnPage) {
+export async function runSpeechTasks(pcm, { streamScores, ...options }, transcribe, onProgress, onFallback, runAgain = runOnPage) {
     let worker;
     function stopWorker() {
         worker?.terminate();
@@ -18,21 +18,26 @@ export async function runSpeechTasks(pcm, options, transcribe, onProgress, onFal
         worker.onmessage = ({ data }) => {
             if (data.result) resolve(data.result);
             else if (data.error) reject(new Error(data.error));
-            else onProgress(data.label, data.progress);
+            else onProgress(data.label, data.progress, data.scores);
         };
         worker.onerror = event => reject(new Error(event.message || "Speaker worker unavailable"));
         worker.onmessageerror = () => reject(new Error("Could not read speaker results"));
-        worker.postMessage({ pcm, ...options });
+        worker.postMessage({ pcm, ...options, streamScores });
     }).catch(error => ({ error })).finally(stopWorker);
 
     try {
         const words = await transcribe(speakers);
+        // The worker can load its models and compute CPU embeddings while Nano
+        // runs. Only the WebGPU speaker steps need to wait for this signal.
+        if (options.deferGpu) worker?.postMessage({ transcriptReady: true });
         let result = await speakers;
         if (result.error) {
             // Some browsers cannot run WebGPU in workers. Reuse the page's
             // runtime only once transcription has released its resources.
             onFallback(result.error);
-            result = await runAgain(pcm, options, onProgress);
+            // A worker can also fail when it first executes a fused operator.
+            // Retry with the original graph even if loading that operator succeeded.
+            result = await runAgain(pcm, { ...options, optimizeStep: false }, onProgress);
         }
         const regions = speakerStalls(words, result.diarRes);
         if (regions.length) {

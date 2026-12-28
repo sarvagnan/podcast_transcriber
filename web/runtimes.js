@@ -9,7 +9,8 @@ export async function loadTransformers() {
 }
 
 export async function loadWebLLM(modelId) {
-    const { CreateMLCEngine, prebuiltAppConfig } = await import("./runtime/web-llm-0.2.89/index.js");
+    const { loadWebLLMModule } = await import("./webllm.js");
+    const { CreateMLCEngine, prebuiltAppConfig } = await loadWebLLMModule(modelId);
     const model = prebuiltAppConfig.model_list.find(entry => entry.model_id === modelId);
     if (!model) throw new Error("Unknown WebLLM model: " + modelId);
     // Keep the weights on Hugging Face and serve the matching GPU code locally.

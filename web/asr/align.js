@@ -19,8 +19,8 @@ export class CtcTokenizer {
         this.blank = blank;
         this.cache = new Map();
     }
-    static async load(url) {
-        return new CtcTokenizer((await (await fetch(url)).json()));
+    static async load(url, signal) {
+        return new CtcTokenizer((await (await fetch(url, { signal })).json()));
     }
     /** The alignment tokenizer's normalizer, after NFKC + casefold as the processor applies them. */
     static normalize(word) {
@@ -321,4 +321,20 @@ export function timeWords({ words, labels, repeats }, ctc, S, boundary, frames) 
     if (!placed)
         return { words: ctcTimed, error: "infeasible word boundary placement; kept CTC times" };
     return { words: wordSpans.map((w, i) => ({ text: w.text, start: placed[i][0] * HOP_S, end: placed[i][1] * HOP_S })), error: null };
+}
+
+// Both outputs are owned by this call. Keep their tensors alive until
+// both downloads settle, even if one fails.
+export async function readAlignment({ ctc, boundary }) {
+    try {
+        if (ctc.location === "cpu" && boundary.location === "cpu")
+            return [ctc.data, boundary.data];
+        const results = await Promise.allSettled([ctc.getData(), boundary.getData()]);
+        for (const result of results)
+            if (result.status === "rejected") throw result.reason;
+        return results.map(result => result.value);
+    } finally {
+        ctc.dispose();
+        boundary.dispose();
+    }
 }

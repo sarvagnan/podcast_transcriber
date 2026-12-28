@@ -1,3 +1,5 @@
+import { errorDetails } from "./error_details.js";
+import { scheduleGeneration, verifyAdWindow } from "./generation.js";
 import { loadTransformers, loadWebLLM } from "./runtimes.js";
 import { createEarlyAdChecks, verifyAdWindows } from "./ad_verification.js";
 // Dedicated Web Worker for Stage 4 Browser Speaker ID.
@@ -117,8 +119,13 @@ const CHAPTER_TITLE_SCHEMA = JSON.stringify({
 });
 
 async function runWebLLM(mlcModel, userPrompt, alternatives, speakerIds, chapterPrompts = [], adPrompts = [], finalInputs, earlyAds) {
-    let transcriptReady = false;
-    if (finalInputs) finalInputs.then(() => { transcriptReady = true; });
+    let transcriptReady = false, cancelPrefix;
+    if (finalInputs) finalInputs.then(final => {
+        transcriptReady = true;
+        // Recovery (including DAI masking) unconditionally forbids reuse below.
+        // Otherwise the preferred final prompt may still match the prefix.
+        if (final.recovery) cancelPrefix?.();
+    });
     const tLoad0 = performance.now();
     self.postMessage({ type: "progress", msg: `Loading WebLLM ${mlcModel}...`, frac: 0.05 });
     self.postMessage({ type: "log", msg: `LLM worker (WebLLM): ${mlcModel}` });
@@ -149,6 +156,13 @@ async function runWebLLM(mlcModel, userPrompt, alternatives, speakerIds, chapter
         let speakerError = null;
         let compact = false;
         let selected = "";
+        async function interruptPrefix() {
+            try {
+                await engine.interruptGenerate();
+            } catch {
+                self.postMessage({ type: "log", msg: "Could not interrupt provisional naming. Waiting for completion." });
+            }
+        }
         async function identify(provisional = false) {
             speakerError = null;
             speakers = [];
@@ -165,6 +179,10 @@ async function runWebLLM(mlcModel, userPrompt, alternatives, speakerIds, chapter
                 }
                 if (!prompts.length) throw new Error("Speaker evidence exceeds the available model context");
                 self.postMessage({ type: "progress", msg: `Generating speaker map (${mlcModel})...`, frac: 0.60 });
+                let stopping;
+                if (provisional && typeof engine.interruptGenerate === "function") {
+                    cancelPrefix = () => { stopping = interruptPrefix(); };
+                }
                 for (let attempt = 0; attempt < 2; attempt++) {
                     const prompt = attempt ? prompts.at(-1) : prompts[0];
                     selected = prompt;
@@ -184,30 +202,46 @@ async function runWebLLM(mlcModel, userPrompt, alternatives, speakerIds, chapter
                         inTok = resp.usage?.prompt_tokens || 0;
                         outTok = resp.usage?.completion_tokens || 0;
                         tps = resp.usage?.extra?.decode_tokens_per_s || 0;
+                        // An interrupted completion can return partial JSON. Never retry it.
+                        if (stopping) break;
                         speakers = normalizeSpeakers(extractJsonObject(rawOutput), speakerIds);
                         if (speakers.length !== speakerIds.length) throw new Error("Incomplete speaker JSON");
                         break;
                     } catch (error) {
+                        if (stopping) break;
                         if (attempt || !/context|JSON/i.test(error.message)) throw error;
                         self.postMessage({ type: "log", msg: "Retrying with shorter speaker excerpts and labels only." });
                     }
                 }
-                self.postMessage({ type: "log", msg: `WebLLM Speaker ID: ${compact ? "compact" : "full"} prompt=${inTok} tok, generated=${outTok} tok` });
+                if (stopping) {
+                    // WebLLM releases its lock when create settles and resets aborted
+                    // chat state on the next prefill. Drain the interrupt as well.
+                    await stopping;
+                    self.postMessage({ type: "log", msg: `Discarded provisional speaker map after ${outTok} tokens.` });
+                    rawOutput = "";
+                    inTok = outTok = tps = 0;
+                    compact = false;
+                } else {
+                    self.postMessage({ type: "log", msg: `WebLLM Speaker ID: ${compact ? "compact" : "full"} prompt=${inTok} tok, generated=${outTok} tok` });
+                }
             } catch (error) {
                 speakerError = error.message;
                 speakers = speakerIds.map(id => ({ id, name: `Speaker ${id}`, role: "unknown", evidence: "" }));
                 self.postMessage({ type: "log", msg: `Keeping numbered speakers. ${speakerError}` });
+            } finally {
+                cancelPrefix = undefined;
             }
             genMs += performance.now() - tGen0;
         }
         await identify(!!finalInputs);
         // Speaker generation has priority. Only use idle time before the
         // final transcript, then let any single in-flight check finish.
+        let adEarlyStops = 0, adInputTokens = 0, adOutputTokens = 0;
         const checks = await earlyAds?.run(generateAd, msg => self.postMessage(msg));
         let early = false;
         if (finalInputs) {
             const final = await finalInputs;
-            adPrompts = final.adPrompts;
+            adPrompts = final.adPrompts ?? [];
             if (final.recovery) checks?.cache.clear();
             if (selected && !speakerError && !final.recovery) {
                 const [preferred] = await fittingPrompts(engine, speakerSystemPrompt(true), [final.userPrompt, ...final.alternatives]);
@@ -237,11 +271,12 @@ async function runWebLLM(mlcModel, userPrompt, alternatives, speakerIds, chapter
         };
         if (userPrompt) self.postMessage({ type: "speakers", result: speakerResult });
 
-        chapterPrompts = await chapterPrompts;
         const chapterTitles = [];
         let chapterGenMs = 0;
         let chapterTokens = 0;
-        if (Array.isArray(chapterPrompts) && chapterPrompts.length) {
+        let chapterOutputTokens = 0, titleErrors = 0;
+        async function titleChapters(chapterPrompts) {
+            if (!chapterPrompts.length) return;
             const tCh0 = performance.now();
             for (let i = 0; i < chapterPrompts.length; i++) {
                 self.postMessage({
@@ -262,6 +297,7 @@ async function runWebLLM(mlcModel, userPrompt, alternatives, speakerIds, chapter
                         ...(isQwen3 ? { extra_body: { enable_thinking: false } } : {}),
                     });
                     const u = resp.usage || {};
+                    chapterOutputTokens += u.completion_tokens || 0;
                     chapterTokens += (u.prompt_tokens || 0) + (u.completion_tokens || 0);
                     const parsed = extractJsonObject(resp.choices?.[0]?.message?.content || "");
                     chapterTitles.push({
@@ -269,6 +305,7 @@ async function runWebLLM(mlcModel, userPrompt, alternatives, speakerIds, chapter
                         summary: String(parsed?.summary || "").trim(),
                     });
                 } catch (e) {
+                    titleErrors++;
                     self.postMessage({ type: "log", msg: `Chapter ${i + 1} titling fallback: ${e.message}` });
                     chapterTitles.push({ title: `Chapter ${i + 1}`, summary: "" });
                 }
@@ -282,7 +319,7 @@ async function runWebLLM(mlcModel, userPrompt, alternatives, speakerIds, chapter
         }
 
         async function generateAd(prompt, format) {
-            const resp = await engine.chat.completions.create({
+            const resp = await verifyAdWindow(engine, {
                 messages: [
                     { role: "system", content: format.system },
                     { role: "user", content: isQwen3 ? `${prompt}\n\n/no_think` : prompt },
@@ -292,11 +329,16 @@ async function runWebLLM(mlcModel, userPrompt, alternatives, speakerIds, chapter
                 response_format: { type: "json_object", schema: format.schema },
                 ...(isQwen3 ? { extra_body: { enable_thinking: false } } : {}),
             });
-            const choice = resp.choices?.[0];
-            if (choice?.finish_reason === "length") throw new Error("Ad reply reached the token limit");
-            return extractJsonObject(choice?.message?.content || "");
+            adInputTokens += resp.usage?.prompt_tokens || 0;
+            adOutputTokens += resp.usage?.completion_tokens || 0;
+            if (resp.negative) {
+                adEarlyStops++;
+                return { verdict: resp.verdict, ads: [] };
+            }
+            return extractJsonObject(resp.content);
         }
-        const adResult = await verifyAdWindows(adPrompts, generateAd, msg => self.postMessage(msg), checks?.cache);
+        const adResult = await verifyAdWindows(adPrompts, generateAd, msg => self.postMessage(msg),
+            checks?.cache, verify => scheduleGeneration(chapterPrompts, adPrompts.length, verify, titleChapters));
 
         return {
             adSlowdown: checks?.maxSlowdown ?? 0,
@@ -308,6 +350,8 @@ async function runWebLLM(mlcModel, userPrompt, alternatives, speakerIds, chapter
             chapterGenMs,
             chapterTokens,
             ...adResult,
+            generation: { ...adResult.schedule, chapterOutputTokens, titleErrors,
+                adInputTokens, adOutputTokens, adErrors: adResult.failedAdWindows.length, adEarlyStops },
         };
     } finally {
         await engine.unload?.().catch?.(() => {});
@@ -508,6 +552,6 @@ self.onmessage = async (ev) => {
             : await runTransformersJs(modelId, dtype, userPrompt, speakerIds, chapterPrompts, adPrompts);
         self.postMessage({ type: "done", result });
     } catch (err) {
-        self.postMessage({ type: "error", error: String(err?.stack || err) });
+        self.postMessage({ type: "error", error: errorDetails(err) });
     }
 };
