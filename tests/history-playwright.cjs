@@ -64,6 +64,9 @@ function wav() {
                     const audio = document.querySelector("#player audio");
                     if (!audio.readyState) await new Promise(resolve =>
                         audio.addEventListener("loadedmetadata", resolve, { once: true }));
+                    if (window.simulateDecodeError) {
+                        Object.defineProperty(audio, "error", { value: { code: MediaError.MEDIA_ERR_DECODE } });
+                    }
                     return { words: await transcribe(Promise.resolve({})),
                         diarRes:{ frames:2000, probs:new Float32Array(16000).fill(1), talkTime:{0:10}, segments:[] },
                         loadMs:1, runMs:1 };
@@ -178,9 +181,10 @@ function wav() {
         await page.selectOption("#speech-language", "fr");
         await selectFeed();
         // A player error must leave Web Audio previews available.
-        await page.locator("#player audio").evaluate(audio =>
-            Object.defineProperty(audio, "error", { value: { code: MediaError.MEDIA_ERR_DECODE } }));
+        // The feed creates the audio element only when an episode is opened.
+        await page.evaluate(() => { window.simulateDecodeError = true; });
         await processEpisode();
+        assert.ok(await page.locator("#player audio").evaluate(audio => audio.error?.code === MediaError.MEDIA_ERR_DECODE));
         assert.equal(await page.evaluate(() => window.__podcastBench.stages.decode.releasedPcmBytes), undefined);
         assert.equal(await page.evaluate(() => window.requestedLanguage), "fr");
         assert.ok(await page.isHidden("#recent"));
